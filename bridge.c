@@ -143,7 +143,7 @@ struct hb_hub {
 	/* xkb settings from the Blood config; empty layout means system default */
 	char kb_layout[32], kb_variant[32], kb_options[96];
 	int32_t kb_rate, kb_delay;
-	struct wl_event_source *sig_hup, *sig_usr2, *sig_chld;
+	struct wl_event_source *sig_hup, *sig_usr2, *sig_chld, *sig_term, *sig_int;
 };
 
 struct hb_view {
@@ -1632,6 +1632,17 @@ static void hb_reap_children(void) {
 	}
 }
 
+/* SIGTERM and SIGINT leave through the same door as SUPER+Esc: the event loop
+ * stops, Blood's shutdown runs and the clients are disconnected cleanly instead
+ * of being left to discover a dead socket. `kill`, systemctl and a Ctrl-C in the
+ * launching terminal all send these. */
+static int on_signal_quit(int signal, void *data) {
+	(void)signal;
+	struct hb_hub *hub = data;
+	if (hub && hub->display) wl_display_terminate(hub->display);
+	return 0;
+}
+
 static int on_signal_reload(int signal, void *data) {
 	struct hb_hub *hub = data;
 	if (hub && hub->blood) {
@@ -1728,6 +1739,8 @@ uint64_t hb_create(void) {
 	hub->sig_hup = wl_event_loop_add_signal(loop, SIGHUP, on_signal_reload, hub);
 	hub->sig_usr2 = wl_event_loop_add_signal(loop, SIGUSR2, on_signal_reload, hub);
 	hub->sig_chld = wl_event_loop_add_signal(loop, SIGCHLD, on_signal_child, hub);
+	hub->sig_term = wl_event_loop_add_signal(loop, SIGTERM, on_signal_quit, hub);
+	hub->sig_int = wl_event_loop_add_signal(loop, SIGINT, on_signal_quit, hub);
 	return up(hub);
 fail:
 	if (hub->display) wl_display_destroy(hub->display);
@@ -1825,7 +1838,16 @@ void hb_destroy(uint64_t hub_) {
 	 * display, clients and backend. Calling wl_display_destroy() here trips a
 	 * double free inside wlroots 0.15 teardown (with signal sources and client
 	 * keyboards attached), so leave the teardown to process exit. */
-	(void)hub;
+	/* wl_display_destroy() is also what unlinks the socket and its lock file,
+	 * and skipping it left both behind on every exit: the next start then had to
+	 * call itself wayland-1, and a client holding the old WAYLAND_DISPLAY found a
+	 * socket nothing was listening on. */
+	if (!hub->socket[0]) return;
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	if (!rt || !*rt) rt = "/tmp";
+	char path[PATH_MAX];
+	if (snprintf(path, sizeof(path), "%s/%s", rt, hub->socket) < (int)sizeof(path)) unlink(path);
+	if (snprintf(path, sizeof(path), "%s/%s.lock", rt, hub->socket) < (int)sizeof(path)) unlink(path);
 }
 
 /* run a shell command detached (fork + sh -c), returns child pid or -1 */
