@@ -161,7 +161,7 @@ pub fn default_config() -> Config {
     let c = empty_config()
     // windows and session
     let _ = add_spawn(mut c, MOD_LOGO, SYM_RETURN, b"foot")
-    let _ = add_spawn(mut c, MOD_LOGO, 0x64, b"wofi --show drun") // D
+    let _ = add_spawn(mut c, MOD_LOGO, 0x64, b"sh \"$HYPRBLOOD_DEFAULTS/wofi.sh\"") // D: launcher with the shipped theme
     let _ = add_bind(mut c, MOD_LOGO, SYM_Q, ACT_CLOSE, 0)
     let _ = add_bind(mut c, MOD_LOGO, SYM_C, ACT_CLOSE, 0)
     let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, SYM_Q, ACT_QUIT, 0)

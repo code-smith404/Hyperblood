@@ -21,7 +21,7 @@ config file that starts no bar or wallpaper the compositor looks like
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`, which loads the config, starts `exec-once`, and launches the default look (`defaults/start.sh` next to the binary) when no config file exists. |
 | `tests.blood` | 43 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
-| `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), a complete commented `config.lua`, and optional terminal/launcher themes — `foot/foot.ini`, `fastfetch/config.jsonc`, `wofi/config` + `style.css` — to copy into `~/.config`. |
+| `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), `wofi.sh` + `wofi/config` + `wofi/style.css` (the launcher in the same theme, used by the default `SUPER+D` unless you have your own `~/.config/wofi`), a complete commented `config.lua`, and optional terminal themes — `foot/foot.ini`, `fastfetch/config.jsonc` — to copy into `~/.config`. |
 | `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols, the Lua 5.4 pass that turns `config.lua` into plain config text (`hb_lua_config`), and small helpers like `hb_exe_dir`, `hb_status_ws` and `hb_spawn_bytes`. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
@@ -41,6 +41,11 @@ looks finished on the first launch:
   (`$XDG_RUNTIME_DIR/hyprblood-ws`, rewritten on every switch), so the bar follows `SUPER+1..9`.
   A config file (`config` or `config.lua`) replaces this: start the bar and wallpaper with
   `exec_once` if you want them with your own keymap.
+- **Launcher** — the default `SUPER+D` runs `sh "$HYPRBLOOD_DEFAULTS/wofi.sh"`. hyprblood exports
+  `HYPRBLOOD_DEFAULTS` (the `defaults/` folder next to the binary) to every child it starts, so
+  the launcher loads `defaults/wofi/config` + `style.css` — the same near-black card, `#26262c`
+  rules and crimson `#dc2626` selection as the bar and focus border — without copying anything. If
+  `$XDG_CONFIG_HOME/wofi/config` or `style.css` exists, yours wins instead.
 - **Backdrop** — a near-black `#0a0a0d` rectangle sits behind everything; a wallpaper on the
   background layer (the default one, or `swaybg -i wall.png`) covers it.
 - **Focus borders** — every mapped, non-fullscreen window gets a 2 px border: `#dc2626` crimson
@@ -68,7 +73,7 @@ compositor on its own.
 | ![Desktop: three tiled foot terminals showing fastfetch, ls and git status, crimson focus border, slim top bar and dark red wallpaper](artifacts/default-desktop.png) | ![Bare defaults: three tiled foot terminals on a near-black backdrop, crimson and grey borders, no bar or wallpaper](artifacts/headless-3-terminals.png) |
 | **Desktop** — the built-in default look: default bar and wallpaper, `fastfetch`, `ls`, `git status` / `uname -sr` | **Bare compositor** — a config without `exec_once`: `#0a0a0d` backdrop, 10 px gaps, focus borders, no title bars |
 | ![Floating terminal with a crimson border over two tiled terminals](artifacts/floating-terminal.png) | ![wofi launcher on the overlay layer over the desktop, with "foot" typed in](artifacts/launcher.png) |
-| **Floating** — `SUPER+V`: the `fastfetch` terminal floats above the other two | **Launcher** — `SUPER+D`: wofi with the `defaults/wofi` theme, filtered to the real `foot` desktop entries |
+| **Floating** — `SUPER+V`: the `fastfetch` terminal floats above the other two | **Launcher** — `SUPER+D`: wofi on the overlay layer with the `defaults/wofi` theme (loaded by `defaults/wofi.sh`), filtered to the real `foot` desktop entries |
 
 Other captures in `artifacts/`:
 
@@ -95,7 +100,7 @@ compositor with `grim` (wlr-screencopy).
 | Binding | Action |
 | --- | --- |
 | `SUPER + Return` | spawn a terminal (`foot`) |
-| `SUPER + D` | spawn the launcher (`wofi --show drun`) |
+| `SUPER + D` | open the launcher: wofi with the shipped theme (`defaults/wofi.sh`), or your own `~/.config/wofi` if present |
 | `SUPER + Q`, `SUPER + C` | close the focused window (`killactive`); while a layer surface holds the keyboard (launcher, prompt, menu) it asks that layer to close instead |
 | `SUPER + J` / `SUPER + K` | focus the next / previous window on this workspace |
 | `SUPER + Shift + J` / `SUPER + Shift + K` | swap the focused window with the next / previous tiled window |
@@ -186,7 +191,7 @@ kb_repeat = { 40, 300 }                    -- rate (keys/s), delay (ms)
 
 exec_once("swaybg -i " .. os.getenv("HOME") .. "/wall.png")
 bind("SUPER", "Return", "spawn", "foot")
-bind("SUPER", "D", "spawn", "wofi --show drun")
+bind("SUPER", "D", "spawn", 'sh "$HYPRBLOOD_DEFAULTS/wofi.sh"')   -- themed launcher
 bind("SUPER", "Q", "close")
 bind("SUPER, Shift+J, swap next")          -- one-string Hyprland-style line
 
@@ -203,6 +208,9 @@ end
   failing.
 - `defaults/config.lua` is the complete default keymap written as Lua — copy it to
   `~/.config/hyprblood/config.lua` and edit.
+- hyprblood exports `HYPRBLOOD_DEFAULTS` (the absolute path of `defaults/` next to the binary) to
+  everything it spawns, so default bindings and `exec_once` commands can reach `wallpaper.png`,
+  `waybar/`, `wofi/` and `wofi.sh` without hardcoding the install path.
 
 ### Common rules (both formats)
 

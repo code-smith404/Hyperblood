@@ -1,10 +1,13 @@
-/* HyperBlood's launcher look: a rounded near-black card with a crimson
-   selection, matching the bar and the focus border. */
+/* HyperBlood's launcher look for wofi: the same near-black surface, 1 px
+   #26262c rules and crimson #dc2626 accent as the bar, the wallpaper and the
+   focus border. The default SUPER+D binding opens wofi through
+   defaults/wofi.sh, which loads this file unless you have your own
+   $XDG_CONFIG_HOME/wofi/{config,style.css}. */
 
 window {
   border: 1px solid #26262c;
-  border-radius: 10px;
-  background-color: rgba(13, 12, 16, 0.88);
+  border-radius: 12px;
+  background-color: rgba(13, 12, 16, 0.96);
   font-family: "Noto Sans Mono", monospace;
   font-size: 13px;
 }
@@ -14,18 +17,28 @@ window {
   padding: 0;
 }
 
-#input {
-  margin: 16px;
-  padding: 9px 12px;
+#input,
+#input:focus {
+  margin: 16px 16px 12px 16px;
+  padding: 10px 12px;
   border: 1px solid #26262c;
   border-radius: 8px;
   background-color: #121116;
   color: #f5f5f5;
+  caret-color: #dc2626;
   outline: none;
+  outline-width: 0;
+  box-shadow: none;
+  -gtk-icon-shadow: none;
 }
 
 #input:focus {
   border-color: #3f3f46;
+}
+
+#input selection {
+  background-color: #dc2626;
+  color: #fafafa;
 }
 
 #input image {
@@ -34,7 +47,7 @@ window {
 }
 
 #inner-box {
-  margin: 0 16px 16px 16px;
+  margin: 0 12px 14px 12px;
 }
 
 #entry {
@@ -43,7 +56,7 @@ window {
 }
 
 #entry #text {
-  color: #d4d4d8;
+  color: #c9c9d1;
 }
 
 #entry:selected {

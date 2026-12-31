@@ -1,5 +1,6 @@
-# HyperBlood's launcher look for wofi.
-# Copy to ~/.config/wofi/config and ~/.config/wofi/style.css.
+# HyperBlood's launcher look for wofi. Loaded by defaults/wofi.sh, which the
+# default SUPER+D binding runs; copy to ~/.config/wofi/config and style.css to
+# override it with your own.
 show=drun
 location=center
 width=500

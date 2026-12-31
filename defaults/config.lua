@@ -34,7 +34,9 @@ exec_once("waybar -c " .. os.getenv("HOME") .. "/.config/hyprblood/waybar/config
 
 -- ── windows and session ───────────────────────────────────────────────────
 bind("SUPER", "Return", "spawn", "foot")
-bind("SUPER", "D", "spawn", "wofi --show drun")
+-- the launcher opens wofi with the shipped HyperBlood theme; hyprblood exports
+-- HYPRBLOOD_DEFAULTS (the defaults/ folder next to the binary) to its children
+bind("SUPER", "D", "spawn", 'sh "$HYPRBLOOD_DEFAULTS/wofi.sh"')
 bind("SUPER", "Q", "close")
 bind("SUPER", "C", "close")
 bind("SUPER SHIFT", "Q", "quit")

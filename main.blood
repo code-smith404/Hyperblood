@@ -13,6 +13,7 @@ extern service Hub {
     fn log(msg: std.ffi.CStr) = "hb_log"
     fn spawn_bytes(cmd: [u8]) -> i32 = "hb_spawn_bytes"
     fn exe_dir() -> std.ffi.CStr = "hb_exe_dir"
+    fn export_defaults() -> i32 = "hb_export_defaults"
     fn status_workspace(ws: u32) = "hb_status_ws"
     fn lua_config(path: [u8]) -> std.ffi.CStr = "hb_lua_config"
     fn str_free(s: std.ffi.CStr) = "hb_str_free"
@@ -82,6 +83,7 @@ pub fn run_session() needs { Hub, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails
         Hub.log(c"could not create the wlroots backend")
     } else {
         let s = new_state(hub)
+        let _ = provide { Hub } { Hub.export_defaults() }
         let has_config = load_config(mut s)
         let _ = push_keyboard_config(s)
         let started = provide { Hub } { Hub.start(hub, mut s) }

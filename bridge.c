@@ -1738,6 +1738,18 @@ const char *hb_exe_dir(void) {
 	return dir;
 }
 
+/* Export HYPRBLOOD_DEFAULTS=<exe dir>/defaults so commands spawned by the
+ * default keymap (the SUPER+D launcher) and exec-once children can find the
+ * files shipped next to the binary. Returns 1 on success, 0 otherwise. */
+int32_t hb_export_defaults(void) {
+	const char *dir = hb_exe_dir();
+	if (!dir || !dir[0]) return 0;
+	char buf[PATH_MAX + 16];
+	int n = snprintf(buf, sizeof(buf), "%s/defaults", dir);
+	if (n <= 0 || (size_t)n >= sizeof(buf)) return 0;
+	return setenv("HYPRBLOOD_DEFAULTS", buf, 1) == 0 ? 1 : 0;
+}
+
 /* Publish the focused workspace for bar modules (the default waybar theme
  * reads it): the number goes to $XDG_RUNTIME_DIR/hyprblood-ws, or
  * /tmp/hyprblood-ws when XDG_RUNTIME_DIR is unset. Written to a temporary
