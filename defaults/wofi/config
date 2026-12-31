@@ -1,0 +1,9 @@
+# HyperBlood's launcher look for wofi.
+# Copy to ~/.config/wofi/config and ~/.config/wofi/style.css.
+show=drun
+location=center
+width=500
+height=340
+prompt=
+insensitive
+no-actions

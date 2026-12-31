@@ -1,0 +1,66 @@
+/* The default HyperBlood bar: near-black strip, 1 px bottom rule, crimson
+   accents. Matches the compositor's focus border (#dc2626) and idle frame
+   (#2f2f35) and the artwork palette (#0a0a0d, #111111, #171717, #262626). */
+
+* {
+  font-family: "Noto Sans Mono", monospace;
+  font-size: 12px;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+}
+
+window#waybar {
+  background: #0d0c10;
+  color: #a1a1aa;
+  border-bottom: 1px solid #26262c;
+}
+
+/* left: brand + clock */
+#custom-brand {
+  padding: 0 11px 0 16px;
+  color: #f5f5f5;
+  font-size: 13px;
+  font-weight: bold;
+  letter-spacing: 2px;
+}
+
+#clock {
+  padding: 0 0 0 24px;
+  margin: 9px 0;
+  border-left: 1px solid #37373d;
+  color: #fca5a5;
+  font-weight: bold;
+  letter-spacing: 1px;
+}
+
+/* centre: layout + workspace */
+#custom-layout {
+  padding: 0 0 0 14px;
+  color: #8b8b93;
+  letter-spacing: 1px;
+}
+
+#custom-workspace {
+  padding: 0 14px 0 12px;
+  color: #8b8b93;
+  letter-spacing: 1px;
+}
+
+/* right: CPU, RAM, date */
+#cpu,
+#memory {
+  padding: 0 12px;
+  color: #a1a1aa;
+}
+
+#clock.date {
+  padding: 0 16px 0 24px;
+  margin: 9px 0;
+  border-left: 1px solid #37373d;
+  color: #fca5a5;
+  font-weight: bold;
+  letter-spacing: 1px;
+}

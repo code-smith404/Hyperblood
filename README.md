@@ -7,10 +7,11 @@ wlroots compositor whose window-management policy lives in `.blood` files.
 
 ![HyperBlood's default desktop: three foot terminals tiled with crimson and grey focus borders, a dark red wallpaper and a slim top bar](artifacts/default-desktop.png)
 
-*Captured from the running compositor with `grim` (headless 1280×720): three foot terminals tiled in
-the default look — one running `fastfetch`, one listing the repository, one showing `git status`
-and `uname -sr` — with waybar and `swaybg` as layer-shell add-ons. The bare compositor without a
-bar or wallpaper looks like `artifacts/headless-3-terminals.png`.*
+*Captured from the running compositor with `grim` (headless 1280×720) on a plain first launch — no
+config file and no manual add-ons: hyprblood starts its default bar and wallpaper itself, and three
+`foot` shells show `fastfetch`, the repository listing and `git status` / `uname -sr`. With a
+config file that starts no bar or wallpaper the compositor looks like
+`artifacts/headless-3-terminals.png`.*
 
 | File | What it does |
 | --- | --- |
@@ -18,19 +19,30 @@ bar or wallpaper looks like `artifacts/headless-3-terminals.png`.*
 | `layers.blood` | Pure layer-shell policy: anchors, margins, exclusive zones, strut maths and where a bar, panel, launcher or wallpaper goes (`layer_box`). No FFI. |
 | `popups.blood` | Pure popup policy: positioner anchor/gravity geometry, flip/slide/resize constraints, the popup table helpers and the inside-popup hit test. No FFI. |
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
-| `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`. |
+| `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`, which loads the config, starts `exec-once`, and launches the default look (`defaults/start.sh` next to the binary) when no config file exists. |
 | `tests.blood` | 43 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
-| `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
+| `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), a complete commented `config.lua`, and optional terminal/launcher themes — `foot/foot.ini`, `fastfetch/config.jsonc`, `wofi/config` + `style.css` — to copy into `~/.config`. |
+| `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols, the Lua 5.4 pass that turns `config.lua` into plain config text (`hb_lua_config`), and small helpers like `hb_exe_dir`, `hb_status_ws` and `hb_spawn_bytes`. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
 | `tools/vpointer.c`, `tools/vlayer.c`, `tools/vwin.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag) for grab tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab); `vwin` is a plain application window (xdg toplevel) whose left click opens an xdg popup on the window (presets `menu`, `flip`, `nograb`, `reposition`; `move` and `resize` ask the compositor to start an interactive move/resize, the way a client-side title bar does). |
 
 ## Default look
 
-Out of the box hyprblood draws its own window frame, so the first launch already looks finished:
+Out of the box hyprblood draws its own window frame, starts its bar and wallpaper, and already
+looks finished on the first launch:
 
-- **Backdrop** — a near-black `#0a0a0d` rectangle sits behind everything. A wallpaper on the
-  background layer (for example `swaybg -i wall.png`) covers it.
+- **Bar and wallpaper on first launch** — when no config file exists hyprblood runs
+  `defaults/start.sh` from the directory next to the binary: `swaybg` puts the dark-red gradient
+  wallpaper (`defaults/wallpaper.png`) on the background layer and `waybar` draws the 35 px top
+  bar (`HYPRBLOOD`, clock, `master-stack · workspace N`, CPU, RAM, date) from
+  `defaults/waybar/`. Both programs are optional — when one is missing the compositor keeps its
+  backdrop or no bar. The workspace number is published by hyprblood itself
+  (`$XDG_RUNTIME_DIR/hyprblood-ws`, rewritten on every switch), so the bar follows `SUPER+1..9`.
+  A config file (`config` or `config.lua`) replaces this: start the bar and wallpaper with
+  `exec_once` if you want them with your own keymap.
+- **Backdrop** — a near-black `#0a0a0d` rectangle sits behind everything; a wallpaper on the
+  background layer (the default one, or `swaybg -i wall.png`) covers it.
 - **Focus borders** — every mapped, non-fullscreen window gets a 2 px border: `#dc2626` crimson
   around the focused window, `#2f2f35` around the others. Changing focus recolours both borders
   and raises the focused window together with its frame; dragging, resizing, floating and
@@ -45,24 +57,25 @@ Out of the box hyprblood draws its own window frame, so the first launch already
 
 ## Screenshots
 
-All captures are real `grim` grabs from the running compositor on a headless 1280×720 output, with
-plain `foot` shells started by the compositor's own `foot` command and driven with `wtype`. The
-desktop shot adds waybar (top layer) and `swaybg` (background layer); the bare-defaults shot is the
+All captures are real `grim` grabs from the running compositor on a headless 1280×720 output. The
+desktop shots are a plain first session: no config file, so hyprblood starts the bar and wallpaper
+from `defaults/` itself, three plain `foot` shells were opened with `SUPER+Return` and the commands
+were typed with `wtype`. The bare shots use a `config.lua` without `exec_once`, which leaves the
 compositor on its own.
 
 | | |
 | :--: | :--: |
 | ![Desktop: three tiled foot terminals showing fastfetch, ls and git status, crimson focus border, slim top bar and dark red wallpaper](artifacts/default-desktop.png) | ![Bare defaults: three tiled foot terminals on a near-black backdrop, crimson and grey borders, no bar or wallpaper](artifacts/headless-3-terminals.png) |
-| **Desktop** — the default look with waybar and a swaybg wallpaper: `fastfetch`, `ls`, `git status` / `uname -sr` | **Bare defaults** — backdrop, 10 px gaps, focus borders, no title bars |
+| **Desktop** — the built-in default look: default bar and wallpaper, `fastfetch`, `ls`, `git status` / `uname -sr` | **Bare compositor** — a config without `exec_once`: `#0a0a0d` backdrop, 10 px gaps, focus borders, no title bars |
 | ![Floating terminal with a crimson border over two tiled terminals](artifacts/floating-terminal.png) | ![wofi launcher on the overlay layer over the desktop, with "foot" typed in](artifacts/launcher.png) |
-| **Floating** — `SUPER+V`: the `fastfetch` terminal floats above the other two | **Launcher** — wofi on the overlay layer, filtered to the real `foot` desktop entries |
+| **Floating** — `SUPER+V`: the `fastfetch` terminal floats above the other two | **Launcher** — `SUPER+D`: wofi with the `defaults/wofi` theme, filtered to the real `foot` desktop entries |
 
 Other captures in `artifacts/`:
 
 | File | Shows |
 | --- | --- |
 | `headless-2-terminals.png` | master and one stacked window after the third closes |
-| `headless-workspace-2-empty.png` | an empty workspace: only the `#0a0a0d` backdrop |
+| `headless-workspace-2-empty.png` | empty workspace 2 in the default look: wallpaper, the bar reading `workspace 2`, no windows |
 
 ## How the two halves talk
 
@@ -82,6 +95,7 @@ compositor with `grim` (wlr-screencopy).
 | Binding | Action |
 | --- | --- |
 | `SUPER + Return` | spawn a terminal (`foot`) |
+| `SUPER + D` | spawn the launcher (`wofi --show drun`) |
 | `SUPER + Q`, `SUPER + C` | close the focused window (`killactive`); while a layer surface holds the keyboard (launcher, prompt, menu) it asks that layer to close instead |
 | `SUPER + J` / `SUPER + K` | focus the next / previous window on this workspace |
 | `SUPER + Shift + J` / `SUPER + Shift + K` | swap the focused window with the next / previous tiled window |
@@ -99,16 +113,22 @@ gaps and keyboard settings, and run startup commands — see Configuration below
 
 ## Configuration
 
-The config file is read at startup and lives at the first of:
+The config is read at startup and on reload from, in order:
 
-1. `$HYPRBLOOD_CONFIG` (a path to any file)
-2. `$XDG_CONFIG_HOME/hyprblood/config`
-3. `$HOME/.config/hyprblood/config`
+1. `$HYPRBLOOD_CONFIG` — a path to any file; a name ending in `.lua` is read as Lua, anything
+   else as the plain format
+2. `$XDG_CONFIG_HOME/hyprblood/config.lua`, then `$XDG_CONFIG_HOME/hyprblood/config`
+3. `$HOME/.config/hyprblood/config.lua`, then `$HOME/.config/hyprblood/config`
 
-If no file exists the built-in defaults above are used. The format is one `key = value` per
-line; `#` starts a whole-line comment, blank lines are ignored, and unknown or malformed lines
-are skipped and counted (they never drop the rest of the file). A config file's `bind` lines
-replace the whole default keymap: list every binding you want.
+If none exists the built-in keymap and the default look (bar + wallpaper) are used. A config file
+— plain or Lua — replaces the whole default keymap and takes over the session (no default bar or
+wallpaper; add `exec_once` lines for them if you want them), so list every binding you want.
+`config.lua` wins when both files exist.
+
+### Plain config (`config`)
+
+One `key = value` per line; `#` starts a whole-line comment, blank lines are ignored, and unknown
+or malformed lines are skipped and counted (they never drop the rest of the file).
 
 ```ini
 gaps = 10                       # 0..64 px between tiled windows and screen edges
@@ -149,6 +169,42 @@ bind = ALT, Tab, focus next
   file is re-read, bindings, gaps and keyboard settings are re-applied, and the current
   workspace is re-tiled. A missing/unreadable file keeps the current settings on reload.
 - Spawned commands and `exec-once` children are reaped (SIGCHLD), so they leave no zombies.
+
+### Lua config (`config.lua`)
+
+`config.lua` is run by Lua 5.4 at startup and on every reload. The script sets a few globals and
+calls `bind` / `exec_once`; hyprblood turns the result into the same `key = value` lines the
+plain file uses, so every key name, modifier and action below works unchanged — with real Lua
+around them (variables, loops, conditionals, helper functions, `os.getenv`, `string`, `table`):
+
+```lua
+gaps = 12
+kb_layout = "us"
+kb_variant = ""
+kb_options = "ctrl:nocaps"
+kb_repeat = { 40, 300 }                    -- rate (keys/s), delay (ms)
+
+exec_once("swaybg -i " .. os.getenv("HOME") .. "/wall.png")
+bind("SUPER", "Return", "spawn", "foot")
+bind("SUPER", "D", "spawn", "wofi --show drun")
+bind("SUPER", "Q", "close")
+bind("SUPER, Shift+J, swap next")          -- one-string Hyprland-style line
+
+for n = 1, 9 do                             -- workspaces without 18 hand-written lines
+    bind("SUPER", tostring(n), "workspace " .. n)
+    bind("SUPER SHIFT", tostring(n), "movetoworkspace " .. n)
+end
+```
+
+- Globals: `gaps` (0..64), `kb_layout`, `kb_variant`, `kb_options`, `kb_repeat = { rate, delay }`.
+- `bind(line)` or `bind(mods, key, action[, argument])`; `exec_once(command)` (max 8).
+- A Lua error is logged with its message and line (`hyprblood: config.lua: ...: ')' expected
+  ...`); the session then falls back to the built-in defaults and the default look instead of
+  failing.
+- `defaults/config.lua` is the complete default keymap written as Lua — copy it to
+  `~/.config/hyprblood/config.lua` and edit.
+
+### Common rules (both formats)
 
 Tiled windows use a master-stack: window 0 is the master on the left (3/5 of the usable
 width, full height), the rest stack in a column on the right. Floating windows keep their own
@@ -289,8 +345,9 @@ Dependencies (Debian/Ubuntu):
 
 ```sh
 sudo apt-get install -y clang-16 libwlroots-dev libwayland-dev libxkbcommon-dev \
-    wayland-protocols libdrm-dev libpixman-1-dev
-# optional: foot wayland-utils grim wtype swaybg xwayland x11-apps x11-utils
+    wayland-protocols libdrm-dev libpixman-1-dev liblua5.4-dev
+# optional, used by the default look: swaybg waybar wofi foot
+# optional, for the captures and tests: grim wtype wayland-utils xwayland x11-apps x11-utils
 ```
 
 Then, with the Blood toolchain on `PATH`:

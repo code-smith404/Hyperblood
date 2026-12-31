@@ -1,0 +1,49 @@
+// The default HyperBlood bar: brand and clock on the left, the layout and
+// workspace in the middle, CPU / RAM and the date on the right.
+// hyprblood starts it with defaults/start.sh when no user config file exists.
+{
+  "layer": "top",
+  "position": "top",
+  "height": 35,
+  "spacing": 0,
+  "modules-left": ["custom/brand", "clock"],
+  "modules-center": ["custom/layout", "custom/workspace"],
+  "modules-right": ["cpu", "memory", "clock#date"],
+
+  "custom/brand": {
+    "format": "HYPRBLOOD",
+    "tooltip": false
+  },
+  "clock": {
+    "format": "{:%H:%M}",
+    "tooltip-format": "{:%A %d %B %Y}"
+  },
+
+  // master-stack is the only layout hyprblood has; the dot is its separator.
+  "custom/layout": {
+    "format": "master-stack  <span color='#dc2626'>·</span>",
+    "tooltip": false
+  },
+  // hyprblood publishes the focused workspace to $XDG_RUNTIME_DIR/hyprblood-ws
+  // whenever it changes (see hb_status_ws in bridge.c).
+  "custom/workspace": {
+    "exec": "cat \"${XDG_RUNTIME_DIR:-/tmp}/hyprblood-ws\" 2>/dev/null || echo 1",
+    "interval": 1,
+    "format": "workspace {}",
+    "tooltip": false
+  },
+
+  "cpu": {
+    "format": "CPU {usage}%",
+    "interval": 5,
+    "tooltip": false
+  },
+  "memory": {
+    "format": "RAM {percentage}%",
+    "interval": 5,
+    "tooltip": false
+  }, "clock#date": {
+    "format": "{:%a %d %b}",
+    "tooltip-format": "{:%A %d %B %Y}"
+  }
+}

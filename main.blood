@@ -12,6 +12,10 @@ extern service Hub {
     fn destroy(hub: u64) = "hb_destroy"
     fn log(msg: std.ffi.CStr) = "hb_log"
     fn spawn_bytes(cmd: [u8]) -> i32 = "hb_spawn_bytes"
+    fn exe_dir() -> std.ffi.CStr = "hb_exe_dir"
+    fn status_workspace(ws: u32) = "hb_status_ws"
+    fn lua_config(path: [u8]) -> std.ffi.CStr = "hb_lua_config"
+    fn str_free(s: std.ffi.CStr) = "hb_str_free"
     fn keyboard_config(hub: u64, layout: [u8], variant: [u8], options: [u8], rate: i32, delay: i32) -> i32 = "hb_keyboard_config"
 
     fn output_width(output: u64) -> i32 = "hb_output_width"
@@ -41,6 +45,33 @@ extern service Hub {
     fn popup_dismiss(popup: u64) -> i32 = "hb_popup_dismiss"
 }
 
+/// True when `path` can be read as text (used to check that the default
+/// look's launcher script actually exists before spawning it).
+fn readable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read_text(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+}
+
+/// Start the default look shipped next to the binary: `defaults/start.sh`
+/// launches the bar and the wallpaper when those programs are installed.
+/// Only used when no user config file exists, so a config file (`config` or
+/// `config.lua`) takes full control of the session.
+fn start_defaults() needs { Hub, std.sys.Fs } {
+    let dir = Hub.exe_dir().to_str() ?? ""
+    if dir.len() > 0 {
+        let script = "${dir}/defaults/start.sh"
+        if readable(script) {
+            let _ = Hub.spawn_bytes("sh '${script}'")
+        } else {
+            Hub.log(c"no defaults script, keeping the bare look")
+        }
+    }
+}
+
 /// Start the compositor and run until it is terminated.
 /// The config file is read before the backend starts (so the first layout uses
 /// the configured gaps and the first keyboard gets the configured keymap), and
@@ -51,7 +82,7 @@ pub fn run_session() needs { Hub, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails
         Hub.log(c"could not create the wlroots backend")
     } else {
         let s = new_state(hub)
-        load_config(mut s)
+        let has_config = load_config(mut s)
         let _ = push_keyboard_config(s)
         let started = provide { Hub } { Hub.start(hub, mut s) }
         if started == 0 {
@@ -62,9 +93,13 @@ pub fn run_session() needs { Hub, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails
             let _ = std.sys.Stdio.write_err_bytes(sock.to_str()?)?
             let _ = std.sys.Stdio.write_err_bytes("\nhyprblood: SUPER+Return terminal, SUPER+Q close, SUPER+J/K focus, SUPER+F fullscreen, SUPER+1..9 workspaces, layer-shell ready, SUPER+Esc quit\n")?
             Hub.log(c"ready")
+            Hub.status_workspace(s.ws)
             let n = run_exec_once(s)
             if n > 0 {
                 Hub.log(c"started exec-once commands")
+            }
+            if !has_config {
+                start_defaults()
             }
             provide { Hub } { Hub.run(hub, mut s) }
             Hub.log(c"display loop ended")
