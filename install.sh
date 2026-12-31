@@ -133,9 +133,19 @@ install_deps() {
         say "installing build dependencies with apt-get (sudo may ask for your password)"
         as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
         as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            clang-16 libwlroots-dev libwayland-dev libwayland-bin libxkbcommon-dev \
-            wayland-protocols libdrm-dev libpixman-1-dev liblua5.4-dev \
-            pkg-config git curl ca-certificates
+            libwayland-dev libwayland-bin libxkbcommon-dev wayland-protocols \
+            libdrm-dev libpixman-1-dev liblua5.4-dev pkg-config git curl \
+            ca-certificates meson ninja-build ||
+            die "could not install the build dependencies with apt-get"
+        # Debian 13 and Ubuntu 24.04+ no longer ship clang-16; any clang will do.
+        as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y clang-16 ||
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y clang ||
+            die "could not install clang"
+        # libwlroots-dev only exists where the distro still packages wlroots 0.15
+        # (Debian 12, Ubuntu 22.04). Elsewhere ensure_wlroots builds 0.15.1 into
+        # the bundle, so a missing package is not an error.
+        as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y libwlroots-dev ||
+            say "libwlroots-dev is not available here; wlroots $WLR_VERSION will be built into the bundle"
         if [ "$SKIP_OPTIONAL" -eq 0 ]; then
             as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
                 swaybg waybar wofi foot ||
@@ -198,12 +208,13 @@ install_wlroots_deps() {
     if command -v apt-get >/dev/null 2>&1; then
         say "installing packages needed to build wlroots $WLR_VERSION"
         as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            meson ninja-build xwayland libxcb1-dev libxcb-composite0-dev \
+            meson ninja-build cmake xwayland libxcb1-dev libxcb-composite0-dev \
             libxcb-icccm4-dev libxcb-res0-dev libxcb-xfixes0-dev libxcb-dri3-dev \
             libxcb-present-dev libxcb-shm0-dev libxcb-render0-dev \
             libxcb-render-util0-dev libxcb-xinput-dev libxcb-xkb-dev \
             libgbm-dev libegl-dev libgles-dev libudev-dev libseat-dev \
-            libinput-dev libx11-dev libx11-xcb-dev libxcursor-dev
+            libinput-dev libx11-dev libx11-xcb-dev libxcursor-dev ||
+            say "some wlroots $WLR_VERSION build packages were not available; the build will say which one is missing"
     elif command -v dnf >/dev/null 2>&1; then
         say "installing packages needed to build wlroots $WLR_VERSION"
         as_root dnf install -y meson ninja-build xorg-x11-server-Xwayland \
@@ -327,7 +338,7 @@ fi
 # Running from a checkout? Build that. Piped to sh? $0 is the shell, not a file.
 script_dir=""
 if [ -f "$0" ]; then
-    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
+    script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
 fi
 
 if [ -n "$script_dir" ] && [ -f "$script_dir/package.blood" ] && [ -f "$script_dir/main.blood" ]; then

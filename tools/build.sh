@@ -2,6 +2,8 @@
 # build.sh — build the test clients: vpointer (virtual pointer/keyboard), vlayer (layer shell)
 # and vwin (xdg toplevel with a popup).
 # Needs wayland-scanner, wayland-client and xkbcommon (dev packages). Run ./proto/gen.sh first.
+# pkg-config output is a list of flags and has to be word-split.
+# shellcheck disable=SC2046
 set -eu
 cd "$(dirname "$0")/.."
 G=tools/gen
