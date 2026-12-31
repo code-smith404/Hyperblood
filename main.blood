@@ -32,6 +32,11 @@ extern service Hub {
     fn layer_configure(layer: u64, x: i32, y: i32, w: i32, h: i32) -> i32 = "hb_layer_configure"
     fn layer_focus(layer: u64, on: i32) -> i32 = "hb_layer_focus"
     fn layer_close(layer: u64) -> i32 = "hb_layer_close"
+
+    fn popup_read(popup: u64, mut info: PopupInfo) -> i32 = "hb_popup_read"
+    fn popup_place(popup: u64, x: i32, y: i32, w: i32, h: i32) -> i32 = "hb_popup_place"
+    fn popup_repositioned(popup: u64, token: u32) -> i32 = "hb_popup_repositioned"
+    fn popup_dismiss(popup: u64) -> i32 = "hb_popup_dismiss"
 }
 
 /// Start the compositor and run until it is terminated.

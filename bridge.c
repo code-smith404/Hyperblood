@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <dlfcn.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
@@ -38,6 +39,29 @@
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 #include "wlr-layer-shell-unstable-v1-protocol.h"
+#include "xdg-shell-protocol.h"
+
+/* wlroots 0.15 creates the xdg_wm_base global at version 2, so clients cannot
+ * bind v3 and use xdg_popup.reposition. Interpose wl_global_create (called by
+ * libwlroots through the PLT) and advertise xdg_wm_base at version 3; wlroots
+ * creates every xdg resource at the bound version and our popup vtable handles
+ * the extra reposition request. Everything else passes through untouched. */
+struct wl_global *wl_global_create(struct wl_display *display,
+		const struct wl_interface *interface, int version, void *data,
+		wl_global_bind_func_t bind) {
+	static struct wl_global *(*real_create)(struct wl_display *,
+		const struct wl_interface *, int, void *, wl_global_bind_func_t);
+	if (!real_create) {
+		real_create = (struct wl_global *(*)(struct wl_display *,
+			const struct wl_interface *, int, void *, wl_global_bind_func_t))
+			dlsym(RTLD_NEXT, "wl_global_create");
+		if (!real_create) return NULL;
+	}
+	if (interface && interface->name && strcmp(interface->name, "xdg_wm_base") == 0 && version < 3) {
+		version = 3;
+	}
+	return real_create(display, interface, version, data, bind);
+}
 
 /* Event handlers exported by Blood (hyprblood/compositor.blood). Each one receives the
  * Blood `State *` first, then plain C values. Blood makes every policy decision. */
@@ -57,6 +81,9 @@ extern void hb_blood_layer_commit(void *s, uint64_t layer);
 extern void hb_blood_layer_map(void *s, uint64_t layer);
 extern void hb_blood_layer_unmap(void *s, uint64_t layer);
 extern void hb_blood_layer_destroy(void *s, uint64_t layer);
+extern void hb_blood_popup_new(void *s, uint64_t popup);
+extern void hb_blood_popup_destroy(void *s, uint64_t popup);
+extern void hb_blood_popup_reposition(void *s, uint64_t popup, uint32_t token);
 
 uint64_t hb_layer_at(uint64_t hub, double x, double y);
 
@@ -95,7 +122,7 @@ struct hb_hub {
 	struct wlr_xcursor_manager *cursor_mgr;
 	struct wlr_seat *seat;
 	char socket[64];
-	struct wl_list views, outputs, keyboards, layers, listeners;
+	struct wl_list views, outputs, keyboards, layers, popups, listeners;
 	struct hb_view *focused;
 	struct hb_layer *kb_layer; /* layer surface holding the keyboard, if any */
 	struct wl_listener new_output, new_xdg_surface, new_input;
@@ -135,7 +162,34 @@ struct hb_layer {
 	struct wl_listener commit, map, unmap, destroy;
 };
 
+/* must match PopupInfo in hyprblood/popups.blood (hb_popup_read fills this) */
+struct hb_popup_info {
+	int32_t ax, ay, aw, ah;
+	uint32_t anchor, gravity;
+	int32_t size_w, size_h, off_x, off_y;
+	uint32_t adjustment, grabbed, parent_kind, _pad;
+	uint64_t parent;
+};
+
+/* One tracked xdg popup (a bar menu, tooltip, ...). `positioner` is the
+ * client's current positioner: copied from the popup at creation and replaced
+ * on every xdg_popup.reposition. Blood decides the geometry (popup_place). */
+struct hb_popup {
+	struct wl_list link;
+	struct hb_hub *hub;
+	struct wlr_xdg_surface *xs;
+	struct wlr_scene_node *node;
+	struct wlr_xdg_positioner positioner;
+	uint32_t parent_kind; /* PARENT_VIEW=1 / PARENT_LAYER=2 (popups.blood) */
+	uint64_t parent;      /* layer or view handle */
+	int dismissed;
+	struct wl_listener destroy;
+};
+
 static inline uint64_t up(void *p) { return (uint64_t)(uintptr_t)p; }
+
+static void hb_popup_attach(struct hb_hub *hub, struct wlr_xdg_surface *xs,
+	struct wlr_scene_node *parent_node, uint32_t parent_kind, uint64_t parent);
 static inline void *as(uint64_t v) { return (void *)(uintptr_t)v; }
 
 /* ── views ─────────────────────────────────────────────────────────────── */
@@ -186,18 +240,30 @@ static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
 	struct wlr_xdg_surface *xs = data;
 	if (xs->role == WLR_XDG_SURFACE_ROLE_POPUP) {
 		/* a popup belongs to a view (menus, tooltips) or to a layer surface (bar
-		 * menus). The scene graph places a popup node at popup->geometry relative
-		 * to its parent node, so a bar menu lands at the bar's origin plus the
-		 * positioner result, and follows the bar when the bar moves. */
+		 * menus). new_surface fires on the popup's first commit, after
+		 * zwlr_layer_surface_v1.get_popup has attached it to its parent, so the
+		 * scene graph can place the popup node at popup->geometry relative to the
+		 * parent node and the positioner is known. hb_popup_attach creates that
+		 * node, tracks the popup and hands its raw positioner to Blood. */
 		struct wlr_surface *ps = xs->popup->parent;
 		if (!ps) return;
 		if (wlr_surface_is_layer_surface(ps)) {
 			struct wlr_layer_surface_v1 *plr = wlr_layer_surface_v1_from_wlr_surface(ps);
 			struct hb_layer *pl = plr ? plr->data : NULL;
-			if (pl && pl->node) xs->data = wlr_scene_xdg_surface_create(pl->node, xs);
+			if (pl && pl->node) hb_popup_attach(hub, xs, pl->node, 2, up(pl));
 		} else if (wlr_surface_is_xdg_surface(ps)) {
 			struct wlr_xdg_surface *parent = wlr_xdg_surface_from_wlr_surface(ps);
-			if (parent && parent->data) xs->data = wlr_scene_xdg_surface_create(parent->data, xs);
+			if (parent && parent->data) {
+				struct hb_view *v = NULL;
+				uint64_t ph = 0;
+				if (parent->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL) {
+					/* parent->data is the view's scene node, whose data is the view */
+					struct wlr_scene_node *pn = parent->data;
+					if (pn && pn->data) { v = pn->data; ph = up(v); }
+				}
+				if (v) hb_popup_attach(hub, xs, parent->data, 1, ph);
+				else if (parent->data) hb_popup_attach(hub, xs, parent->data, 0, 0);
+			}
 		}
 		return;
 	}
@@ -733,6 +799,354 @@ uint64_t hb_layer_at(uint64_t hub_, double x, double y) {
 	return 0;
 }
 
+/* ── xdg popups: placement, reposition, dismissal, grabs ────────────────── */
+
+/* wlroots 0.15 stores a client's positioner in this private struct
+ * (types/wlr_xdg_shell.h): the resource plus the attributes. We only read it
+ * to pick up the new positioner handed to xdg_popup.reposition. */
+struct hb_positioner_resource {
+	struct wl_resource *resource;
+	struct wlr_xdg_positioner attrs;
+};
+
+static const struct xdg_popup_interface hb_popup_impl;
+
+static void hb_popup_grab_end(struct wlr_xdg_popup_grab *g) {
+	struct wlr_xdg_popup *popup, *tmp;
+	wl_list_for_each_safe(popup, tmp, &g->popups, grab_link) {
+		xdg_popup_send_popup_done(popup->resource);
+	}
+	wlr_seat_pointer_end_grab(g->seat);
+	wlr_seat_keyboard_end_grab(g->seat);
+	wlr_seat_touch_end_grab(g->seat);
+}
+
+/* The grab request is handled here (not by wlroots' static implementation)
+ * because every popup resource uses our vtable so the v3 reposition request
+ * has a handler; this mirrors wlroots 0.15's popup grab. */
+static void hb_pointer_grab_enter(struct wlr_seat_pointer_grab *grab,
+		struct wlr_surface *surface, double sx, double sy) {
+	struct wlr_xdg_popup_grab *g = grab->data;
+	if (surface && wl_resource_get_client(surface->resource) == g->client) {
+		wlr_seat_pointer_enter(grab->seat, surface, sx, sy);
+	} else {
+		wlr_seat_pointer_clear_focus(grab->seat);
+	}
+}
+
+static void hb_pointer_grab_clear_focus(struct wlr_seat_pointer_grab *grab) {
+	wlr_seat_pointer_clear_focus(grab->seat);
+}
+
+static void hb_pointer_grab_motion(struct wlr_seat_pointer_grab *grab,
+		uint32_t time, double sx, double sy) {
+	wlr_seat_pointer_send_motion(grab->seat, time, sx, sy);
+}
+
+static uint32_t hb_pointer_grab_button(struct wlr_seat_pointer_grab *grab,
+		uint32_t time, uint32_t button, enum wlr_button_state state) {
+	uint32_t serial = wlr_seat_pointer_send_button(grab->seat, time, button, state);
+	if (serial) {
+		return serial;
+	}
+	hb_popup_grab_end(grab->data);
+	return 0;
+}
+
+static void hb_pointer_grab_axis(struct wlr_seat_pointer_grab *grab, uint32_t time,
+		enum wlr_axis_orientation orientation, double value, int32_t value_discrete,
+		enum wlr_axis_source source) {
+	wlr_seat_pointer_send_axis(grab->seat, time, orientation, value, value_discrete, source);
+}
+
+static void hb_pointer_grab_frame(struct wlr_seat_pointer_grab *grab) {
+	wlr_seat_pointer_send_frame(grab->seat);
+}
+
+static void hb_pointer_grab_cancel(struct wlr_seat_pointer_grab *grab) {
+	hb_popup_grab_end(grab->data);
+}
+
+static const struct wlr_pointer_grab_interface hb_pointer_grab_impl = {
+	.enter = hb_pointer_grab_enter,
+	.clear_focus = hb_pointer_grab_clear_focus,
+	.motion = hb_pointer_grab_motion,
+	.button = hb_pointer_grab_button,
+	.axis = hb_pointer_grab_axis,
+	.frame = hb_pointer_grab_frame,
+	.cancel = hb_pointer_grab_cancel,
+};
+
+static void hb_keyboard_grab_enter(struct wlr_seat_keyboard_grab *grab,
+		struct wlr_surface *surface, uint32_t keycodes[], size_t num_keycodes,
+		struct wlr_keyboard_modifiers *modifiers) {
+	(void)grab; (void)surface; (void)keycodes; (void)num_keycodes; (void)modifiers;
+}
+
+static void hb_keyboard_grab_clear_focus(struct wlr_seat_keyboard_grab *grab) {
+	(void)grab;
+}
+
+static void hb_keyboard_grab_key(struct wlr_seat_keyboard_grab *grab, uint32_t time,
+		uint32_t key, uint32_t state) {
+	wlr_seat_keyboard_send_key(grab->seat, time, key, state);
+}
+
+static void hb_keyboard_grab_modifiers(struct wlr_seat_keyboard_grab *grab,
+		struct wlr_keyboard_modifiers *modifiers) {
+	wlr_seat_keyboard_send_modifiers(grab->seat, modifiers);
+}
+
+static void hb_keyboard_grab_cancel(struct wlr_seat_keyboard_grab *grab) {
+	wlr_seat_pointer_end_grab(grab->seat);
+}
+
+static const struct wlr_keyboard_grab_interface hb_keyboard_grab_impl = {
+	.enter = hb_keyboard_grab_enter,
+	.clear_focus = hb_keyboard_grab_clear_focus,
+	.key = hb_keyboard_grab_key,
+	.modifiers = hb_keyboard_grab_modifiers,
+	.cancel = hb_keyboard_grab_cancel,
+};
+
+static uint32_t hb_touch_grab_down(struct wlr_seat_touch_grab *grab, uint32_t time,
+		struct wlr_touch_point *point) {
+	struct wlr_xdg_popup_grab *g = grab->data;
+	if (wl_resource_get_client(point->surface->resource) != g->client) {
+		hb_popup_grab_end(g);
+		return 0;
+	}
+	return wlr_seat_touch_send_down(grab->seat, point->surface, time, point->touch_id,
+		point->sx, point->sy);
+}
+
+static void hb_touch_grab_up(struct wlr_seat_touch_grab *grab, uint32_t time,
+		struct wlr_touch_point *point) {
+	wlr_seat_touch_send_up(grab->seat, time, point->touch_id);
+}
+
+static void hb_touch_grab_motion(struct wlr_seat_touch_grab *grab, uint32_t time,
+		struct wlr_touch_point *point) {
+	wlr_seat_touch_send_motion(grab->seat, time, point->touch_id, point->sx, point->sy);
+}
+
+static void hb_touch_grab_enter(struct wlr_seat_touch_grab *grab, uint32_t time,
+		struct wlr_touch_point *point) {
+	(void)grab; (void)time; (void)point;
+}
+
+static void hb_touch_grab_frame(struct wlr_seat_touch_grab *grab) {
+	wlr_seat_touch_send_frame(grab->seat);
+}
+
+static void hb_touch_grab_cancel(struct wlr_seat_touch_grab *grab) {
+	wlr_seat_touch_end_grab(grab->seat);
+}
+
+static const struct wlr_touch_grab_interface hb_touch_grab_impl = {
+	.down = hb_touch_grab_down,
+	.up = hb_touch_grab_up,
+	.motion = hb_touch_grab_motion,
+	.enter = hb_touch_grab_enter,
+	.frame = hb_touch_grab_frame,
+	.cancel = hb_touch_grab_cancel,
+};
+
+static void hb_popup_grab_seat_destroy(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct wlr_xdg_popup_grab *g = wl_container_of(listener, g, seat_destroy);
+	wl_list_remove(&g->seat_destroy.link);
+	struct wlr_xdg_popup *popup, *next;
+	wl_list_for_each_safe(popup, next, &g->popups, grab_link) {
+		wlr_xdg_popup_destroy(popup->base);
+	}
+	wl_list_remove(&g->link);
+	free(g);
+}
+
+/* reuse the seat's popup grab (wlroots owns that list; its unmap path walks
+ * popup->grab_link in the same struct), creating it on first use */
+static struct wlr_xdg_popup_grab *hb_popup_grab_for(struct hb_hub *hub, struct wlr_seat *seat) {
+	struct wlr_xdg_popup_grab *g;
+	wl_list_for_each(g, &hub->xdg_shell->popup_grabs, link) {
+		if (g->seat == seat) return g;
+	}
+	g = calloc(1, sizeof(*g));
+	if (!g) return NULL;
+	g->pointer_grab.data = g;
+	g->pointer_grab.interface = &hb_pointer_grab_impl;
+	g->keyboard_grab.data = g;
+	g->keyboard_grab.interface = &hb_keyboard_grab_impl;
+	g->touch_grab.data = g;
+	g->touch_grab.interface = &hb_touch_grab_impl;
+	wl_list_init(&g->popups);
+	wl_list_insert(&hub->xdg_shell->popup_grabs, &g->link);
+	g->seat = seat;
+	g->seat_destroy.notify = hb_popup_grab_seat_destroy;
+	wl_signal_add(&seat->events.destroy, &g->seat_destroy);
+	return g;
+}
+
+static void hb_popup_handle_grab(struct wl_client *client, struct wl_resource *resource,
+		struct wl_resource *seat_resource, uint32_t serial) {
+	(void)client; (void)serial;
+	struct hb_popup *hp = wl_resource_get_user_data(resource);
+	struct wlr_seat_client *seat_client = wlr_seat_client_from_resource(seat_resource);
+	if (!hp || !hp->xs || !hp->xs->popup || !seat_client) return;
+	struct wlr_xdg_surface *surface = hp->xs;
+	if (surface->popup->committed) {
+		wl_resource_post_error(surface->popup->resource, XDG_POPUP_ERROR_INVALID_GRAB,
+			"xdg_popup is already mapped");
+		return;
+	}
+	struct wlr_xdg_popup_grab *g = hb_popup_grab_for(hp->hub, seat_client->seat);
+	if (!g) return;
+	if (!wl_list_empty(&surface->popups)) {
+		wl_resource_post_error(surface->client->resource, XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP,
+			"xdg_popup was not created on the topmost popup");
+		return;
+	}
+	g->client = surface->client->client;
+	surface->popup->seat = seat_client->seat;
+	wl_list_insert(&g->popups, &surface->popup->grab_link);
+	wlr_seat_pointer_start_grab(seat_client->seat, &g->pointer_grab);
+	wlr_seat_keyboard_start_grab(seat_client->seat, &g->keyboard_grab);
+	wlr_seat_touch_start_grab(seat_client->seat, &g->touch_grab);
+}
+
+static void hb_popup_handle_destroy(struct wl_client *client, struct wl_resource *resource) {
+	(void)client;
+	struct hb_popup *hp = wl_resource_get_user_data(resource);
+	if (hp && hp->xs && !wl_list_empty(&hp->xs->popups)) {
+		wl_resource_post_error(hp->xs->client->resource, XDG_WM_BASE_ERROR_NOT_THE_TOPMOST_POPUP,
+			"xdg_popup was destroyed while it was not the topmost popup");
+		return;
+	}
+	wl_resource_destroy(resource);
+}
+
+/* xdg_popup.reposition (xdg-shell v3): the client hands us a fresh positioner;
+ * Blood re-runs the placement policy and answers with repositioned + configure. */
+static void hb_popup_handle_reposition(struct wl_client *client, struct wl_resource *resource,
+		struct wl_resource *positioner_resource, uint32_t token) {
+	(void)client;
+	struct hb_popup *hp = wl_resource_get_user_data(resource);
+	if (!hp || !hp->xs || !hp->xs->popup) return;
+	struct hb_positioner_resource *pr = wl_resource_get_user_data(positioner_resource);
+	if (!pr) return;
+	hp->positioner = pr->attrs;
+	if (hp->hub->blood) hb_blood_popup_reposition(hp->hub->blood, up(hp), token);
+}
+
+static void hb_popup_resource_destroy(struct wl_resource *resource) {
+	struct hb_popup *hp = wl_resource_get_user_data(resource);
+	if (hp && hp->xs) wlr_xdg_popup_destroy(hp->xs);
+}
+
+static const struct xdg_popup_interface hb_popup_impl = {
+	.destroy = hb_popup_handle_destroy,
+	.grab = hb_popup_handle_grab,
+	.reposition = hb_popup_handle_reposition,
+};
+
+static void hb_popup_destroy(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_popup *hp = wl_container_of(l, hp, destroy);
+	struct hb_hub *hub = hp->hub;
+	wl_list_remove(&hp->destroy.link);
+	wl_list_remove(&hp->link);
+	uint64_t id = up(hp);
+	hp->xs = NULL;
+	hp->node = NULL;
+	free(hp);
+	if (hub->blood) hb_blood_popup_destroy(hub->blood, id);
+}
+
+static void hb_popup_attach(struct hb_hub *hub, struct wlr_xdg_surface *xs,
+		struct wlr_scene_node *parent_node, uint32_t parent_kind, uint64_t parent) {
+	if (!hub || !xs || !xs->popup || !parent_node) return;
+	struct wlr_scene_node *node = wlr_scene_xdg_surface_create(parent_node, xs);
+	if (!node) return;
+	xs->data = node;
+	struct hb_popup *hp = calloc(1, sizeof(*hp));
+	if (!hp) return;
+	hp->hub = hub;
+	hp->xs = xs;
+	hp->node = node;
+	hp->positioner = xs->popup->positioner;
+	hp->parent_kind = parent_kind;
+	hp->parent = parent;
+	hp->destroy.notify = hb_popup_destroy;
+	wl_signal_add(&xs->events.destroy, &hp->destroy);
+	wl_list_insert(&hub->popups, &hp->link);
+	/* our vtable handles reposition (v3) and the popup grab; user_data is the
+	 * tracked popup instead of wlroots' xdg_surface */
+	wl_resource_set_implementation(xs->popup->resource, &hb_popup_impl, hp,
+		hb_popup_resource_destroy);
+	if (hub->blood) hb_blood_popup_new(hub->blood, up(hp));
+}
+
+/* Blood reads the popup's current positioner and parent (hb_popup_read) */
+int32_t hb_popup_read(uint64_t popup, struct hb_popup_info *out) {
+	struct hb_popup *hp = as(popup);
+	if (!hp || !hp->xs || !hp->xs->popup || !out) return -1;
+	struct wlr_xdg_positioner *p = &hp->positioner;
+	out->ax = p->anchor_rect.x;
+	out->ay = p->anchor_rect.y;
+	out->aw = p->anchor_rect.width;
+	out->ah = p->anchor_rect.height;
+	out->anchor = (uint32_t)p->anchor;
+	out->gravity = (uint32_t)p->gravity;
+	out->size_w = p->size.width;
+	out->size_h = p->size.height;
+	out->off_x = p->offset.x;
+	out->off_y = p->offset.y;
+	out->adjustment = p->constraint_adjustment;
+	out->grabbed = hp->xs->popup->seat != NULL ? 1 : 0;
+	out->parent_kind = hp->parent_kind;
+	out->parent = hp->parent;
+	out->_pad = 0;
+	return 0;
+}
+
+/* Blood decided the popup's geometry relative to its parent: apply it and send
+ * a configure (wlroots' scene moves the popup node on the next commit too) */
+int32_t hb_popup_place(uint64_t popup, int32_t x, int32_t y, int32_t w, int32_t h) {
+	struct hb_popup *hp = as(popup);
+	if (!hp || !hp->xs || !hp->xs->popup) return -1;
+	struct wlr_xdg_popup *p = hp->xs->popup;
+	p->geometry.x = x;
+	p->geometry.y = y;
+	p->geometry.width = w < 1 ? 1 : w;
+	p->geometry.height = h < 1 ? 1 : h;
+	if (hp->node) wlr_scene_node_set_position(hp->node, p->geometry.x, p->geometry.y);
+	if (hp->xs->configured) wlr_xdg_surface_schedule_configure(hp->xs);
+	return 0;
+}
+
+/* Tell the client a reposition request with `token` is done (xdg-shell v3) */
+int32_t hb_popup_repositioned(uint64_t popup, uint32_t token) {
+	struct hb_popup *hp = as(popup);
+	if (!hp || !hp->xs || !hp->xs->popup || !hp->xs->popup->resource) return -1;
+	if (wl_resource_get_version(hp->xs->popup->resource) >= XDG_POPUP_REPOSITIONED_SINCE_VERSION) {
+		xdg_popup_send_repositioned(hp->xs->popup->resource, token);
+	}
+	return 0;
+}
+
+/* Blood decided an outside click dismisses this (non-grabbing) popup: send the
+ * protocol's popup_done. The client destroys its popup in response, which comes
+ * back through hb_popup_destroy. */
+int32_t hb_popup_dismiss(uint64_t popup) {
+	struct hb_popup *hp = as(popup);
+	if (!hp || !hp->xs || !hp->xs->popup || !hp->xs->popup->resource) return -1;
+	if (!hp->dismissed) {
+		hp->dismissed = 1;
+		xdg_popup_send_popup_done(hp->xs->popup->resource);
+	}
+	return 0;
+}
+
 /* ── registration ──────────────────────────────────────────────────────── */
 
 /* `target` is a wl_signal inside the hub's objects; we only accept the names below */
@@ -774,6 +1188,7 @@ uint64_t hb_create(void) {
 	wl_list_init(&hub->keyboards);
 	wl_list_init(&hub->layers);
 	wl_list_init(&hub->listeners);
+	wl_list_init(&hub->popups);
 
 	hub->display = wl_display_create();
 	if (!hub->display) goto fail;

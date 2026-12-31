@@ -16,6 +16,18 @@
  *                    #b56576) below it with an xdg_popup grab, clicking a menu item
  *                    logs it, clicking outside dismisses the popup, clicking the
  *                    button again closes it. Logs the layer-shell `closed` event.
+ *   vlayer flip      bottom-left button bar (180x32, exclusive 32) whose popup is
+ *                    anchored below the bar with flip_y|slide_y: the compositor
+ *                    must flip it above the bar (configure at 0,-140).
+ *   vlayer slide     full-width bottom bar with a button at the right edge; its popup
+ *                    (220x140) asks for slide_x|flip_y|slide_y and must land at
+ *                    x=1060 above the bar (configure at 1060,-140).
+ *   vlayer nograb    like menu, but the popup never calls xdg_popup.grab: an outside
+ *                    click must still dismiss it (compositor sends popup_done).
+ *   vlayer reposition  full-width top bar whose non-grabbing popup starts at 0,32;
+ *                    clicking the popup sends xdg_popup.reposition with token 0x2222
+ *                    to an anchor rect at x=600 and logs the repositioned token and
+ *                    the new configure (600,32).
  *
  * Build: see tools/build.sh (runs wayland-scanner on proto/wlr-layer-shell-unstable-v1.xml).
  */
@@ -62,6 +74,16 @@ static struct xdg_popup *popup;
 static struct wl_buffer *popup_buf;
 static uint32_t popup_w, popup_h;
 static int popup_mapped;
+
+/* popup request parameters (set per preset) + flags */
+static int menu_nograb;      /* do not ask for an xdg_popup grab */
+static int reposition_mode;  /* clicking the popup sends xdg_popup.reposition */
+static int repositioned_once;
+static uint32_t popup_req_w = 200, popup_req_h = 140;
+static int32_t popup_ax, popup_ay, popup_aw = 180, popup_ah = 32;
+static uint32_t popup_anchor = XDG_POSITIONER_ANCHOR_BOTTOM_LEFT;
+static uint32_t popup_gravity = XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT;
+static uint32_t popup_adjust;
 
 /* preset */
 static uint32_t req_width, req_height;
@@ -113,6 +135,7 @@ static void draw(void) {
 /* ── popup (bar menu) ───────────────────────────────────────────────────── */
 
 static void menu_close(void) {
+	repositioned_once = 0;
 	if (popup) { xdg_popup_destroy(popup); popup = NULL; }
 	if (popup_xdg) { xdg_surface_destroy(popup_xdg); popup_xdg = NULL; }
 	if (popup_wl) { wl_surface_destroy(popup_wl); popup_wl = NULL; }
@@ -135,9 +158,15 @@ static void popup_handle_popup_done(void *data, struct xdg_popup *p) {
 	menu_close();
 }
 
+static void popup_handle_repositioned(void *data, struct xdg_popup *p, uint32_t token) {
+	(void)data; (void)p;
+	logline("vlayer: repositioned token=%u", token);
+}
+
 static const struct xdg_popup_listener popup_listener = {
 	.configure = popup_handle_configure,
 	.popup_done = popup_handle_popup_done,
+	.repositioned = popup_handle_repositioned,
 };
 
 static void popup_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
@@ -167,10 +196,12 @@ static void menu_open(uint32_t grab_serial) {
 	xdg_surface_add_listener(popup_xdg, &popup_xdg_surface_listener, NULL);
 
 	struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm_base);
-	xdg_positioner_set_size(pos, 200, 140);
-	xdg_positioner_set_anchor_rect(pos, 0, 0, 180, 32);
-	xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
-	xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+	xdg_positioner_set_size(pos, (int32_t)popup_req_w, (int32_t)popup_req_h);
+	xdg_positioner_set_anchor_rect(pos, popup_ax, popup_ay, popup_aw, popup_ah);
+	xdg_positioner_set_anchor(pos, popup_anchor);
+	xdg_positioner_set_gravity(pos, popup_gravity);
+	if (popup_adjust != 0)
+		xdg_positioner_set_constraint_adjustment(pos, popup_adjust);
 
 	/* the layer-shell protocol: create the popup with a NULL parent, then hand it
 	 * to the layer surface before its initial commit */
@@ -180,11 +211,12 @@ static void menu_open(uint32_t grab_serial) {
 	zwlr_layer_surface_v1_get_popup(layer_surface, popup);
 
 	/* grab before the initial commit: wlroots ends it when a press lands outside
-	 * the popup, and sends popup_done so we can destroy it */
-	if (seat && grab_serial != 0) xdg_popup_grab(popup, seat, grab_serial);
+	 * the popup, and sends popup_done so we can destroy it. nograb presets skip
+	 * this so the compositor itself has to dismiss the popup on an outside click. */
+	if (!menu_nograb && seat && grab_serial != 0) xdg_popup_grab(popup, seat, grab_serial);
 
 	wl_surface_commit(popup_wl);
-	logline("vlayer: menu opened (%s grab)", grab_serial != 0 ? "with" : "without");
+	logline("vlayer: menu opened (%s grab)", (!menu_nograb && grab_serial != 0) ? "with" : "without");
 }
 
 /* ── pointer ────────────────────────────────────────────────────────────── */
@@ -230,6 +262,18 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
 		}
 	} else if (on_popup) {
 		logline("vlayer: menu item clicked at %.0f,%.0f", ptr_x, ptr_y);
+		if (reposition_mode && !repositioned_once && popup &&
+				xdg_popup_get_version(popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
+			repositioned_once = 1;
+			struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm_base);
+			xdg_positioner_set_size(pos, 200, 140);
+			xdg_positioner_set_anchor_rect(pos, 600, 0, 120, 32);
+			xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
+			xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+			xdg_popup_reposition(popup, pos, 0x2222);
+			xdg_positioner_destroy(pos);
+			logline("vlayer: requested reposition token=%u", 0x2222);
+		}
 	}
 }
 static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {
@@ -430,8 +474,63 @@ int main(int argc, char **argv) {
 		ns = "menu";
 		colour = 0xff6d597a;
 		menu_mode = 1;
+	} else if (strcmp(mode, "nograb") == 0) {
+		layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+		anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+		exclusive = 32;
+		req_width = 180;
+		req_height = 32;
+		kb = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+		ns = "nograb";
+		colour = 0xff6d597a;
+		menu_mode = 1;
+		menu_nograb = 1;
+	} else if (strcmp(mode, "flip") == 0) {
+		layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+		anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+		exclusive = 32;
+		req_width = 180;
+		req_height = 32;
+		ns = "flip";
+		colour = 0xff9b5de5;
+		menu_mode = 1;
+		/* anchored below the bottom bar, but asks to flip and slide */
+		popup_adjust = XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y |
+			XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y;
+	} else if (strcmp(mode, "slide") == 0) {
+		layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+		anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+			ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+		exclusive = 32;
+		req_width = 0;
+		req_height = 32;
+		ns = "slide";
+		colour = 0xff00bbf9;
+		menu_mode = 1;
+		/* button at the right edge of the full-width bar */
+		popup_ax = 1200;
+		popup_ay = 0;
+		popup_aw = 80;
+		popup_ah = 32;
+		popup_req_w = 220;
+		popup_req_h = 140;
+		popup_adjust = XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+			XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
+			XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y;
+	} else if (strcmp(mode, "reposition") == 0) {
+		layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+		anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+			ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+		exclusive = 32;
+		req_width = 0;
+		req_height = 32;
+		ns = "reposition";
+		colour = 0xfff15bb5;
+		menu_mode = 1;
+		menu_nograb = 1;
+		reposition_mode = 1;
 	} else {
-		fprintf(stderr, "usage: vlayer bar|bottom|corner|launcher|prompt|menu\n");
+		fprintf(stderr, "usage: vlayer bar|bottom|corner|launcher|prompt|menu|nograb|flip|slide|reposition\n");
 		return 2;
 	}
 

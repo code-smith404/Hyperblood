@@ -110,6 +110,7 @@ pub struct State {
     usable_w: i32,
     usable_h: i32,
     layers: [LayerSlot; 32],
+    popups: [PopupSlot; 32],
     kb_layer: u64,
     grab_mode: u32,
     resize_edges: u32,
@@ -144,6 +145,7 @@ pub fn new_state(hub: u64) -> State {
         usable_w: 0,
         usable_h: 0,
         layers: [empty_layer(); 32],
+        popups: [empty_popup(); 32],
         kb_layer: 0,
         grab_mode: GRAB_NONE,
         resize_edges: 0,
@@ -367,6 +369,7 @@ pub fn apply_layout(mut s: State, ws: u32) needs { Hub } {
             i += 1
         }
     }
+    place_all_popups(mut s)
 }
 
 // ── focus & workspaces ──────────────────────────────────────────────────────
@@ -547,6 +550,7 @@ pub fn handle_motion(mut s: State, time: u32) needs { Hub } {
             s.views[i].x = gx
             s.views[i].y = gy
             let _ = Hub.view_set_position(s.grab_view, gx, gy)
+            place_all_popups(mut s)
         }
     } else if s.grab_mode == GRAB_RESIZE {
         drag_resize(mut s, s.grab_view, s.resize_edges)
@@ -557,7 +561,16 @@ pub fn handle_motion(mut s: State, time: u32) needs { Hub } {
 
 pub fn handle_button(mut s: State, time: u32, button: u32, state: u32, view: u64, layer: u64, mods: u32) needs { Hub } {
     if state == BTN_STATE_PRESSED {
-        if (mods & MOD_LOGO) != 0 && view != 0 && button == BTN_LEFT {
+        // A press outside every popup dismisses the ones that are not held by an
+        // xdg_popup grab (grabbing popups are ended by wlroots when the press is
+        // forwarded). The dismissing press is consumed so it does not also focus
+        // a window or click through to a layer.
+        let cx = Hub.iround(Hub.cursor_x(s.hub))
+        let cy = Hub.iround(Hub.cursor_y(s.hub))
+        let pd = dismiss_outside_popups(mut s, cx, cy)
+        if pd == 2 {
+            Hub.log(c"dismissed popup on outside click")
+        } else if (mods & MOD_LOGO) != 0 && view != 0 && button == BTN_LEFT {
             begin_move(mut s, view)
         } else if (mods & MOD_LOGO) != 0 && view != 0 && button == BTN_RIGHT {
             // resize from the corner nearest the cursor
@@ -699,6 +712,8 @@ pub fn arrange_layers(mut s: State) needs { Hub } {
             s.usable_h = final.h
             apply_layout(mut s, s.ws)
         }
+        // layer surfaces moved: popups anchored to them follow and re-check their edges
+        place_all_popups(mut s)
     }
 }
 
@@ -813,6 +828,223 @@ pub fn handle_layer_destroy(mut s: State, layer: u64) needs { Hub } {
         s.layers[i] = empty_layer()
         arrange_layers(mut s)
         Hub.log(c"layer surface destroyed")
+    }
+}
+
+// ── xdg popups: placement, reposition, outside-click dismissal ──────────────
+
+/// Slot index of popup `handle`, or -1 when it is not tracked.
+pub fn find_popup(s: State, handle: u64) -> i64 {
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < MAX_POPUPS && found < 0 {
+        if s.popups[i].present != 0 && s.popups[i].handle == handle {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// First free popup slot index, or -1 when all 32 are taken.
+pub fn free_popup(s: State) -> i64 {
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < MAX_POPUPS && found < 0 {
+        if s.popups[i].present == 0 {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// Origin (and size) of a popup's parent surface on the output: the layer slot
+/// for a layer-shell parent, the view slot for a toplevel parent. A popup whose
+/// parent is not tracked stays at the output origin.
+fn popup_parent_box(s: State, info: PopupInfo) -> Geo {
+    if info.parent_kind == PARENT_LAYER {
+        let li = find_layer(s, info.parent)
+        if li >= 0 {
+            let l = s.layers[li.to_u64()].info
+            Geo { x: l.x, y: l.y, w: l.w, h: l.h }
+        } else {
+            Geo { x: 0, y: 0, w: 0, h: 0 }
+        }
+    } else if info.parent_kind == PARENT_VIEW {
+        let vi = find_slot(s, info.parent)
+        if vi >= 0 {
+            let v = s.views[vi.to_u64()]
+            Geo { x: v.x, y: v.y, w: v.w, h: v.h }
+        } else {
+            Geo { x: 0, y: 0, w: 0, h: 0 }
+        }
+    } else {
+        Geo { x: 0, y: 0, w: 0, h: 0 }
+    }
+}
+
+/// The area popups must stay inside: the usable area (output minus bar struts)
+/// once bars exist, else the whole output.
+fn popup_box(s: State) -> Geo {
+    if s.usable_w > 0 && s.usable_h > 0 {
+        Geo { x: s.usable_x, y: s.usable_y, w: s.usable_w, h: s.usable_h }
+    } else {
+        Geo { x: s.out_x, y: s.out_y, w: s.out_w, h: s.out_h }
+    }
+}
+
+/// Re-read popup `i`'s positioner and parent, run the placement policy against
+/// the parent's current origin and the usable area, remember both the relative
+/// and output rectangles, and tell the bridge when the relative rectangle
+/// changed (or when `force != 0`, which a reposition request needs so the
+/// client gets a fresh configure even when the geometry is unchanged).
+fn place_popup(mut s: State, i: u64, force: u32) needs { Hub } {
+    if s.popups[i].present != 0 {
+        let h = s.popups[i].handle
+        let info = empty_popup_info()
+        let rc = Hub.popup_read(h, mut info)
+        if rc == 0 {
+            let parent = popup_parent_box(s, info)
+            let box = popup_box(s)
+            let g = popup_place(info, parent.x, parent.y, box)
+            let changed = force != 0 || s.popups[i].placed == 0 ||
+                g.x != s.popups[i].rx || g.y != s.popups[i].ry ||
+                g.w != s.popups[i].rw || g.h != s.popups[i].rh
+            s.popups[i].info = info
+            s.popups[i].placed = 1
+            s.popups[i].rx = g.x
+            s.popups[i].ry = g.y
+            s.popups[i].rw = g.w
+            s.popups[i].rh = g.h
+            s.popups[i].sx = parent.x + g.x
+            s.popups[i].sy = parent.y + g.y
+            s.popups[i].sw = g.w
+            s.popups[i].sh = g.h
+            if changed {
+                let _ = Hub.popup_place(h, g.x, g.y, g.w, g.h)
+            }
+        }
+    }
+}
+
+/// Re-run placement for every tracked popup: called after layouts, layer
+/// arrangements and window drags, so popups follow their parent and stay
+/// inside the output without the client doing anything.
+pub fn place_all_popups(mut s: State) needs { Hub } {
+    let i: u64 = 0
+    while i < MAX_POPUPS {
+        if s.popups[i].present != 0 {
+            place_popup(mut s, i, 0)
+        }
+        i += 1
+    }
+}
+
+/// A press at `(x, y)` landed. Returns:
+///   0  no popup is open
+///   1  the press is inside a popup (forward it)
+///   2  non-grabbing popups were dismissed; consume the press
+///   3  a grabbing popup is still open; forward the press so wlroots ends its grab
+/// Without a grab the client never hears about clicks outside its popup, so the
+/// compositor sends popup_done itself (Hub.popup_dismiss). The grab flag is
+/// re-read from the bridge because a grab request can arrive after the popup
+/// was first seen.
+pub fn dismiss_outside_popups(mut s: State, x: i32, y: i32) -> i32 needs { Hub } {
+    let result: i32 = 0
+    if popups_present(s) {
+        let inside = popups_inside(s, x, y)
+        if inside {
+            result = 1
+        } else {
+            let dismissed: u32 = 0
+            let grabbed: u32 = 0
+            let i: u64 = 0
+            while i < MAX_POPUPS {
+                if s.popups[i].present != 0 {
+                    let info = empty_popup_info()
+                    let rc = Hub.popup_read(s.popups[i].handle, mut info)
+                    if rc == 0 && info.grabbed == 0 {
+                        let _ = Hub.popup_dismiss(s.popups[i].handle)
+                        s.popups[i] = empty_popup()
+                        dismissed += 1
+                    } else if rc == 0 {
+                        grabbed = 1
+                    }
+                }
+                i += 1
+            }
+            if grabbed != 0 {
+                result = 3
+            } else if dismissed > 0 {
+                result = 2
+            } else {
+                result = 1
+            }
+        }
+    }
+    result
+}
+
+/// True when any popup is tracked.
+fn popups_present(s: State) -> bool {
+    let i: u64 = 0
+    let found: u32 = 0
+    while i < MAX_POPUPS {
+        if s.popups[i].present != 0 {
+            found = 1
+        }
+        i += 1
+    }
+    found != 0
+}
+
+/// True when `(x, y)` is inside some popup's output rectangle.
+fn popups_inside(s: State, x: i32, y: i32) -> bool {
+    let i: u64 = 0
+    let found: u32 = 0
+    while i < MAX_POPUPS {
+        if s.popups[i].present != 0 && popup_contains(s.popups[i], x, y) {
+            found = 1
+        }
+        i += 1
+    }
+    found != 0
+}
+
+pub fn handle_popup_new(mut s: State, popup: u64) needs { Hub } {
+    let existing = find_popup(s, popup)
+    if existing < 0 {
+        let free = free_popup(s)
+        if free < 0 {
+            Hub.log(c"popup table is full, ignoring the new popup")
+        } else {
+            let i = free.to_u64()
+            s.popups[i] = empty_popup()
+            s.popups[i].present = 1
+            s.popups[i].handle = popup
+            place_popup(mut s, i, 1)
+        }
+    }
+}
+
+pub fn handle_popup_destroy(mut s: State, popup: u64) {
+    let idx = find_popup(s, popup)
+    if idx >= 0 {
+        s.popups[idx.to_u64()] = empty_popup()
+    }
+}
+
+/// xdg_popup.reposition (xdg-shell v3): the client supplied a new positioner
+/// and a token. Re-run placement (forcing a configure so the client redraws at
+/// the new spot) and acknowledge with the token. The bridge sends `repositioned`
+/// before the deferred configure, as the protocol requires.
+pub fn handle_popup_reposition(mut s: State, popup: u64, token: u32) needs { Hub } {
+    let idx = find_popup(s, popup)
+    if idx >= 0 {
+        place_popup(mut s, idx.to_u64(), 1)
+        let _ = Hub.popup_repositioned(popup, token)
+        Hub.log(c"popup repositioned")
     }
 }
 
@@ -1025,6 +1257,21 @@ pub fn on_layer_unmap(mut s: State, layer: u64) {
 @export("hb_blood_layer_destroy")
 pub fn on_layer_destroy(mut s: State, layer: u64) {
     provide { Hub } { handle_layer_destroy(mut s, layer) }
+}
+
+@export("hb_blood_popup_new")
+pub fn on_popup_new(mut s: State, popup: u64) {
+    provide { Hub } { handle_popup_new(mut s, popup) }
+}
+
+@export("hb_blood_popup_destroy")
+pub fn on_popup_destroy(mut s: State, popup: u64) {
+    provide { Hub } { handle_popup_destroy(mut s, popup) }
+}
+
+@export("hb_blood_popup_reposition")
+pub fn on_popup_reposition(mut s: State, popup: u64, token: u32) {
+    provide { Hub } { handle_popup_reposition(mut s, popup, token) }
 }
 
 @export("hb_blood_key")

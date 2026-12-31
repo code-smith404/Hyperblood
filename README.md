@@ -9,13 +9,14 @@ wlroots compositor whose window-management policy lives in `.blood` files.
 | --- | --- |
 | `layout.blood` | Pure tiling geometry: master-stack split, 6 px gaps, overlap test. No FFI. |
 | `layers.blood` | Pure layer-shell policy: anchors, margins, exclusive zones, strut maths and where a bar, panel, launcher or wallpaper goes (`layer_box`). No FFI. |
-| `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts and closing layers (`closed`), and the fifteen `@export` handlers the bridge calls. |
+| `popups.blood` | Pure popup policy: positioner anchor/gravity geometry, flip/slide/resize constraints, the popup table helpers and the inside-popup hit test. No FFI. |
+| `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`. |
-| `tests.blood` | 21 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts and layer-shell placement. |
-| `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols. It has **no layout, focus, workspace, keybinding or layer-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
+| `tests.blood` | 33 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
+| `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
-| `tools/vpointer.c`, `tools/vlayer.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag) for grab tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt and menu presets (the menu preset opens an xdg popup with a grab and exits on `closed`). |
+| `tools/vpointer.c`, `tools/vlayer.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag) for grab tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab). |
 
 ## How the two halves talk
 
@@ -80,9 +81,24 @@ policy in Blood:
   layer's scene node, positioned by wlroots at the positioner's geometry relative to the
   layer surface — a menu anchored below a bar lands below the bar and moves with it. The
   bridge does not touch `wlr_xdg_surface_from_wlr_surface` on a non-xdg parent (wlroots
-  asserts there); pointer hit-testing finds the popup surface, `hb_layer_at` walks a popup
-  back up to its layer, and wlroots' popup grab handles dismissal: a press inside the popup
-  reaches the client, a press outside ends the grab and sends `popup_done`.
+  asserts there); pointer hit-testing finds the popup surface and `hb_layer_at` walks a popup
+  back up to its layer. Where a popup goes is decided in `popups.blood`: it mirrors the
+  positioner's anchor/gravity (xdg enum values, not bit flags) and then applies the client's
+  `constraint_adjustment` bits in protocol order — **flip** (mirror the anchor/gravity on an
+  overflowing axis; a flip that doesn't clear the overflow is reverted), **slide** (shift back
+  inside the output, pinning an oversized popup to the left/top edge), **resize** (shrink the
+  far edge, never below 1px). Without a constraint bit the raw positioner position is kept,
+  even off-screen. The popup box is the usable area (output minus exclusive zones); when a
+  bar appears or reserves space, or the parent view moves, every popup is re-placed and the
+  client gets a new configure. Clients can also ask for a new spot at runtime with
+  `xdg_popup.reposition` (`xdg_wm_base` is advertised as version 3): the compositor applies
+  the new positioner, answers `repositioned` with the same token, then sends the new
+  configure.
+- **Dismissal**: a press inside an open popup reaches the client; a press outside dismisses
+  it. If the client took an `xdg_popup.grab`, wlroots ends the grab, sends `popup_done` and
+  forwards the press as usual. If the client did **not** take a grab (menus and tooltips that
+  want to stay open while you interact elsewhere, or that forgot to grab), the compositor
+  itself sends `popup_done` and swallows that one press so the click only closes the menu.
 - **Closed**: `SUPER+Q` while a layer holds the keyboard sends that layer the protocol's
   `closed` event (it closes the launcher/menu, not the window underneath), and on quit every
   layer surface is sent `closed` before the display is flushed and torn down, so bars and
@@ -99,6 +115,20 @@ Click the left mouse button on the `menu` button to open its popup
 (`./tools/gen/vpointer click none left 90 16`), click inside the popup for an item, click
 outside to dismiss it, and press `SUPER+Q` while the menu or a launcher holds the keyboard to
 send it `closed` (`wtype -M logo -k q -m logo`).
+
+Popup placements have their own presets: `./tools/gen/vlayer flip &` is a bottom-left bar
+whose menu asks to `flip_y|slide_y` and must appear above the bar (click `90 704`);
+`./tools/gen/vlayer slide &` is a full-width bottom bar with a right-edge button whose menu
+asks to `slide_x|flip_y|slide_y` (click `1240 704`); `./tools/gen/vlayer reposition &` is a
+top bar whose non-grabbing menu moves to x=600 when you click an item inside it; and
+`./tools/gen/vlayer nograb &` is the top-bar menu without a grab, so an outside click must
+still dismiss it.
+
+![A bottom bar menu flipped above its bar after the bar's exclusive zone made it overflow](artifacts/popup-flip.png)
+
+![A right-edge menu slid left so it stays inside the output](artifacts/popup-slide.png)
+
+![A non-grabbing popup moved by xdg_popup.reposition from the left to x=600](artifacts/popup-reposition.png)
 
 ## Build and run
 
@@ -198,6 +228,31 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     there logs `button ... on popup` and `menu item clicked at 100,68`; keys typed with
     `wtype` reach the client while the popup is open. Clicking a window outside the popup
     logs `pointer leave popup` and `popup done` and the popup disappears; the layer stays.
+  - Popup constraints, with `vlayer flip` (180×32 bottom-left bar, popup 200×140 anchored
+    bottom-left/bottom-right asking `flip_y|slide_y`): the client logs `popup configure at
+    0,-140 200x140`, and `grim` shows it at (0,548)–(200,688) above the bar
+    (`artifacts/popup-flip.png`). Clicking inside reaches the popup; starting
+    `vlayer bottom` (a full-width 40px exclusive bar) shrinks the usable area and the
+    compositor re-places the popup with `popup configure at 0,-148 200x140`. An outside
+    click on a window ends the grab with `popup done`.
+  - Popup sliding, with `vlayer slide` (1280×32 bottom bar, button at x 1200–1280, popup
+    220×140 asking `slide_x|flip_y|slide_y`): `popup configure at 1060,-140 220x140`;
+    `grim` shows it at (1060,548)–(1279,687), flush with the right edge above the bar
+    (`artifacts/popup-slide.png`). Inside clicks reach the popup; outside clicks send
+    `popup done`.
+  - Client-driven reposition and non-grab dismissal, with `vlayer reposition` (1280×32 top
+    bar, popup opened with no `xdg_popup.grab`): `popup configure at 0,32 200x140`, and a
+    click inside it makes the client send `xdg_popup.reposition` (token 0x2222). The
+    compositor logs `popup repositioned`; the client logs `repositioned token=8738`
+    **before** `popup configure at 600,32 200x140`, and `grim` shows the popup at
+    (600,32)–(799,171) (`artifacts/popup-reposition.png`). Clicking the bar outside the
+    no-grab popup logs `dismissed popup on outside click` in the compositor and `popup
+    done` in the client, and the client gets **no** button press for that click. `vlayer
+    nograb` shows the same outside-click dismissal on the original top-bar menu preset.
+  - Regression after the popup changes: `vlayer menu` with a grab still opens at 0,32,
+    takes an inside click, and closes on an outside click; `SUPER+Q` with a layer keyboard
+    still logs `closed by compositor`; `SUPER+Shift+Q` still sends `closed` to all layers
+    and exits cleanly with no errors in the compositor log.
   - `SUPER+Q` while the menu layer holds the keyboard logs `asked layer surface to close`
     in the compositor and `closed by compositor` in the client, which destroys its surface
     and exits (compositor logs unmap/destroy); both terminals stay open and the tiling
@@ -209,12 +264,16 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
 - Client-initiated `request_move` / `request_resize` (e.g. dragging a client's own title
   bar or edge) are wired to the same grab code but not exercised live, since `foot` does
   not send them.
-- Layer shell is deliberately minimal beyond the placement policy: popups are placed from
-  the client's positioner only (no flipping/sliding to keep them on-screen, no
-  `xdg_popup.reposition`), dismissal on an outside click relies on the client taking an
-  `xdg_popup.grab` (non-grabbing popups stay until their client closes them), there is no
-  session-lock or `set_layer`-specific handling (a changed layer is reparented on commit),
-  and layer surfaces are placed on the single output only.
+- Popups: the compositor tracks up to 32 popups at once; repositioning moves the popup
+  visually at once and waits for the client's next configure to commit the final size (it
+  does not delay the move until the configure is acknowledged). A popup whose parent surface
+  is not tracked by the compositor stays at the output origin. Nested popup chains are
+  placed relative to the top-level parent's origin only. The popup box is always the
+  single output's usable area.
+- Layer shell is deliberately minimal beyond the placement policy: there is no session-lock
+  or `set_layer`-specific handling (a changed layer is reparented on commit), and layer
+  surfaces are placed on the single output only. `xdg_wm_base` is advertised as version 3
+  just so `xdg_popup.reposition` is available to clients; nothing newer is implemented.
 - Everything that makes Hyprland Hyprland beyond tiling is still open: XWayland, maximize,
   animations, per-window rules, multiple outputs, config reload, input configuration,
   idle/session-lock.

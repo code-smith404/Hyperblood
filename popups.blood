@@ -1,0 +1,291 @@
+// Popup policy: where xdg popups go, how they are kept on screen, and when an
+// outside click dismisses them. Pure geometry and protocol constants only; the
+// C bridge reads wlroots' popup/positioner state into a PopupInfo and applies
+// the geometry this file returns.
+//
+// Mirrors xdg-shell's xdg_positioner placement (wlroots 0.15's
+// wlr_xdg_positioner_get_geometry) and its constraint_adjustment bits:
+//   slide_x=1 slide_y=2 flip_x=4 flip_y=8 resize_x=16 resize_y=32
+//
+// Note: the positioner's anchor and gravity are small enum values (0..8), not
+// bit flags, and are NOT the same values as the layer-shell anchor bits in
+// layers.blood. They are spelled out here as XDG_ANCHOR_*.
+
+namespace hyprblood
+
+pub const MAX_POPUPS: u64 = 32
+
+pub const ADJ_SLIDE_X: u32 = 1
+pub const ADJ_SLIDE_Y: u32 = 2
+pub const ADJ_FLIP_X: u32 = 4
+pub const ADJ_FLIP_Y: u32 = 8
+pub const ADJ_RESIZE_X: u32 = 16
+pub const ADJ_RESIZE_Y: u32 = 32
+
+// xdg_positioner anchor / gravity enum (they share the same values)
+pub const XDG_ANCHOR_NONE: u32 = 0
+pub const XDG_ANCHOR_TOP: u32 = 1
+pub const XDG_ANCHOR_BOTTOM: u32 = 2
+pub const XDG_ANCHOR_LEFT: u32 = 3
+pub const XDG_ANCHOR_RIGHT: u32 = 4
+pub const XDG_ANCHOR_TOP_LEFT: u32 = 5
+pub const XDG_ANCHOR_BOTTOM_LEFT: u32 = 6
+pub const XDG_ANCHOR_TOP_RIGHT: u32 = 7
+pub const XDG_ANCHOR_BOTTOM_RIGHT: u32 = 8
+
+// parent kinds for PopupInfo.parent_kind
+pub const PARENT_NONE: u32 = 0
+pub const PARENT_VIEW: u32 = 1
+pub const PARENT_LAYER: u32 = 2
+
+/// Snapshot of one popup as the bridge sees it: the raw positioner handed to
+/// `xdg_surface.get_popup` (or `xdg_popup.reposition`), its parent, and whether
+/// the client currently holds an xdg_popup grab. Field order must match the C
+/// struct `hb_popup_info` in bridge.c (hb_popup_read fills this).
+@repr(C) @derive(Copy)
+pub struct PopupInfo {
+    ax: i32,
+    ay: i32,
+    aw: i32,
+    ah: i32,
+    anchor: u32,
+    gravity: u32,
+    size_w: i32,
+    size_h: i32,
+    off_x: i32,
+    off_y: i32,
+    adjustment: u32,
+    grabbed: u32,
+    parent_kind: u32,
+    _pad: u32,
+    parent: u64,
+}
+
+/// One popup tracked by the compositor. `handle` is the bridge's id; `rx..rh`
+/// is the geometry we asked for relative to the parent surface, `sx..sh` the
+/// same rectangle in output coordinates (used for click-inside tests).
+@repr(C) @derive(Copy)
+pub struct PopupSlot {
+    present: u32,
+    placed: u32,
+    handle: u64,
+    info: PopupInfo,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+}
+
+pub fn empty_popup_info() -> PopupInfo {
+    PopupInfo {
+        ax: 0, ay: 0, aw: 0, ah: 0,
+        anchor: 0, gravity: 0,
+        size_w: 0, size_h: 0, off_x: 0, off_y: 0,
+        adjustment: 0, grabbed: 0,
+        parent_kind: PARENT_NONE, _pad: 0, parent: 0,
+    }
+}
+
+pub fn empty_popup() -> PopupSlot {
+    PopupSlot {
+        present: 0, placed: 0, handle: 0, info: empty_popup_info(),
+        rx: 0, ry: 0, rw: 0, rh: 0,
+        sx: 0, sy: 0, sw: 0, sh: 0,
+    }
+}
+
+fn has_top(v: u32) -> bool {
+    v == XDG_ANCHOR_TOP || v == XDG_ANCHOR_TOP_LEFT || v == XDG_ANCHOR_TOP_RIGHT
+}
+
+fn has_bottom(v: u32) -> bool {
+    v == XDG_ANCHOR_BOTTOM || v == XDG_ANCHOR_BOTTOM_LEFT || v == XDG_ANCHOR_BOTTOM_RIGHT
+}
+
+fn has_left(v: u32) -> bool {
+    v == XDG_ANCHOR_LEFT || v == XDG_ANCHOR_TOP_LEFT || v == XDG_ANCHOR_BOTTOM_LEFT
+}
+
+fn has_right(v: u32) -> bool {
+    v == XDG_ANCHOR_RIGHT || v == XDG_ANCHOR_TOP_RIGHT || v == XDG_ANCHOR_BOTTOM_RIGHT
+}
+
+/// Swap left/right in an anchor or gravity value (same table for both).
+pub fn invert_x(v: u32) -> u32 {
+    if v == XDG_ANCHOR_LEFT {
+        XDG_ANCHOR_RIGHT
+    } else if v == XDG_ANCHOR_RIGHT {
+        XDG_ANCHOR_LEFT
+    } else if v == XDG_ANCHOR_TOP_LEFT {
+        XDG_ANCHOR_TOP_RIGHT
+    } else if v == XDG_ANCHOR_TOP_RIGHT {
+        XDG_ANCHOR_TOP_LEFT
+    } else if v == XDG_ANCHOR_BOTTOM_LEFT {
+        XDG_ANCHOR_BOTTOM_RIGHT
+    } else if v == XDG_ANCHOR_BOTTOM_RIGHT {
+        XDG_ANCHOR_BOTTOM_LEFT
+    } else {
+        v
+    }
+}
+
+/// Swap top/bottom in an anchor or gravity value.
+pub fn invert_y(v: u32) -> u32 {
+    if v == XDG_ANCHOR_TOP {
+        XDG_ANCHOR_BOTTOM
+    } else if v == XDG_ANCHOR_BOTTOM {
+        XDG_ANCHOR_TOP
+    } else if v == XDG_ANCHOR_TOP_LEFT {
+        XDG_ANCHOR_BOTTOM_LEFT
+    } else if v == XDG_ANCHOR_BOTTOM_LEFT {
+        XDG_ANCHOR_TOP_LEFT
+    } else if v == XDG_ANCHOR_TOP_RIGHT {
+        XDG_ANCHOR_BOTTOM_RIGHT
+    } else if v == XDG_ANCHOR_BOTTOM_RIGHT {
+        XDG_ANCHOR_TOP_RIGHT
+    } else {
+        v
+    }
+}
+
+/// Positioner geometry relative to the parent surface, as the protocol defines
+/// it: the anchor picks a point on the anchor rect, the gravity picks which
+/// corner of the popup sits on that point, and the offset is added.
+pub fn positioner_geometry(info: PopupInfo, anchor: u32, gravity: u32) -> Geo {
+    let x: i32 = info.off_x
+    x += if has_left(anchor) {
+        info.ax
+    } else if has_right(anchor) {
+        info.ax + info.aw
+    } else {
+        info.ax + info.aw / 2
+    }
+    x -= if has_left(gravity) {
+        info.size_w
+    } else if !has_right(gravity) {
+        info.size_w / 2
+    } else {
+        0
+    }
+    let y: i32 = info.off_y
+    y += if has_top(anchor) {
+        info.ay
+    } else if has_bottom(anchor) {
+        info.ay + info.ah
+    } else {
+        info.ay + info.ah / 2
+    }
+    y -= if has_top(gravity) {
+        info.size_h
+    } else if !has_bottom(gravity) {
+        info.size_h / 2
+    } else {
+        0
+    }
+    Geo { x: x, y: y, w: info.size_w, h: info.size_h }
+}
+
+/// How far a popup at `screen_x` has to move to fit in `box`: 0 when it fits,
+/// positive when it starts before the box's left edge, negative when it runs
+/// past the right edge.
+fn overflow_x(box: Geo, screen_x: i32, w: i32) -> i32 {
+    if screen_x < box.x {
+        box.x - screen_x
+    } else if screen_x + w > box.x + box.w {
+        box.x + box.w - (screen_x + w)
+    } else {
+        0
+    }
+}
+
+fn overflow_y(box: Geo, screen_y: i32, h: i32) -> i32 {
+    if screen_y < box.y {
+        box.y - screen_y
+    } else if screen_y + h > box.y + box.h {
+        box.y + box.h - (screen_y + h)
+    } else {
+        0
+    }
+}
+
+/// Where a popup ends up relative to its parent surface. `parent_x, parent_y`
+/// is the parent's origin on the output and `box` the output area the popup
+/// must stay inside. Without the matching constraint_adjustment bit a popup
+/// keeps the positioner's raw position, even when that is off-screen.
+///
+/// Order of adjustments (the protocol's order, as wlroots does it): flip first
+/// (and keep a flip only if it actually resolves the overflow), then slide,
+/// then shrink with resize.
+pub fn popup_place(info: PopupInfo, parent_x: i32, parent_y: i32, box: Geo) -> Geo {
+    let a0 = info.anchor
+    let gr0 = info.gravity
+    let g0 = positioner_geometry(info, a0, gr0)
+    let ox0 = overflow_x(box, parent_x + g0.x, g0.w)
+    let oy0 = overflow_y(box, parent_y + g0.y, g0.h)
+    if ox0 == 0 && oy0 == 0 {
+        return g0
+    }
+
+    // 1. flip: mirror the anchor and gravity on the overflowing axes
+    let flip_x = ox0 != 0 && (info.adjustment & ADJ_FLIP_X) != 0
+    let flip_y = oy0 != 0 && (info.adjustment & ADJ_FLIP_Y) != 0
+    let a1 = if flip_x { invert_x(a0) } else { a0 }
+    let gr1x = if flip_x { invert_x(gr0) } else { gr0 }
+    let gr1 = if flip_y { invert_y(gr1x) } else { gr1x }
+    let a1y = if flip_y { invert_y(a1) } else { a1 }
+    let g1 = positioner_geometry(info, a1y, gr1)
+    let ox1 = overflow_x(box, parent_x + g1.x, g1.w)
+    let oy1 = overflow_y(box, parent_y + g1.y, g1.h)
+    if ox1 == 0 && oy1 == 0 {
+        return g1
+    }
+    // an axis whose flip did not fix the overflow goes back to the original
+    let keep_x = flip_x && ox1 == 0
+    let keep_y = flip_y && oy1 == 0
+    let a2x = if keep_x { invert_x(a0) } else { a0 }
+    let gr2x = if keep_x { invert_x(gr0) } else { gr0 }
+    let a2 = if keep_y { invert_y(a2x) } else { a2x }
+    let gr2 = if keep_y { invert_y(gr2x) } else { gr2x }
+    let g2 = positioner_geometry(info, a2, gr2)
+
+    // 2. slide: shift along the overflowing axes, as far as needed
+    let ox2 = overflow_x(box, parent_x + g2.x, g2.w)
+    let oy2 = overflow_y(box, parent_y + g2.y, g2.h)
+    if ox2 != 0 && (info.adjustment & ADJ_SLIDE_X) != 0 {
+        g2.x += ox2
+    }
+    if oy2 != 0 && (info.adjustment & ADJ_SLIDE_Y) != 0 {
+        g2.y += oy2
+    }
+    // a popup wider than the box still starts at the box's left/top edge
+    let sx3 = parent_x + g2.x
+    let sy3 = parent_y + g2.y
+    if sx3 < box.x && (info.adjustment & ADJ_SLIDE_X) != 0 {
+        g2.x += box.x - sx3
+    }
+    if sy3 < box.y && (info.adjustment & ADJ_SLIDE_Y) != 0 {
+        g2.y += box.y - sy3
+    }
+
+    // 3. resize: shrink the width/height that still runs past the far edge
+    let ox3 = overflow_x(box, parent_x + g2.x, g2.w)
+    let oy3 = overflow_y(box, parent_y + g2.y, g2.h)
+    if ox3 < 0 && (info.adjustment & ADJ_RESIZE_X) != 0 {
+        let nw = g2.w + ox3
+        g2.w = if nw < 1 { 1 } else { nw }
+    }
+    if oy3 < 0 && (info.adjustment & ADJ_RESIZE_Y) != 0 {
+        let nh = g2.h + oy3
+        g2.h = if nh < 1 { 1 } else { nh }
+    }
+    g2
+}
+
+/// True when `(x, y)` lies inside the output rectangle of `slot`.
+pub fn popup_contains(slot: PopupSlot, x: i32, y: i32) -> bool {
+    x >= slot.sx && x < slot.sx + slot.sw && y >= slot.sy && y < slot.sy + slot.sh
+}

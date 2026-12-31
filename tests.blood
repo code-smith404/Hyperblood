@@ -322,3 +322,164 @@ test "the layer table finds, reuses and frees slots" {
     assert free_layer(t) == -1
     assert layer_slot_for(mut t, 0xffff) == -1
 }
+
+// ── popups: positioner placement, constraints and dismissal ─────────────────
+
+fn popup_with(ax: i32, ay: i32, aw: i32, ah: i32, anchor: u32, gravity: u32,
+              w: i32, h: i32, adjustment: u32) -> PopupInfo {
+    let i = empty_popup_info()
+    i.ax = ax
+    i.ay = ay
+    i.aw = aw
+    i.ah = ah
+    i.anchor = anchor
+    i.gravity = gravity
+    i.size_w = w
+    i.size_h = h
+    i.adjustment = adjustment
+    i
+}
+
+test "invert_x and invert_y mirror the xdg_positioner anchor enum" {
+    assert invert_x(XDG_ANCHOR_LEFT) == XDG_ANCHOR_RIGHT
+    assert invert_x(XDG_ANCHOR_TOP_RIGHT) == XDG_ANCHOR_TOP_LEFT
+    assert invert_x(XDG_ANCHOR_BOTTOM_LEFT) == XDG_ANCHOR_BOTTOM_RIGHT
+    assert invert_x(XDG_ANCHOR_TOP) == XDG_ANCHOR_TOP
+    assert invert_y(XDG_ANCHOR_TOP_LEFT) == XDG_ANCHOR_BOTTOM_LEFT
+    assert invert_y(XDG_ANCHOR_BOTTOM_RIGHT) == XDG_ANCHOR_TOP_RIGHT
+    assert invert_y(XDG_ANCHOR_LEFT) == XDG_ANCHOR_LEFT
+    assert invert_y(XDG_ANCHOR_NONE) == XDG_ANCHOR_NONE
+}
+
+test "positioner geometry places the popup's gravity corner on the anchor point" {
+    // anchor rectangle (10, 20, 100, 40), bottom-right anchor point = (110, 60)
+    let info = popup_with(10, 20, 100, 40, XDG_ANCHOR_BOTTOM_RIGHT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 220, 140, 0)
+    let g = positioner_geometry(info, info.anchor, info.gravity)
+    assert g.x == 110 && g.y == 60 && g.w == 220 && g.h == 140
+    // top-left gravity puts the popup above-left of the point
+    let t = positioner_geometry(info, info.anchor, XDG_ANCHOR_TOP_LEFT)
+    assert t.x == -110 && t.y == -80
+    // no anchor centres on the anchor rect, no gravity centres on the point
+    let none = positioner_geometry(info, XDG_ANCHOR_NONE, XDG_ANCHOR_NONE)
+    assert none.x == 10 + 50 - 110 && none.y == 20 + 20 - 70
+    // the offset moves the anchor point before gravity is applied
+    let shifted = popup_with(10, 20, 100, 40, XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 220, 140, 0)
+    shifted.off_x = 7
+    shifted.off_y = -3
+    let d = positioner_geometry(shifted, shifted.anchor, shifted.gravity)
+    assert d.x == 17 && d.y == 17
+}
+
+test "without constraint bits a popup keeps its raw position, even off-screen" {
+    let box = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    // menu hanging below a bottom bar (bar origin y=688, anchor rect at its top edge)
+    let info = popup_with(0, 0, 200, 32, XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 220, 140, 0)
+    let g = popup_place(info, 0, 688, box)
+    assert g.x == 0 && g.y == 32 && g.w == 220 && g.h == 140
+    assert 688 + g.y + g.h > 720
+}
+
+test "flip_y puts a bottom bar menu above the bar" {
+    let box = Geo { x: 0, y: 0, w: 1280, h: 688 }
+    let info = popup_with(0, 0, 200, 32, XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 220, 140, ADJ_FLIP_Y)
+    let g = popup_place(info, 0, 688, box)
+    assert g.x == 0 && g.y == -140 && g.w == 220 && g.h == 140
+    // screen rect stays inside the usable area (above the bar)
+    assert 688 + g.y == 548 && 688 + g.y + g.h == 688
+}
+
+test "flip_x mirrors a right-edge menu to the other side of its anchor" {
+    let box = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let info = popup_with(1150, 0, 50, 20, XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 220, 100, ADJ_FLIP_X)
+    let g = popup_place(info, 0, 100, box)
+    // anchor point (1150, 0), flipped to top-right: x = 1200 - 220
+    assert g.x == 980 && g.y == 0
+    assert g.x + g.w == 1200
+}
+
+test "a flip that does not resolve the overflow is reverted" {
+    let box = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    // wider than the box: neither the raw nor the flipped side fits
+    let info = popup_with(1000, 0, 10, 10, XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 1400, 100, ADJ_FLIP_X)
+    let g = popup_place(info, 0, 100, box)
+    assert g.x == 1000 && g.w == 1400
+}
+
+test "slide_x shifts a right-edge menu back inside the output" {
+    let box = Geo { x: 0, y: 0, w: 1280, h: 688 }
+    // bottom bar full width; button at x 1200..1280, layer origin (0, 688)
+    let info = popup_with(1200, 0, 80, 32, XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 220, 140, ADJ_SLIDE_X | ADJ_FLIP_Y)
+    let g = popup_place(info, 0, 688, box)
+    assert g.x == 1060 && g.y == -140
+    // screen rect ends exactly at the right edge
+    assert g.x + g.w == 1280 && 688 + g.y + g.h == 688
+}
+
+test "sliding a popup wider than the box pins it to the left edge" {
+    let box = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let info = popup_with(1000, 0, 10, 10, XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 1400, 100, ADJ_FLIP_X | ADJ_SLIDE_X)
+    let g = popup_place(info, 0, 100, box)
+    assert g.x == 0 && g.w == 1400
+}
+
+test "slide_y lifts a menu that would hang below the usable area" {
+    let box = Geo { x: 0, y: 30, w: 1280, h: 690 }
+    // parent at y=60, anchor point 60 below it (screen y=120), popup 640 tall:
+    // raw screen rect 120..760 overflows the 720 bottom edge by 40
+    let info = popup_with(0, 30, 200, 30, XDG_ANCHOR_BOTTOM_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 200, 640, ADJ_SLIDE_Y)
+    let g = popup_place(info, 0, 60, box)
+    assert g.y == 20
+    assert 60 + g.y == 80 && 60 + g.y + g.h == 720
+    assert 60 + g.y >= box.y
+}
+
+test "resize_x shrinks a too-wide popup to the output edge" {
+    let box = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let info = popup_with(1000, 0, 10, 10, XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 400, 100, ADJ_RESIZE_X)
+    let g = popup_place(info, 0, 100, box)
+    assert g.x == 1000 && g.y == 0 && g.w == 280 && g.h == 100
+    assert g.x + g.w == 1280
+    // never shrinks below one pixel
+    let edge = popup_with(1279, 0, 10, 10, XDG_ANCHOR_TOP_LEFT,
+        XDG_ANCHOR_BOTTOM_RIGHT, 400, 100, ADJ_RESIZE_X)
+    let e = popup_place(edge, 0, 100, box)
+    assert e.w == 1
+}
+
+test "popup_contains tests the popup's output rectangle" {
+    let p = empty_popup()
+    p.sx = 100
+    p.sy = 50
+    p.sw = 200
+    p.sh = 140
+    assert popup_contains(p, 100, 50)
+    assert popup_contains(p, 299, 189)
+    assert !popup_contains(p, 300, 189)
+    assert !popup_contains(p, 100, 190)
+    assert !popup_contains(p, 99, 50)
+    // an empty slot never claims a point
+    let z = empty_popup()
+    assert !popup_contains(z, 0, 0)
+}
+
+test "the popup table finds, reuses and frees slots" {
+    let t = new_state(0)
+    assert find_popup(t, 0x700) == -1
+    assert free_popup(t) == 0
+    t.popups[0].present = 1
+    t.popups[0].handle = 0x700
+    assert find_popup(t, 0x700) == 0
+    assert free_popup(t) == 1
+    t.popups[0] = empty_popup()
+    assert find_popup(t, 0x700) == -1
+}
