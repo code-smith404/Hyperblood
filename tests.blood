@@ -681,3 +681,32 @@ test "swap_in_stack trades the whole slot with the neighbouring tiled window" {
     s.focused = 0x999
     assert !swap_in_stack(mut s, 1)
 }
+
+test "switching back to a workspace refocuses the window that had focus there" {
+    let s = new_state(0)
+    // three windows on workspace 1, one on workspace 2
+    let a = { let _ = slot_for(mut s, 0x10); find_slot(s, 0x10).to_u64() }
+    let b = { let _ = slot_for(mut s, 0x20); find_slot(s, 0x20).to_u64() }
+    let c = { let _ = slot_for(mut s, 0x40); find_slot(s, 0x40).to_u64() }
+    s.views[a].present = 1; s.views[a].mapped = 1; s.views[a].ws = 1; s.views[a].handle = 0x10
+    s.views[b].present = 1; s.views[b].mapped = 1; s.views[b].ws = 1; s.views[b].handle = 0x20
+    s.views[c].present = 1; s.views[c].mapped = 1; s.views[c].ws = 2; s.views[c].handle = 0x40
+    s.ws = 2
+    s.last_focus[2] = 0x40
+    s.last_focus[1] = 0x20
+    // the remembered window wins over the first in the table
+    assert focus_target_on_ws(s, 1) == 0x20
+    assert focus_target_on_ws(s, 2) == 0x40
+    // nothing remembered: fall back to the first mapped window
+    s.last_focus[1] = 0
+    assert focus_target_on_ws(s, 1) == 0x10
+    // remembered a window that has gone: still falls back
+    s.last_focus[1] = 0x99
+    assert focus_target_on_ws(s, 1) == 0x10
+    // remembered a window that moved to another workspace: falls back
+    s.last_focus[1] = 0x40
+    assert focus_target_on_ws(s, 2) == 0x40
+    assert focus_target_on_ws(s, 1) == 0x10
+    // an empty workspace has nothing to focus
+    assert focus_target_on_ws(s, 5) == 0
+}

@@ -139,6 +139,7 @@ pub struct State {
     grab_w: i32,
     grab_h: i32,
     cfg: Config,
+    last_focus: [u64; 10],
 }
 
 pub fn empty_slot() -> ViewSlot {
@@ -175,6 +176,7 @@ pub fn new_state(hub: u64) -> State {
         grab_w: 0,
         grab_h: 0,
         cfg: default_config(),
+        last_focus: [0; 10],
     }
 }
 
@@ -232,6 +234,27 @@ pub fn ws_tiled_count(s: State, ws: u32) -> u64 {
         i += 1
     }
     n
+}
+
+/// The window to focus after switching to `ws`: whichever one was focused there
+/// last, as long as it is still mapped on that workspace, else the first mapped
+/// window. Returns 0 for an empty workspace.
+pub fn focus_target_on_ws(s: State, ws: u32) -> u64 {
+    let stick: u64 = if ws >= 1 && ws <= 9 { s.last_focus[ws.to_u64()] } else { 0 }
+    let found: u64 = 0
+    if stick != 0 {
+        let idx = find_slot(s, stick)
+        if idx >= 0 {
+            let i = idx.to_u64()
+            if s.views[i].mapped != 0 && s.views[i].ws == ws {
+                found = stick
+            }
+        }
+    }
+    if found == 0 {
+        found = first_on_ws(s, ws)
+    }
+    found
 }
 
 pub fn first_on_ws(s: State, ws: u32) -> u64 {
@@ -367,6 +390,14 @@ pub fn focus_view(mut s: State, handle: u64) needs { Hub } {
     if s.focused != handle || s.kb_layer != 0 {
         s.focused = handle
         s.kb_layer = 0
+        let idx = find_slot(s, handle)
+        if idx >= 0 {
+            let i = idx.to_u64()
+            let ws = s.views[i].ws
+            if ws >= 1 && ws <= 9 {
+                s.last_focus[ws.to_u64()] = handle
+            }
+        }
         let _ = Hub.focus_view(s.hub, handle)
     }
 }
@@ -408,7 +439,7 @@ pub fn switch_ws(mut s: State, target: u32) needs { Hub } {
         if !focused_here {
             s.focused = 0
             let _ = Hub.focus_view(s.hub, 0)
-            let pick = first_on_ws(s, target)
+            let pick = focus_target_on_ws(s, target)
             if pick != 0 {
                 focus_view(mut s, pick)
             }
