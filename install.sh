@@ -8,23 +8,28 @@
 #
 #   <prefix>/opt/hyperblood/hyprblood   the compositor
 #   <prefix>/opt/hyperblood/defaults/   bar, wallpaper, launcher theme, fonts
-#   <prefix>/bin/hyprblood              symlink to it
+#   <prefix>/opt/hyperblood/wlroots/    wlroots 0.15.1, when the system has none
+#   <prefix>/bin/hyprblood              symlink (or a wrapper setting the loader path)
 #
 # <prefix> is ~/.local (or /usr/local as root); override with --prefix DIR.
 # Running the script from inside a HyperBlood checkout builds that checkout
 # instead of cloning, which is handy for testing local changes.
 #
-# Tested on Debian 12 / Ubuntu with wlroots 0.15. Fedora and Arch are handled
-# best-effort: HyperBlood needs wlroots 0.15, and newer distro packages of
-# wlroots may not compile until the bridge is updated.
+# HyperBlood targets wlroots 0.15. Debian 12 / Ubuntu ship it as libwlroots-dev;
+# Arch, Fedora and other rolling distros ship newer wlroots, so the installer
+# builds wlroots 0.15.1 from source into the bundle instead. Verified on
+# Debian 12 and with the bundled-wlroots path; see the README for package lists
+# per distro.
 set -eu
 
 REPO_URL="${HYPRBLOOD_REPO_URL:-https://github.com/code-smith404/Hyperblood.git}"
 REF="${HYPRBLOOD_REF:-main}"
 BLOOD_VERSION="${BLOOD_VERSION:-0.0.28}"
+WLR_VERSION="${WLR_VERSION:-0.15.1}"
 PREFIX="${PREFIX:-}"
 SKIP_DEPS=0
 SKIP_OPTIONAL=0
+FORCE_WLR=0
 
 say() { printf 'hyperblood-install: %s\n' "$*" >&2; }
 die() { printf 'hyperblood-install: error: %s\n' "$*" >&2; exit 1; }
@@ -39,9 +44,10 @@ Options:
   --ref REF        git branch or tag to build (default: main)
   --no-deps        skip installing system packages
   --no-optional    skip the optional default-look tools (swaybg waybar wofi foot)
+  --build-wlroots  build wlroots 0.15.1 into the bundle even if the system has 0.15
   -h, --help       show this help
 
-Environment: HYPRBLOOD_REPO_URL, HYPRBLOOD_REF, BLOOD_VERSION, BLOOD_CC
+Environment: HYPRBLOOD_REPO_URL, HYPRBLOOD_REF, BLOOD_VERSION, WLR_VERSION, BLOOD_CC
 EOF
 }
 
@@ -73,6 +79,10 @@ while [ $# -gt 0 ]; do
             SKIP_OPTIONAL=1
             shift
             ;;
+        --build-wlroots)
+            FORCE_WLR=1
+            shift
+            ;;
         -h | --help)
             usage
             exit 0
@@ -97,6 +107,16 @@ esac
 # drop a trailing slash so $PREFIX/bin never becomes //bin
 PREFIX=${PREFIX%/}
 [ -n "$PREFIX" ] || PREFIX=/
+DEST="$PREFIX/opt/hyperblood"
+
+CLEANUP=""
+cleanup() {
+    if [ -n "$CLEANUP" ]; then
+        rm -rf "$CLEANUP"
+    fi
+}
+trap cleanup EXIT INT TERM
+CLEANUP=$(mktemp -d) || die "mktemp failed"
 
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -123,19 +143,32 @@ install_deps() {
         fi
     elif command -v dnf >/dev/null 2>&1; then
         say "installing build dependencies with dnf (Fedora)"
-        say "note: HyperBlood targets wlroots 0.15; Fedora's wlroots may be newer"
         as_root dnf install -y clang gcc wayland-devel wayland-protocols-devel \
             libxkbcommon-devel libdrm-devel pixman-devel lua-devel pkgconf-pkg-config \
-            git curl wlroots-devel
+            git curl tar meson ninja-build
+        # tools and extra headers needed only when wlroots 0.15.1 is built here
+        as_root dnf install -y mesa-libgbm-devel mesa-libEGL-devel mesa-libGLES-devel \
+            libudev-devel libseat-devel libinput-devel libxcb-devel \
+            xcb-util-wm-devel xcb-util-renderutil-devel xcb-util-image-devel \
+            xcb-util-keysyms-devel libX11-devel xorg-x11-server-Xwayland-devel ||
+            say "some wlroots build headers from Fedora were not available; the build will say which one is missing"
         if [ "$SKIP_OPTIONAL" -eq 0 ]; then
             as_root dnf install -y swaybg waybar wofi foot ||
                 say "optional tools (swaybg waybar wofi foot) were not all available; continuing without them"
         fi
     elif command -v pacman >/dev/null 2>&1; then
         say "installing build dependencies with pacman (Arch)"
-        say "note: HyperBlood targets wlroots 0.15; Arch's wlroots may be newer"
-        as_root pacman -Sy --needed --noconfirm clang make wayland wayland-protocols \
-            libxkbcommon libdrm pixman lua pkgconf git curl wlroots
+        # Arch's official repos have no wlroots 0.15 (and no package called just
+        # "wlroots" on every mirror), so wlroots 0.15.1 is built into the bundle;
+        # these are the packages that build needs. lua54 provides lua5.4.
+        as_root pacman -Sy --needed --noconfirm clang gcc make \
+            wayland wayland-protocols libxkbcommon libdrm pixman lua54 \
+            pkgconf git curl tar meson ninja
+        as_root pacman -S --needed --noconfirm \
+            mesa libglvnd libinput libseat systemd-libs libxcb \
+            xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
+            libx11 xorg-xwayland hwdata ||
+            say "some wlroots build packages from Arch were not available; the build will say which one is missing"
         if [ "$SKIP_OPTIONAL" -eq 0 ]; then
             as_root pacman -S --needed --noconfirm swaybg waybar wofi foot ||
                 say "optional tools (swaybg waybar wofi foot) were not all available; continuing without them"
@@ -157,6 +190,58 @@ install_blood() {
     command -v blood >/dev/null 2>&1 || die "Blood was installed but blood is not on PATH; add ~/.blood/bin to PATH and re-run"
 }
 
+# Sets WLR_BUNDLED=1 and CPATH/LIBRARY_PATH when wlroots 0.15.1 is built into
+# $DEST/wlroots; otherwise uses the system's wlroots 0.15 package.
+ensure_wlroots() {
+    WLR_BUNDLED=0
+    wlr_ok=0
+    if [ "$FORCE_WLR" -eq 0 ] && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists wlroots 2>/dev/null; then
+        wlr_ver=$(pkg-config --modversion wlroots 2>/dev/null || true)
+        case "$wlr_ver" in
+            0.15.*) wlr_ok=1 ;;
+            *) say "system wlroots is $wlr_ver, HyperBlood needs 0.15.x — building wlroots $WLR_VERSION into the bundle" ;;
+        esac
+    fi
+    if [ "$wlr_ok" -eq 1 ]; then
+        say "using system wlroots $wlr_ver"
+        rm -rf "$DEST/wlroots"
+        return
+    fi
+
+    command -v curl >/dev/null 2>&1 || die "curl is needed to download wlroots $WLR_VERSION"
+    command -v tar >/dev/null 2>&1 || die "tar is needed to unpack wlroots $WLR_VERSION"
+    command -v meson >/dev/null 2>&1 || die "meson is needed to build wlroots $WLR_VERSION (e.g. apt-get install meson ninja-build, pacman -S meson ninja)"
+    command -v ninja >/dev/null 2>&1 || die "ninja is needed to build wlroots $WLR_VERSION (e.g. apt-get install ninja-build, pacman -S ninja)"
+
+    wdir="$CLEANUP/wlroots"
+    wlog="$wdir/build.log"
+    mkdir -p "$wdir/src"
+    say "downloading wlroots $WLR_VERSION"
+    curl -fsSL "https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/$WLR_VERSION/wlroots-$WLR_VERSION.tar.gz" \
+        -o "$wdir/wlroots.tar.gz" || die "could not download wlroots $WLR_VERSION"
+    tar xzf "$wdir/wlroots.tar.gz" -C "$wdir/src" || die "could not unpack wlroots $WLR_VERSION"
+
+    say "building wlroots $WLR_VERSION into $DEST/wlroots (about a minute)"
+    rm -rf "$DEST/wlroots"
+    if ! meson setup "$wdir/build" "$wdir/src/wlroots-$WLR_VERSION" \
+        --prefix="$DEST/wlroots" --libdir=lib --buildtype=release \
+        -Dexamples=false -Dwerror=false >"$wlog" 2>&1; then
+        tail -n 25 "$wlog" >&2 || true
+        die "wlroots $WLR_VERSION could not be configured — a build dependency is missing (wayland-protocols, libdrm, mesa/EGL, libxkbcommon, libudev, libinput, libseat, libxcb and xcb-util-*; see README)"
+    fi
+    jobs=$(nproc 2>/dev/null || echo 2)
+    if ! ninja -C "$wdir/build" -j"$jobs" >>"$wlog" 2>&1 || ! ninja -C "$wdir/build" install >>"$wlog" 2>&1; then
+        tail -n 25 "$wlog" >&2 || true
+        die "wlroots $WLR_VERSION failed to build"
+    fi
+    [ -f "$DEST/wlroots/lib/libwlroots.so" ] || die "wlroots install did not produce $DEST/wlroots/lib/libwlroots.so"
+    say "wlroots $WLR_VERSION installed in $DEST/wlroots"
+    WLR_BUNDLED=1
+    CPATH="$DEST/wlroots/include${CPATH:+:$CPATH}"
+    LIBRARY_PATH="$DEST/wlroots/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export CPATH LIBRARY_PATH
+}
+
 if [ "$SKIP_DEPS" -eq 0 ]; then
     install_deps
 else
@@ -176,26 +261,19 @@ if [ -z "${BLOOD_CC:-}" ]; then
 fi
 export BLOOD_CC
 
+ensure_wlroots
+
 # Running from a checkout? Build that. Piped to sh? $0 is the shell, not a file.
 script_dir=""
 if [ -f "$0" ]; then
     script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
 fi
 
-CLEANUP=""
-cleanup() {
-    if [ -n "$CLEANUP" ]; then
-        rm -rf "$CLEANUP"
-    fi
-}
-trap cleanup EXIT INT TERM
-
 if [ -n "$script_dir" ] && [ -f "$script_dir/package.blood" ] && [ -f "$script_dir/main.blood" ]; then
     SRC="$script_dir"
     say "building the checkout at $SRC"
 else
     command -v git >/dev/null 2>&1 || die "git is required to download the source (or run this script from a checkout)"
-    CLEANUP=$(mktemp -d) || die "mktemp failed"
     SRC="$CLEANUP/src"
     say "cloning $REPO_URL ($REF)"
     git clone --quiet --depth 1 --branch "$REF" "$REPO_URL" "$SRC" || die "git clone failed"
@@ -209,14 +287,33 @@ say "building hyprblood with Blood ($BLOOD_CC)"
 blood build
 [ -f hyprblood ] || die "blood build did not produce ./hyprblood"
 
-DEST="$PREFIX/opt/hyperblood"
 say "installing into $DEST"
 mkdir -p "$DEST" "$PREFIX/bin"
 install -m 755 hyprblood "$DEST/hyprblood"
 rm -rf "$DEST/defaults"
 cp -R defaults "$DEST/defaults"
 chmod 755 "$DEST/defaults/start.sh" "$DEST/defaults/wofi.sh" 2>/dev/null || true
-ln -sf "$DEST/hyprblood" "$PREFIX/bin/hyprblood"
+
+# Always remove a previous link/file before creating the entry point, so a
+# symlink can never be written through into the binary or wrapper.
+rm -f "$PREFIX/bin/hyprblood"
+if [ "$WLR_BUNDLED" -eq 1 ]; then
+    # The bundle carries its own wlroots 0.15; point the loader at it.
+    cat >"$PREFIX/bin/hyprblood" <<EOF
+#!/bin/sh
+# HyperBlood launcher: loads the bundled wlroots 0.15 with the compositor.
+LD_LIBRARY_PATH="$DEST/wlroots/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" exec "$DEST/hyprblood" "\$@"
+EOF
+    chmod 755 "$PREFIX/bin/hyprblood"
+else
+    ln -sf "$DEST/hyprblood" "$PREFIX/bin/hyprblood"
+fi
+
+if [ "$WLR_BUNDLED" -eq 1 ]; then
+    wlr_note="  wlroots   $DEST/wlroots ($WLR_VERSION, loaded by the launcher)"
+else
+    wlr_note="  wlroots   $(pkg-config --modversion wlroots 2>/dev/null || echo 0.15) from the system"
+fi
 
 cat >&2 <<EOF
 
@@ -224,6 +321,7 @@ HyperBlood is installed.
 
   binary    $PREFIX/bin/hyprblood -> $DEST/hyprblood
   defaults  $DEST/defaults (bar, wallpaper, launcher theme, example config.lua)
+$wlr_note
 
 Run it from a TTY on real hardware (DRM + libinput):
 

@@ -19,7 +19,7 @@ config file that starts no bar or wallpaper the compositor looks like
 | `layers.blood` | Pure layer-shell policy: anchors, margins, exclusive zones, strut maths and where a bar, panel, launcher or wallpaper goes (`layer_box`). No FFI. |
 | `popups.blood` | Pure popup policy: positioner anchor/gravity geometry, flip/slide/resize constraints, the popup table helpers and the inside-popup hit test. No FFI. |
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
-| `install.sh` | Quick installer for the online one-liner: system dependencies, Blood toolchain if missing, clone, protocol headers, `blood build`, then `~/.local/opt/hyperblood/` (binary + `defaults/`) and a `bin/hyprblood` symlink. POSIX `sh`, flags `--prefix`, `--ref`, `--no-deps`, `--no-optional`. |
+| `install.sh` | Quick installer for the online one-liner: system dependencies, Blood toolchain if missing, wlroots 0.15.1 built into the bundle when the system has none (Arch, Fedora, rolling distros), clone, protocol headers, `blood build`, then `~/.local/opt/hyperblood/` (binary + `defaults/`, plus `wlroots/` when bundled) and a `bin/hyprblood` symlink or loader wrapper. POSIX `sh`, flags `--prefix`, `--ref`, `--no-deps`, `--no-optional`, `--build-wlroots`. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`, which loads the config, starts `exec-once`, and launches the default look (`defaults/start.sh` next to the binary) when no config file exists. |
 | `tests.blood` | 43 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
 | `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), `wofi.sh` + `wofi/config` + `wofi/style.css` (the launcher in the same theme, used by the default `SUPER+D` unless you have your own `~/.config/wofi`), a complete commented `config.lua`, and optional terminal themes — `foot/foot.ini`, `fastfetch/config.jsonc` — to copy into `~/.config`. |
@@ -359,12 +359,23 @@ curl -fsSL https://raw.githubusercontent.com/code-smith404/Hyperblood/main/insta
 
 - Installs to `~/.local/opt/hyperblood` with a `~/.local/bin/hyprblood` symlink (`/usr/local`
   when run as root; `--prefix DIR` changes it). Run `hyprblood` from a TTY on real hardware.
-- Uses `apt-get` on Debian/Ubuntu (tested on Debian 12 with wlroots 0.15) and tries `dnf`
-  (Fedora) or `pacman` (Arch) elsewhere. Those need wlroots 0.15 too — newer distro wlroots
-  releases may not compile until the bridge is updated.
+- **wlroots 0.15:** Debian 12 ships it as `libwlroots-dev`, so the installer uses the system
+  package. Arch, Fedora and other rolling distros ship newer wlroots (and Arch has no package
+  called just `wlroots`), so the installer builds wlroots `0.15.1` from source into
+  `~/.local/opt/hyperblood/wlroots` and `~/.local/bin/hyprblood` becomes a small wrapper that
+  runs the compositor with `LD_LIBRARY_PATH` pointing at it. Blood links libraries by bare
+  name (`-lwlroots`), so the build uses `CPATH`/`LIBRARY_PATH` instead of pkg-config. This is
+  the path the one-liner takes on Arch; it adds about a minute and needs `meson`, `ninja`, and
+  the wlroots build headers (listed below for manual builds). `--build-wlroots` forces it.
+- Package managers: `apt-get` on Debian/Ubuntu (tested on Debian 12) and `pacman` on Arch
+  (`clang gcc make wayland wayland-protocols libxkbcommon libdrm pixman lua54 pkgconf git curl
+  tar meson ninja`, then mesa/EGL, libinput, libseat, xcb and Xwayland headers best-effort),
+  plus `dnf` on Fedora (best-effort; Fedora's Lua is `lua-devel`, check that `lua5.4.pc` exists
+  if the Blood link step fails). Only the Debian and bundled-wlroots paths were run when this
+  was written; the Arch/Fedora package lists come from their package indexes, not a live run.
 - Flags: `--prefix DIR`, `--ref REF` (branch or tag, default `main`), `--no-deps` (skip system
-  packages), `--no-optional` (skip `swaybg`, `waybar`, `wofi`, `foot`). After `| sh` pass them
-  as `| sh -s -- --no-deps`.
+  packages), `--no-optional` (skip `swaybg`, `waybar`, `wofi`, `foot`), `--build-wlroots`.
+  After `| sh` pass them as `| sh -s -- --no-deps`.
 - `install.sh` is plain POSIX `sh` at the repository root — read it before piping. Running
   `./install.sh` inside a checkout builds that checkout instead of cloning.
 
@@ -391,6 +402,32 @@ blood build             # produces ./hyprblood
 
 `blood-lint.json` allows `large_copy_struct` for the 80-byte `LayerSlot` table (32 fixed
 slots, copied by value, which keeps the layer table code simple).
+
+On Arch (and other distros with wlroots newer than 0.15) the packages are:
+
+```sh
+sudo pacman -S --needed clang gcc make wayland wayland-protocols libxkbcommon libdrm \
+    pixman lua54 pkgconf git curl tar meson ninja mesa libglvnd libinput libseat \
+    systemd-libs libxcb xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
+    libx11 xorg-xwayland hwdata
+# optional default-look tools: swaybg waybar wofi foot
+```
+
+Arch has no wlroots 0.15 package, so build 0.15.1 into a private prefix and point the
+compiler and loader at it. Blood links libraries by bare name (no pkg-config), so headers come
+from `CPATH` and the link/runtime lookup from `LIBRARY_PATH`/`LD_LIBRARY_PATH`:
+
+```sh
+curl -fsSL https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.15.1/wlroots-0.15.1.tar.gz | tar xz
+cd wlroots-0.15.1
+meson setup build --prefix="$HOME/.local" --libdir=lib --buildtype=release -Dexamples=false -Dwerror=false
+ninja -C build install
+cd ..
+export CPATH="$HOME/.local/include" LIBRARY_PATH="$HOME/.local/lib" LD_LIBRARY_PATH="$HOME/.local/lib"
+export BLOOD_CC=clang
+./proto/gen.sh && blood build
+./hyprblood
+```
 
 Run on real hardware (DRM + libinput) simply as `./hyprblood`. To try it without a GPU
 or seat, as in the screenshots:
