@@ -8,6 +8,8 @@
  */
 #define _GNU_SOURCE
 #define WLR_USE_UNSTABLE
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1807,10 +1809,23 @@ void hb_status_ws(uint32_t ws) {
 	char path[PATH_MAX], tmp[PATH_MAX];
 	if (snprintf(path, sizeof(path), "%s/hyprblood-ws", rt) >= (int)sizeof(path)) return;
 	if (snprintf(tmp, sizeof(tmp), "%s/hyprblood-ws.tmp", rt) >= (int)sizeof(tmp)) return;
-	FILE *f = fopen(tmp, "w");
-	if (!f) return;
-	fprintf(f, "%u\n", (unsigned)ws);
-	if (fclose(f) != 0) {
+	/* XDG_RUNTIME_DIR is unset on a plain TTY login, which drops this into
+	 * world-writable /tmp. Following a symlink parked at the temp path let a local
+	 * user point the status write at any file this user can write, so create it
+	 * without following and retry once if something is in the way. */
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0 && errno == ELOOP) {
+		unlink(tmp);
+		fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	}
+	if (fd < 0) return;
+	FILE *f = fdopen(fd, "w");
+	if (!f) {
+		close(fd);
+		unlink(tmp);
+		return;
+	}
+	if (fprintf(f, "%u\n", (unsigned)ws) < 0 || fclose(f) != 0) {
 		unlink(tmp);
 		return;
 	}
