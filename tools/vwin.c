@@ -306,6 +306,13 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
 		}
 	} else if (on_popup) {
 		logline("vwin: menu item clicked at %.0f,%.0f", ptr_x, ptr_y);
+		if (!reposition_mode) {
+			/* like a real menu: choosing an item closes the popup, destroying
+			 * it on the client side while it still holds the grab */
+			logline("vwin: menu closed by client");
+			menu_close();
+			return;
+		}
 		if (reposition_mode && !repositioned_once && popup &&
 				xdg_popup_get_version(popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
 			repositioned_once = 1;

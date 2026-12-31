@@ -291,7 +291,10 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     new popup there, confirming the press was consumed). Closing a window with `SUPER+Q`
     while its grabbed popup is open logs `close requested` in the client and unmaps and
     destroys the window cleanly in the compositor; a second `vwin` afterwards still gets its
-    popup opened and placed at the right spot.
+    popup opened and placed at the right spot. Choosing an item in a `vwin` menu closes the
+    popup from the client side while it still holds the grab (`menu closed by client`); the
+    compositor cleans up the grab, and clicking the window again opens and places a new
+    popup at the new click point.
   - Client-initiated interactive move and resize, with `vwin move` and `vwin resize`
     (the window calls `xdg_toplevel.move` / `xdg_toplevel.resize` with the press serial,
     as a client-side title bar or edge does): a plain left drag from (300,300) to (600,300)
