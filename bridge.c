@@ -179,6 +179,7 @@ struct hb_output {
 	struct hb_hub *hub;
 	struct wlr_output *wlr;
 	struct wl_listener frame;
+	struct wl_listener destroy;
 };
 
 struct hb_kb {
@@ -782,6 +783,41 @@ static void on_output_frame(struct wl_listener *l, void *data) {
 	wlr_scene_output_send_frame_done(so, &now);
 }
 
+/* The dark backdrop covers the whole layout, so it has to be re-measured
+ * whenever the set of outputs changes. */
+static void fit_backdrop(struct hb_hub *hub) {
+	struct wlr_box *obox = wlr_output_layout_get_box(hub->layout, NULL);
+	if (hub->bg && obox && obox->width > 0 && obox->height > 0) {
+		wlr_scene_rect_set_size(hub->bg, obox->width, obox->height);
+		wlr_scene_node_set_position(&hub->bg->node, obox->x, obox->y);
+		wlr_scene_node_set_enabled(&hub->bg->node, true);
+	}
+}
+
+/* An output can go away at any time — a monitor is unplugged, a laptop lid
+ * closes, a nested window is resized away. wlroots 0.15's output layout does
+ * not drop destroyed outputs by itself, and neither does the scene, so the
+ * layout would keep a dangling wlr_output and the frame listener would keep
+ * touching freed memory. Removing the output from the layout is what tells the
+ * scene adapter to destroy its scene output; then the bookkeeping goes. */
+static void handle_output_destroy(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_output *o = wl_container_of(l, o, destroy);
+	struct hb_hub *hub = o->hub;
+	wl_list_remove(&o->frame.link);
+	wl_list_remove(&o->destroy.link);
+	wl_list_remove(&o->link);
+	wlr_output_layout_remove(hub->layout, o->wlr);
+	free(o);
+	fit_backdrop(hub);
+	/* Blood tracks a single output box: hand it the one that is left so the
+	 * windows are re-tiled into the area that still exists. */
+	if (hub->blood && !wl_list_empty(&hub->outputs)) {
+		struct hb_output *next = wl_container_of(hub->outputs.next, next, link);
+		hb_blood_output(hub->blood, up(next));
+	}
+}
+
 static void handle_new_output(struct wl_listener *l, void *data) {
 	struct hb_hub *hub = wl_container_of(l, hub, new_output);
 	struct wlr_output *wlr_output = data;
@@ -801,14 +837,11 @@ static void handle_new_output(struct wl_listener *l, void *data) {
 	o->wlr = wlr_output;
 	o->frame.notify = on_output_frame;
 	wl_signal_add(&wlr_output->events.frame, &o->frame);
+	o->destroy.notify = handle_output_destroy;
+	wl_signal_add(&wlr_output->events.destroy, &o->destroy);
 	wl_list_insert(&hub->outputs, &o->link);
 	wlr_output_layout_add_auto(hub->layout, wlr_output);
-	struct wlr_box *obox = wlr_output_layout_get_box(hub->layout, NULL);
-	if (hub->bg && obox && obox->width > 0 && obox->height > 0) {
-		wlr_scene_rect_set_size(hub->bg, obox->width, obox->height);
-		wlr_scene_node_set_position(&hub->bg->node, obox->x, obox->y);
-		wlr_scene_node_set_enabled(&hub->bg->node, true);
-	}
+	fit_backdrop(hub);
 	if (hub->blood) hb_blood_output(hub->blood, up(o));
 }
 
