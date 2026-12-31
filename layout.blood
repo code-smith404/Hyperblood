@@ -1,0 +1,48 @@
+// Pure tiling geometry: no services, no FFI, just rectangles.
+//
+// Layout is a master-stack: window 0 is the master on the left (3/5 of the
+// usable width, full height); windows 1..n-1 are stacked in a column on the
+// right. `GAP` pixels separate windows from each other and from the screen edge.
+
+// Space between tiled windows and around the screen edge, in layout pixels.
+namespace hyprblood
+
+pub const GAP: i64 = 6
+
+@repr(C) @derive(Copy)
+pub struct Geo {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// Where window `i` of `n` tiled windows goes inside the output area
+/// `(ox, oy, ow, oh)`. Out-of-range requests and degenerate areas give a zero rect.
+pub fn tile_rect(i: u64, n: u64, ox: i32, oy: i32, ow: i32, oh: i32) -> Geo {
+    let g: i64 = GAP
+    let x0: i64 = ox.to_i64() + g
+    let y0: i64 = oy.to_i64() + g
+    let w: i64 = ow.to_i64() - 2 * g
+    let h: i64 = oh.to_i64() - 2 * g
+    if n == 0 || i >= n || w < 1 || h < 1 {
+        Geo { x: ox, y: oy, w: 0, h: 0 }
+    } else if n == 1 {
+        Geo { x: x0.to_i32(), y: y0.to_i32(), w: w.to_i32(), h: h.to_i32() }
+    } else if i == 0 {
+        let master_w: i64 = (w - g) * 3 / 5
+        Geo { x: x0.to_i32(), y: y0.to_i32(), w: master_w.to_i32(), h: h.to_i32() }
+    } else {
+        let master_w: i64 = (w - g) * 3 / 5
+        let stack_x: i64 = x0 + master_w + g
+        let stack_w: i64 = w - master_w - g
+        let k: i64 = (n - 1).to_i64()
+        let row: i64 = (i - 1).to_i64()
+        let row_h: i64 = (h - (k - 1) * g) / k
+        let ry: i64 = y0 + row * (row_h + g)
+        // the last stacked window takes the leftover pixels so rounding never
+        // leaves a strip uncovered at the bottom edge
+        let rh: i64 = if row == k - 1 { y0 + h - ry } else { row_h }
+        Geo { x: stack_x.to_i32(), y: ry.to_i32(), w: stack_w.to_i32(), h: rh.to_i32() }
+    }
+}

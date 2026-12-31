@@ -1,0 +1,14 @@
+Package {
+    name: "hyprblood"
+    version: "0.1.0"
+    entry: "hyprblood.main"
+    ffi: Ffi {
+        symbols: ["hb_*"]
+        common: Link {
+            c_sources: ["bridge.c"]
+            include_dirs: ["proto"]
+            c_flags: ["-I/usr/include/libdrm", "-I/usr/include/pixman-1"]
+            libs: ["wlroots", "wayland-server", "xkbcommon"]
+        }
+    }
+}

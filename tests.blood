@@ -1,0 +1,162 @@
+namespace hyprblood
+
+// True when two rectangles overlap: tests use it to prove windows never collide.
+fn overlaps(a: Geo, b: Geo) -> bool {
+    if a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0 {
+        false
+    } else {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    }
+}
+
+// Tests for the pure parts of the policy: tiling geometry, keybindings and the
+// window table. The event handlers that talk to wlroots are exercised by running
+// the compositor headless (see README.md).
+
+test "a single window fills the output inside the gaps" {
+    let g = tile_rect(0, 1, 0, 0, 1920, 1080)
+    assert g.x == 6 && g.y == 6 && g.w == 1908 && g.h == 1068
+}
+
+test "master-stack splits three windows into a master and two stacked" {
+    let m = tile_rect(0, 3, 0, 0, 1920, 1080)
+    let a = tile_rect(1, 3, 0, 0, 1920, 1080)
+    let b = tile_rect(2, 3, 0, 0, 1920, 1080)
+    // usable 1908x1068: master 3/5 of (1908 - 6) = 1141, stack column 761
+    assert m.x == 6 && m.y == 6 && m.w == 1141 && m.h == 1068
+    assert a.x == 1153 && a.y == 6 && a.w == 761 && a.h == 531
+    assert b.x == 1153 && b.y == 543 && b.w == 761 && b.h == 531
+    // the stack column reaches the bottom gap exactly
+    assert b.y + b.h == 1074
+}
+
+test "tiled windows never overlap and stay inside the output" {
+    let n: u64 = 1
+    while n <= 8 {
+        let i: u64 = 0
+        while i < n {
+            let a = tile_rect(i, n, 0, 0, 1920, 1080)
+            assert a.x >= 6 && a.y >= 6
+            assert a.x + a.w <= 1920 - 6 && a.y + a.h <= 1080 - 6
+            let j: u64 = i + 1
+            while j < n {
+                let b = tile_rect(j, n, 0, 0, 1920, 1080)
+                assert !overlaps(a, b)
+                j += 1
+            }
+            i += 1
+        }
+        n += 1
+    }
+}
+
+test "the layout follows the output offset and size" {
+    let g = tile_rect(0, 1, 100, 50, 800, 600)
+    assert g.x == 106 && g.y == 56 && g.w == 788 && g.h == 588
+}
+
+test "degenerate layout requests give an empty rect" {
+    let none = tile_rect(0, 0, 0, 0, 1920, 1080)
+    assert none.w == 0 && none.h == 0
+    let out_of_range = tile_rect(5, 3, 0, 0, 1920, 1080)
+    assert out_of_range.w == 0 && out_of_range.h == 0
+    let tiny = tile_rect(0, 1, 0, 0, 10, 10)
+    assert tiny.w == 0 && tiny.h == 0
+    assert !overlaps(none, out_of_range)
+}
+
+test "SUPER bindings map to actions" {
+    assert key_action(MOD_LOGO, SYM_RETURN) == ACT_SPAWN_TERMINAL
+    assert key_action(MOD_LOGO, SYM_Q) == ACT_CLOSE
+    assert key_action(MOD_LOGO, SYM_C) == ACT_CLOSE
+    assert key_action(MOD_LOGO, SYM_J) == ACT_FOCUS_NEXT
+    assert key_action(MOD_LOGO, SYM_K) == ACT_FOCUS_PREV
+    assert key_action(MOD_LOGO, SYM_ESCAPE) == ACT_QUIT
+    assert key_action(MOD_LOGO, SYM_F) == ACT_FULLSCREEN
+    assert key_action(MOD_LOGO, SYM_1) == ACT_WS_BASE + 1
+    assert key_action(MOD_LOGO, SYM_9) == ACT_WS_BASE + 9
+    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_BANG) == ACT_MOVE_WS_BASE + 1
+    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_PAREN_L) == ACT_MOVE_WS_BASE + 9
+    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_Q) == ACT_QUIT
+    // Caps Lock or a shifted letter still finds the same binding
+    assert key_action(MOD_LOGO, SYM_J - 32) == ACT_FOCUS_NEXT
+    assert key_action(MOD_LOGO, SYM_K - 32) == ACT_FOCUS_PREV
+    assert key_action(MOD_LOGO, SYM_Q - 32) == ACT_CLOSE
+}
+
+test "unbound or modifier-less keys are left to the focused client" {
+    assert key_action(0, SYM_Q) == ACT_NONE
+    assert key_action(0, SYM_1) == ACT_NONE
+    assert key_action(MOD_SHIFT, SYM_Q) == ACT_NONE
+    assert key_action(MOD_ALT, SYM_RETURN) == ACT_NONE
+    assert key_action(MOD_LOGO, 0x74) == ACT_NONE // t
+    assert key_action(MOD_LOGO, 0x7a) == ACT_NONE // z
+    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_C) == ACT_CLOSE
+    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_J) == ACT_FOCUS_NEXT
+}
+
+test "digit helpers cover plain and shifted digits" {
+    assert digit_workspace(SYM_1) == 1 && digit_workspace(SYM_9) == 9 && digit_workspace(0x30) == 0
+    assert shifted_digit_workspace(SYM_BANG) == 1 && shifted_digit_workspace(SYM_AT) == 2
+    assert shifted_digit_workspace(SYM_HASH) == 3 && shifted_digit_workspace(SYM_DOLLAR) == 4
+    assert shifted_digit_workspace(SYM_PERCENT) == 5 && shifted_digit_workspace(SYM_CARET) == 6
+    assert shifted_digit_workspace(SYM_AMP) == 7 && shifted_digit_workspace(SYM_STAR) == 8
+    assert shifted_digit_workspace(SYM_PAREN_L) == 9 && shifted_digit_workspace(SYM_1) == 0
+}
+
+test "fullscreen_on only matches a mapped window on the asked workspace" {
+    let s = new_state(0)
+    let a = slot_for(mut s, 0x10)
+    let i = a.to_u64()
+    s.views[i].mapped = 1
+    s.views[i].ws = 2
+    s.fullscreen = 0x10
+    assert fullscreen_on(s, 1) == 0
+    assert fullscreen_on(s, 2) == 0x10
+    s.fullscreen = 0x99
+    assert fullscreen_on(s, 2) == 0
+    s.fullscreen = 0x10
+    s.views[i].mapped = 0
+    assert fullscreen_on(s, 2) == 0
+}
+
+test "the window table finds, reuses and frees slots" {
+    let s = new_state(0)
+    assert find_slot(s, 0x1000) == -1
+    assert free_slot(s) == 0
+
+    let s1 = { let t = new_state(0); let _ = slot_for(mut t, 0x1000); let _ = slot_for(mut t, 0x2000); t }
+    assert s1.views[0].present == 1 && s1.views[0].handle == 0x1000
+    assert s1.views[1].present == 1 && s1.views[1].handle == 0x2000
+    assert find_slot(s1, 0x1000) == 0
+    assert find_slot(s1, 0x2000) == 1
+    assert find_slot(s1, 0x3000) == -1
+    assert free_slot(s1) == 2
+}
+
+test "workspace counts include only mapped tiled windows on that workspace" {
+    let s = new_state(0)
+    let a = slot_for(mut s, 0x10)
+    let i = a.to_u64()
+    s.views[i].mapped = 1
+    s.views[i].ws = 1
+    let b = slot_for(mut s, 0x20)
+    let j = b.to_u64()
+    s.views[j].mapped = 1
+    s.views[j].ws = 1
+    let c = slot_for(mut s, 0x30)
+    let k = c.to_u64()
+    s.views[k].mapped = 1
+    s.views[k].ws = 2
+    let d = slot_for(mut s, 0x40)
+    let l = d.to_u64()
+    s.views[l].mapped = 1
+    s.views[l].floating = 1
+    s.views[l].ws = 1
+    assert ws_tiled_count(s, 1) == 2
+    assert ws_tiled_count(s, 2) == 1
+    assert ws_tiled_count(s, 3) == 0
+    assert first_on_ws(s, 1) == 0x10
+    assert first_on_ws(s, 2) == 0x30
+    assert first_on_ws(s, 3) == 0
+}

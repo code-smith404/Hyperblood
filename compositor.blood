@@ -1,0 +1,764 @@
+// hyprblood compositor policy: windows, focus, workspaces, keybindings and
+// pointer grabs. All the decisions a window manager makes live here; the C
+// bridge only reports events and performs the wlroots calls this file asks for.
+//
+// Keybindings (SUPER = LOGO). Keys are matched by XKB keysym, like Hyprland's
+// bind = SUPER, KEY, action, so they work with any keymap, Shift and virtual keyboards:
+//   SUPER + Return        spawn a terminal (foot)
+//   SUPER + Q / SUPER + C close the focused window (Hyprland's killactive)
+//   SUPER + J / SUPER + K focus the next / previous window on the workspace
+//   SUPER + F             toggle fullscreen for the focused window (fullscreen, 0)
+//   SUPER + 1..9          switch to workspace 1..9
+//   SUPER + Shift + 1..9  move the focused window to workspace 1..9 and follow it
+//   SUPER + Shift + Q, SUPER + Escape   quit hyprblood
+//   SUPER + left drag     move a window (it leaves the tiling and floats)
+//   SUPER + right drag    resize a window from the corner nearest the cursor
+
+namespace hyprblood
+
+pub const MAX_VIEWS: u64 = 64
+
+// xkb modifier mask bits, as returned by wlr_keyboard_get_modifiers
+pub const MOD_SHIFT: u32 = 1
+pub const MOD_ALT: u32 = 8
+pub const MOD_LOGO: u32 = 64
+
+// action codes returned by key_action
+pub const ACT_NONE: u32 = 0
+pub const ACT_QUIT: u32 = 1
+pub const ACT_SPAWN_TERMINAL: u32 = 2
+pub const ACT_CLOSE: u32 = 3
+pub const ACT_FOCUS_NEXT: u32 = 4
+pub const ACT_FOCUS_PREV: u32 = 5
+pub const ACT_FULLSCREEN: u32 = 6
+pub const ACT_WS_BASE: u32 = 10
+pub const ACT_MOVE_WS_BASE: u32 = 20
+
+// pointer grab modes
+pub const GRAB_NONE: u32 = 0
+pub const GRAB_MOVE: u32 = 1
+pub const GRAB_RESIZE: u32 = 2
+
+pub const BTN_LEFT: u32 = 0x110
+pub const BTN_RIGHT: u32 = 0x111
+pub const BTN_STATE_PRESSED: u32 = 1
+
+// XKB keysyms (xkbcommon/xkbcommon-keysyms.h) for the bound keys
+pub const SYM_RETURN: u32 = 0xff0d
+pub const SYM_ESCAPE: u32 = 0xff1b
+pub const SYM_Q: u32 = 0x71
+pub const SYM_C: u32 = 0x63
+pub const SYM_J: u32 = 0x6a
+pub const SYM_K: u32 = 0x6b
+pub const SYM_F: u32 = 0x66
+pub const SYM_1: u32 = 0x31
+pub const SYM_9: u32 = 0x39
+// the shifted digits: ! @ # $ % ^ & * (
+pub const SYM_BANG: u32 = 0x21
+pub const SYM_AT: u32 = 0x40
+pub const SYM_HASH: u32 = 0x23
+pub const SYM_DOLLAR: u32 = 0x24
+pub const SYM_PERCENT: u32 = 0x25
+pub const SYM_CARET: u32 = 0x5e
+pub const SYM_AMP: u32 = 0x26
+pub const SYM_STAR: u32 = 0x2a
+pub const SYM_PAREN_L: u32 = 0x28
+
+// wlr resize edge bits
+pub const EDGE_TOP: u32 = 1
+pub const EDGE_BOTTOM: u32 = 2
+pub const EDGE_LEFT: u32 = 4
+pub const EDGE_RIGHT: u32 = 8
+
+pub const MIN_W: i32 = 80
+pub const MIN_H: i32 = 60
+pub const DEFAULT_FLOAT_W: i32 = 800
+pub const DEFAULT_FLOAT_H: i32 = 540
+
+/// One window tracked by the compositor. `handle` is the bridge's window id.
+@repr(C) @derive(Copy)
+pub struct ViewSlot {
+    present: u32,
+    mapped: u32,
+    floating: u32,
+    ws: u32,
+    handle: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// The whole compositor state. Handed to the bridge as a pointer; the bridge
+/// calls the exported handlers below with it, so it lives for the whole run.
+@repr(C)
+pub struct State {
+    hub: u64,
+    views: [ViewSlot; 64],
+    ws: u32,
+    focused: u64,
+    fullscreen: u64,
+    out_x: i32,
+    out_y: i32,
+    out_w: i32,
+    out_h: i32,
+    grab_mode: u32,
+    resize_edges: u32,
+    grab_view: u64,
+    grab_cx: f64,
+    grab_cy: f64,
+    grab_x: f64,
+    grab_y: f64,
+    grab_ox: i32,
+    grab_oy: i32,
+    grab_w: i32,
+    grab_h: i32,
+}
+
+pub fn empty_slot() -> ViewSlot {
+    ViewSlot { present: 0, mapped: 0, floating: 0, ws: 0, handle: 0, x: 0, y: 0, w: 0, h: 0 }
+}
+
+pub fn new_state(hub: u64) -> State {
+    State {
+        hub: hub,
+        views: [empty_slot(); 64],
+        ws: 1,
+        focused: 0,
+        fullscreen: 0,
+        out_x: 0,
+        out_y: 0,
+        out_w: 0,
+        out_h: 0,
+        grab_mode: GRAB_NONE,
+        resize_edges: 0,
+        grab_view: 0,
+        grab_cx: 0.0,
+        grab_cy: 0.0,
+        grab_x: 0.0,
+        grab_y: 0.0,
+        grab_ox: 0,
+        grab_oy: 0,
+        grab_w: 0,
+        grab_h: 0,
+    }
+}
+
+// ── pure lookups ────────────────────────────────────────────────────────────
+
+/// Slot index of `handle`, or -1 when it is not tracked.
+pub fn find_slot(s: State, handle: u64) -> i64 {
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < MAX_VIEWS && found < 0 {
+        if s.views[i].present != 0 && s.views[i].handle == handle {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// First free slot index, or -1 when all 64 are taken.
+pub fn free_slot(s: State) -> i64 {
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < MAX_VIEWS && found < 0 {
+        if s.views[i].present == 0 {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// Slot for `handle`: its existing slot, else the first free one. -1 when full.
+pub fn slot_for(mut s: State, handle: u64) -> i64 {
+    let existing = find_slot(s, handle)
+    if existing >= 0 {
+        existing
+    } else {
+        let free = free_slot(s)
+        if free >= 0 {
+            s.views[free.to_u64()] = empty_slot()
+            s.views[free.to_u64()].present = 1
+            s.views[free.to_u64()].handle = handle
+        }
+        free
+    }
+}
+
+pub fn ws_tiled_count(s: State, ws: u32) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < MAX_VIEWS {
+        if s.views[i].present != 0 && s.views[i].mapped != 0 && s.views[i].floating == 0 && s.views[i].ws == ws {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn first_on_ws(s: State, ws: u32) -> u64 {
+    let i: u64 = 0
+    let found: u64 = 0
+    while i < MAX_VIEWS && found == 0 {
+        if s.views[i].present != 0 && s.views[i].mapped != 0 && s.views[i].ws == ws {
+            found = s.views[i].handle
+        }
+        i += 1
+    }
+    found
+}
+
+// ── keybindings (pure) ──────────────────────────────────────────────────────
+
+/// Workspace 1..9 for a plain digit keysym, or 0 when `sym` is not a digit.
+pub fn digit_workspace(sym: u32) -> u32 {
+    if sym >= SYM_1 && sym <= SYM_9 {
+        sym - SYM_1 + 1
+    } else {
+        0
+    }
+}
+
+/// Workspace 1..9 for the shifted form of a digit key (! @ # $ % ^ & * (), or 0.
+/// Needed because XKB reports the shifted keysym while Shift is held.
+pub fn shifted_digit_workspace(sym: u32) -> u32 {
+    if sym == SYM_BANG {
+        1
+    } else if sym == SYM_AT {
+        2
+    } else if sym == SYM_HASH {
+        3
+    } else if sym == SYM_DOLLAR {
+        4
+    } else if sym == SYM_PERCENT {
+        5
+    } else if sym == SYM_CARET {
+        6
+    } else if sym == SYM_AMP {
+        7
+    } else if sym == SYM_STAR {
+        8
+    } else if sym == SYM_PAREN_L {
+        9
+    } else {
+        0
+    }
+}
+
+/// Map a key press (modifier mask + XKB keysym) to an action code.
+/// Letters match in either case, so the binding works with Shift or Caps Lock held.
+pub fn key_action(mods: u32, sym: u32) -> u32 {
+    if (mods & MOD_LOGO) == 0 {
+        ACT_NONE
+    } else if sym == SYM_RETURN {
+        ACT_SPAWN_TERMINAL
+    } else if sym == SYM_Q || sym == SYM_Q - 32 || sym == SYM_C || sym == SYM_C - 32 {
+        // SUPER+Q, SUPER+C close a window; SUPER+Shift+Q quits, as in Hyprland
+        if (mods & MOD_SHIFT) != 0 && (sym == SYM_Q || sym == SYM_Q - 32) {
+            ACT_QUIT
+        } else {
+            ACT_CLOSE
+        }
+    } else if sym == SYM_ESCAPE {
+        ACT_QUIT
+    } else if sym == SYM_J || sym == SYM_J - 32 {
+        ACT_FOCUS_NEXT
+    } else if sym == SYM_K || sym == SYM_K - 32 {
+        ACT_FOCUS_PREV
+    } else if sym == SYM_F || sym == SYM_F - 32 {
+        ACT_FULLSCREEN
+    } else if (mods & MOD_SHIFT) != 0 && shifted_digit_workspace(sym) >= 1 {
+        ACT_MOVE_WS_BASE + shifted_digit_workspace(sym)
+    } else if digit_workspace(sym) >= 1 {
+        ACT_WS_BASE + digit_workspace(sym)
+    } else {
+        ACT_NONE
+    }
+}
+
+// ── layout ──────────────────────────────────────────────────────────────────
+
+/// The fullscreen window when it is mapped on `ws`, else 0.
+pub fn fullscreen_on(s: State, ws: u32) -> u64 {
+    if s.fullscreen == 0 {
+        0
+    } else {
+        let idx = find_slot(s, s.fullscreen)
+        if idx >= 0 && s.views[idx.to_u64()].mapped != 0 && s.views[idx.to_u64()].ws == ws {
+            s.fullscreen
+        } else {
+            0
+        }
+    }
+}
+
+/// Arrange every window: tiled windows on `ws` get their master-stack rect,
+/// floating windows keep their own geometry, windows on other workspaces are
+/// parked off-screen so they neither draw nor take clicks. A fullscreen window
+/// on `ws` covers the whole output and everything else on that workspace is
+/// parked too, the way a fullscreen window hides the rest of its workspace.
+pub fn apply_layout(mut s: State, ws: u32) needs { Hub } {
+    if s.out_w <= 0 || s.out_h <= 0 {
+        Hub.log(c"layout skipped: the output has no size yet")
+    } else {
+        let fs = fullscreen_on(s, ws)
+        let n = ws_tiled_count(s, ws)
+        let rank: u64 = 0
+        let parked: i32 = 0
+        let i: u64 = 0
+        while i < MAX_VIEWS {
+            if s.views[i].present != 0 && s.views[i].mapped != 0 {
+                let h = s.views[i].handle
+                if fs != 0 {
+                    if h == fs {
+                        s.views[i].x = s.out_x
+                        s.views[i].y = s.out_y
+                        s.views[i].w = s.out_w
+                        s.views[i].h = s.out_h
+                        let _ = Hub.view_set_position(h, s.out_x, s.out_y)
+                        let _ = Hub.view_set_size(h, s.out_w, s.out_h)
+                    } else {
+                        let _ = Hub.view_set_position(h, s.out_x - s.out_w - 200 - parked * 8, s.out_y)
+                        parked += 1
+                    }
+                } else if s.views[i].ws == ws {
+                    if s.views[i].floating == 0 {
+                        let g = tile_rect(rank, n, s.out_x, s.out_y, s.out_w, s.out_h)
+                        s.views[i].x = g.x
+                        s.views[i].y = g.y
+                        s.views[i].w = g.w
+                        s.views[i].h = g.h
+                        let _ = Hub.view_set_position(h, g.x, g.y)
+                        let _ = Hub.view_set_size(h, g.w, g.h)
+                        rank += 1
+                    } else {
+                        let _ = Hub.view_set_position(h, s.views[i].x, s.views[i].y)
+                    }
+                } else {
+                    let _ = Hub.view_set_position(h, s.out_x - s.out_w - 200 - parked * 8, s.out_y)
+                    parked += 1
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+// ── focus & workspaces ──────────────────────────────────────────────────────
+
+pub fn focus_view(mut s: State, handle: u64) needs { Hub } {
+    if s.focused != handle {
+        s.focused = handle
+        let _ = Hub.focus_view(s.hub, handle)
+    }
+}
+
+/// Focus the next (dir > 0) or previous window on the current workspace.
+pub fn cycle_focus(mut s: State, dir: i64) needs { Hub } {
+    if s.focused == 0 {
+        let pick = first_on_ws(s, s.ws)
+        if pick != 0 {
+            focus_view(mut s, pick)
+        }
+    } else {
+        let cur = find_slot(s, s.focused)
+        let cur_i: i64 = if cur >= 0 { cur } else { 0 }
+        let step: i64 = 1
+        let found: u64 = 0
+        while step <= 64 && found == 0 {
+            let cand: i64 = (cur_i + dir * step + 64 * 8) % 64
+            let c = cand.to_u64()
+            if s.views[c].present != 0 && s.views[c].mapped != 0 && s.views[c].ws == s.ws && s.views[c].handle != s.focused {
+                found = s.views[c].handle
+            }
+            step += 1
+        }
+        if found != 0 {
+            focus_view(mut s, found)
+            Hub.log(c"focus cycled")
+        }
+    }
+}
+
+pub fn switch_ws(mut s: State, target: u32) needs { Hub } {
+    if target >= 1 && target <= 9 && target != s.ws {
+        s.ws = target
+        let cur = find_slot(s, s.focused)
+        let focused_here: bool = s.focused != 0 && cur >= 0 &&
+            s.views[cur.to_u64()].ws == target && s.views[cur.to_u64()].mapped != 0
+        if !focused_here {
+            s.focused = 0
+            let _ = Hub.focus_view(s.hub, 0)
+            let pick = first_on_ws(s, target)
+            if pick != 0 {
+                focus_view(mut s, pick)
+            }
+        }
+        apply_layout(mut s, target)
+        Hub.log(c"workspace switched")
+    }
+}
+
+pub fn move_to_ws(mut s: State, target: u32) needs { Hub } {
+    if target >= 1 && target <= 9 {
+        let idx = find_slot(s, s.focused)
+        if idx < 0 {
+            Hub.log(c"move to workspace: no focused window")
+        } else {
+            s.views[idx.to_u64()].ws = target
+            switch_ws(mut s, target)
+            Hub.log(c"window moved to another workspace")
+        }
+    }
+}
+
+// ── pointer grabs ───────────────────────────────────────────────────────────
+
+pub fn begin_move(mut s: State, view: u64) needs { Hub } {
+    let idx = find_slot(s, view)
+    if idx < 0 {
+        Hub.log(c"move request for an unknown window")
+    } else {
+        let i = idx.to_u64()
+        // dragging a tiled window pulls it out of the tiling: it floats from now on
+        s.views[i].floating = 1
+        if s.views[i].w < MIN_W || s.views[i].h < MIN_H {
+            s.views[i].w = DEFAULT_FLOAT_W
+            s.views[i].h = DEFAULT_FLOAT_H
+            let _ = Hub.view_set_size(view, DEFAULT_FLOAT_W, DEFAULT_FLOAT_H)
+            let _ = Hub.view_set_position(view, s.views[i].x, s.views[i].y)
+        }
+        s.grab_mode = GRAB_MOVE
+        s.grab_view = view
+        s.grab_cx = Hub.cursor_x(s.hub) - s.views[i].x.to_f64()
+        s.grab_cy = Hub.cursor_y(s.hub) - s.views[i].y.to_f64()
+        focus_view(mut s, view)
+        apply_layout(mut s, s.ws)
+        Hub.log(c"move grab started")
+    }
+}
+
+pub fn begin_resize(mut s: State, view: u64, edges: u32) needs { Hub } {
+    let idx = find_slot(s, view)
+    if idx < 0 {
+        Hub.log(c"resize request for an unknown window")
+    } else {
+        let i = idx.to_u64()
+        s.views[i].floating = 1
+        s.grab_mode = GRAB_RESIZE
+        s.grab_view = view
+        s.resize_edges = edges
+        s.grab_ox = s.views[i].x
+        s.grab_oy = s.views[i].y
+        s.grab_w = s.views[i].w
+        s.grab_h = s.views[i].h
+        s.grab_x = Hub.cursor_x(s.hub)
+        s.grab_y = Hub.cursor_y(s.hub)
+        focus_view(mut s, view)
+        Hub.log(c"resize grab started")
+    }
+}
+
+fn drag_resize(mut s: State, view: u64, edges: u32) needs { Hub } {
+    let idx = find_slot(s, view)
+    if idx < 0 {
+        s.grab_mode = GRAB_NONE
+    } else {
+        let i = idx.to_u64()
+        let dx = Hub.iround(Hub.cursor_x(s.hub) - s.grab_x)
+        let dy = Hub.iround(Hub.cursor_y(s.hub) - s.grab_y)
+        let w0 = s.grab_w
+        let h0 = s.grab_h
+        let w = w0
+        let h = h0
+        let x = s.grab_ox
+        let y = s.grab_oy
+        if (edges & EDGE_RIGHT) != 0 {
+            w = w0 + dx
+        }
+        if (edges & EDGE_LEFT) != 0 {
+            w = w0 - dx
+            x = s.grab_ox + dx
+        }
+        if (edges & EDGE_BOTTOM) != 0 {
+            h = h0 + dy
+        }
+        if (edges & EDGE_TOP) != 0 {
+            h = h0 - dy
+            y = s.grab_oy + dy
+        }
+        if w < MIN_W {
+            if (edges & EDGE_LEFT) != 0 {
+                x = s.grab_ox + w0 - MIN_W
+            }
+            w = MIN_W
+        }
+        if h < MIN_H {
+            if (edges & EDGE_TOP) != 0 {
+                y = s.grab_oy + h0 - MIN_H
+            }
+            h = MIN_H
+        }
+        s.views[i].x = x
+        s.views[i].y = y
+        s.views[i].w = w
+        s.views[i].h = h
+        let _ = Hub.view_set_size(view, w, h)
+        let _ = Hub.view_set_position(view, x, y)
+    }
+}
+
+pub fn handle_motion(mut s: State, time: u32) needs { Hub } {
+    if s.grab_mode == GRAB_MOVE {
+        let idx = find_slot(s, s.grab_view)
+        if idx < 0 {
+            s.grab_mode = GRAB_NONE
+            s.grab_view = 0
+        } else {
+            let i = idx.to_u64()
+            let gx = Hub.iround(Hub.cursor_x(s.hub) - s.grab_cx)
+            let gy = Hub.iround(Hub.cursor_y(s.hub) - s.grab_cy)
+            s.views[i].x = gx
+            s.views[i].y = gy
+            let _ = Hub.view_set_position(s.grab_view, gx, gy)
+        }
+    } else if s.grab_mode == GRAB_RESIZE {
+        drag_resize(mut s, s.grab_view, s.resize_edges)
+    } else {
+        let _hovered = Hub.pointer_motion(s.hub, time)
+    }
+}
+
+pub fn handle_button(mut s: State, time: u32, button: u32, state: u32, view: u64, mods: u32) needs { Hub } {
+    if state == BTN_STATE_PRESSED {
+        if (mods & MOD_LOGO) != 0 && view != 0 && button == BTN_LEFT {
+            begin_move(mut s, view)
+        } else if (mods & MOD_LOGO) != 0 && view != 0 && button == BTN_RIGHT {
+            // resize from the corner nearest the cursor
+            let idx = find_slot(s, view)
+            let edges: u32 = EDGE_RIGHT | EDGE_BOTTOM
+            if idx >= 0 {
+                let i = idx.to_u64()
+                let cx = Hub.cursor_x(s.hub)
+                let cy = Hub.cursor_y(s.hub)
+                let mx = s.views[i].x.to_f64() + s.views[i].w.to_f64() / 2.0
+                let my = s.views[i].y.to_f64() + s.views[i].h.to_f64() / 2.0
+                let hx: u32 = if cx < mx { EDGE_LEFT } else { EDGE_RIGHT }
+                let vy: u32 = if cy < my { EDGE_TOP } else { EDGE_BOTTOM }
+                edges = hx | vy
+            }
+            begin_resize(mut s, view, edges)
+        } else {
+            // ordinary click: focus the window under the cursor, then the client gets the press
+            if view != 0 {
+                focus_view(mut s, view)
+            }
+            Hub.pointer_button_forward(s.hub, time, button, state)
+        }
+    } else {
+        if s.grab_mode != GRAB_NONE {
+            let was = s.grab_mode
+            s.grab_mode = GRAB_NONE
+            s.grab_view = 0
+            // only tiled windows move here; the window that was dragged is floating and stays put
+            apply_layout(mut s, s.ws)
+            if was == GRAB_MOVE {
+                Hub.log(c"move grab ended")
+            } else {
+                Hub.log(c"resize grab ended")
+            }
+        } else {
+            Hub.pointer_button_forward(s.hub, time, button, state)
+        }
+    }
+}
+
+// ── window events ───────────────────────────────────────────────────────────
+
+pub fn handle_output(mut s: State, output: u64) needs { Hub } {
+    let w = Hub.output_width(output)
+    let h = Hub.output_height(output)
+    if w > 0 && h > 0 {
+        s.out_x = 0
+        s.out_y = 0
+        s.out_w = w
+        s.out_h = h
+        apply_layout(mut s, s.ws)
+        Hub.log(c"output added")
+    }
+}
+
+pub fn handle_map(mut s: State, view: u64) needs { Hub } {
+    let idx = slot_for(mut s, view)
+    if idx < 0 {
+        Hub.log(c"window table is full, ignoring the new window")
+    } else {
+        let i = idx.to_u64()
+        s.views[i].present = 1
+        s.views[i].mapped = 1
+        s.views[i].floating = 0
+        s.views[i].ws = s.ws
+        s.views[i].handle = view
+        focus_view(mut s, view)
+        apply_layout(mut s, s.ws)
+        Hub.log(c"window mapped and tiled")
+    }
+}
+
+pub fn handle_unmap(mut s: State, view: u64) needs { Hub } {
+    let idx = find_slot(s, view)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        s.views[i].mapped = 0
+        if s.focused == view {
+            s.focused = 0
+            let _ = Hub.focus_view(s.hub, 0)
+        }
+        if s.grab_view == view {
+            s.grab_mode = GRAB_NONE
+            s.grab_view = 0
+        }
+        if s.fullscreen == view {
+            s.fullscreen = 0
+        }
+        apply_layout(mut s, s.ws)
+        let pick = first_on_ws(s, s.ws)
+        if pick != 0 {
+            focus_view(mut s, pick)
+        }
+        Hub.log(c"window unmapped")
+    }
+}
+
+pub fn handle_destroy(mut s: State, view: u64) needs { Hub } {
+    let idx = find_slot(s, view)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        if s.focused == view {
+            s.focused = 0
+            let _ = Hub.focus_view(s.hub, 0)
+        }
+        if s.grab_view == view {
+            s.grab_mode = GRAB_NONE
+            s.grab_view = 0
+        }
+        if s.fullscreen == view {
+            s.fullscreen = 0
+        }
+        s.views[i] = empty_slot()
+        apply_layout(mut s, s.ws)
+        let pick = first_on_ws(s, s.ws)
+        if pick != 0 {
+            focus_view(mut s, pick)
+        }
+        Hub.log(c"window destroyed")
+    }
+}
+
+/// SUPER+F: make the focused window cover the output, or give the tiling back.
+pub fn toggle_fullscreen(mut s: State) needs { Hub } {
+    if s.fullscreen != 0 {
+        let _ = Hub.view_set_fullscreen(s.fullscreen, 0)
+        s.fullscreen = 0
+        apply_layout(mut s, s.ws)
+        Hub.log(c"left fullscreen")
+    } else {
+        let idx = find_slot(s, s.focused)
+        if s.focused == 0 || idx < 0 || s.views[idx.to_u64()].mapped == 0 {
+            Hub.log(c"fullscreen binding pressed with no focused window")
+        } else {
+            s.fullscreen = s.focused
+            let _ = Hub.view_set_fullscreen(s.focused, 1)
+            apply_layout(mut s, s.ws)
+            Hub.log(c"entered fullscreen")
+        }
+    }
+}
+
+pub fn handle_key(mut s: State, sym: u32, mods: u32) -> i32 needs { Hub } {
+    let act = key_action(mods, sym)
+    if act == ACT_NONE {
+        0
+    } else {
+        if act == ACT_QUIT {
+            Hub.log(c"quit binding pressed")
+            Hub.terminate(s.hub)
+        } else if act == ACT_SPAWN_TERMINAL {
+            let pid = Hub.spawn(c"foot")
+            if pid >= 0 {
+                Hub.log(c"spawned foot")
+            } else {
+                Hub.log(c"could not spawn a terminal")
+            }
+        } else if act == ACT_CLOSE {
+            if s.focused != 0 {
+                let _ = Hub.view_close(s.focused)
+                Hub.log(c"asked the focused window to close")
+            } else {
+                Hub.log(c"close binding pressed with no focused window")
+            }
+        } else if act == ACT_FOCUS_NEXT {
+            cycle_focus(mut s, 1)
+        } else if act == ACT_FOCUS_PREV {
+            cycle_focus(mut s, -1)
+        } else if act == ACT_FULLSCREEN {
+            toggle_fullscreen(mut s)
+        } else if act >= ACT_MOVE_WS_BASE + 1 && act <= ACT_MOVE_WS_BASE + 9 {
+            move_to_ws(mut s, act - ACT_MOVE_WS_BASE)
+        } else if act >= ACT_WS_BASE + 1 && act <= ACT_WS_BASE + 9 {
+            switch_ws(mut s, act - ACT_WS_BASE)
+        }
+        1
+    }
+}
+
+// ── entry points called by the C bridge ─────────────────────────────────────
+
+@export("hb_blood_output")
+pub fn on_output(mut s: State, output: u64) {
+    provide { Hub } { handle_output(mut s, output) }
+}
+
+@export("hb_blood_view_map")
+pub fn on_view_map(mut s: State, view: u64) {
+    provide { Hub } { handle_map(mut s, view) }
+}
+
+@export("hb_blood_view_unmap")
+pub fn on_view_unmap(mut s: State, view: u64) {
+    provide { Hub } { handle_unmap(mut s, view) }
+}
+
+@export("hb_blood_view_destroy")
+pub fn on_view_destroy(mut s: State, view: u64) {
+    provide { Hub } { handle_destroy(mut s, view) }
+}
+
+@export("hb_blood_request_move")
+pub fn on_request_move(mut s: State, view: u64) {
+    provide { Hub } { begin_move(mut s, view) }
+}
+
+@export("hb_blood_request_resize")
+pub fn on_request_resize(mut s: State, view: u64, edges: u32) {
+    provide { Hub } { begin_resize(mut s, view, edges) }
+}
+
+@export("hb_blood_motion")
+pub fn on_motion(mut s: State, time: u32) {
+    provide { Hub } { handle_motion(mut s, time) }
+}
+
+@export("hb_blood_button")
+pub fn on_button(mut s: State, time: u32, button: u32, state: u32, view: u64, mods: u32) {
+    provide { Hub } { handle_button(mut s, time, button, state, view, mods) }
+}
+
+@export("hb_blood_key")
+pub fn on_key(mut s: State, device: u64, sym: u32, state: u32, time: u32, mods: u32) -> i32 {
+    provide { Hub } { handle_key(mut s, sym, mods) }
+}

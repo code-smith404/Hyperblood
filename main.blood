@@ -1,0 +1,60 @@
+namespace hyprblood
+
+/// The C bridge (`bridge.c`) as an extern service. Every call is a small wlroots
+/// helper: create/start/run the Wayland display, move/focus a window, forward an
+/// input event, spawn a command. No policy lives on that side.
+extern service Hub {
+    fn create() -> u64 = "hb_create"
+    fn start(hub: u64, mut state: State) -> i32 = "hb_start"
+    fn socket(hub: u64) -> std.ffi.CStr = "hb_socket"
+    fn run(hub: u64, mut state: State) = "hb_run"
+    fn terminate(hub: u64) = "hb_terminate"
+    fn destroy(hub: u64) = "hb_destroy"
+    fn log(msg: std.ffi.CStr) = "hb_log"
+    fn spawn(cmd: std.ffi.CStr) -> i32 = "hb_spawn"
+
+    fn output_width(output: u64) -> i32 = "hb_output_width"
+    fn output_height(output: u64) -> i32 = "hb_output_height"
+
+    fn view_set_position(view: u64, x: i32, y: i32) -> i32 = "hb_view_set_position"
+    fn view_set_size(view: u64, w: i32, h: i32) -> i32 = "hb_view_set_size"
+    fn view_close(view: u64) -> i32 = "hb_view_close"
+    fn view_set_fullscreen(view: u64, on: i32) -> i32 = "hb_view_set_fullscreen"
+    fn focus_view(hub: u64, view: u64) -> i32 = "hb_focus_view"
+
+    fn cursor_x(hub: u64) -> f64 = "hb_cursor_x"
+    fn cursor_y(hub: u64) -> f64 = "hb_cursor_y"
+    fn iround(v: f64) -> i32 = "hb_round"
+    fn pointer_motion(hub: u64, time: u32) -> u64 = "hb_pointer_motion"
+    fn pointer_button_forward(hub: u64, time: u32, button: u32, state: u32) = "hb_pointer_button_forward"
+}
+
+/// Start the compositor and run until it is terminated.
+/// A `-s <command>` argument spawns a startup command, like tinywl.
+pub fn run_session() needs { Hub, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let hub = Hub.create()
+    if hub == 0 {
+        Hub.log(c"could not create the wlroots backend")
+    } else {
+        let s = new_state(hub)
+        let started = provide { Hub } { Hub.start(hub, mut s) }
+        if started == 0 {
+            Hub.log(c"could not start the backend")
+        } else {
+            let sock = provide { Hub } { Hub.socket(hub) }
+            let _ = std.sys.Stdio.write_err_bytes("hyprblood: listening on WAYLAND_DISPLAY=")?
+            let _ = std.sys.Stdio.write_err_bytes(sock.to_str()?)?
+            let _ = std.sys.Stdio.write_err_bytes("\nhyprblood: SUPER+Return terminal, SUPER+Q close, SUPER+J/K focus, SUPER+F fullscreen, SUPER+1..9 workspaces, SUPER+Esc quit\n")?
+            Hub.log(c"ready")
+            provide { Hub } { Hub.run(hub, mut s) }
+            Hub.log(c"display loop ended")
+        }
+        provide { Hub } { Hub.destroy(hub) }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    provide { Hub } {
+        run_session()?
+    }
+}

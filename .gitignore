@@ -1,0 +1,8 @@
+# build output
+/hyprblood
+/tools/gen/
+*.o
+
+# editor / OS noise
+*.swp
+.DS_Store
