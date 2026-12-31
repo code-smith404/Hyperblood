@@ -77,6 +77,15 @@ static int reposition_mode;  /* clicking the popup sends xdg_popup.reposition */
 static int repositioned_once;
 static int move_mode;        /* left press calls xdg_toplevel.move */
 static int resize_mode;      /* left press calls xdg_toplevel.resize (bottom-right) */
+/* the generated header predates unset_maximized in the linked protocol code */
+static inline void
+hb_unset_maximized(struct xdg_toplevel *xdg_toplevel)
+{
+	wl_proxy_marshal_flags((struct wl_proxy *) xdg_toplevel,
+			 XDG_TOPLEVEL_UNSET_MAXIMIZED, NULL, wl_proxy_get_version((struct wl_proxy *) xdg_toplevel), 0);
+}
+static int max_mode;         /* left press toggles xdg_toplevel.set_maximized */
+static int maximize_on;
 static int32_t anchor_x, anchor_y;
 static uint32_t popup_adjust;
 
@@ -232,8 +241,9 @@ static const struct xdg_surface_listener win_surface_listener = {
 
 static void tl_configure(void *data, struct xdg_toplevel *tl, int32_t w, int32_t h,
 		struct wl_array *states) {
-	(void)data; (void)tl; (void)states;
+	(void)data; (void)tl;
 	if (w > 0 && h > 0) { cfg_w = (uint32_t)w; cfg_h = (uint32_t)h; }
+	(void)states;
 }
 
 static void tl_close(void *data, struct xdg_toplevel *tl) {
@@ -284,6 +294,19 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
 	if (button != 0x110 /* BTN_LEFT */) return;
 	/* client-initiated interactive move/resize: the client passes the serial of
 	 * the press that started it, then the compositor drives the drag */
+	if (max_mode && on_win) {
+		/* toggle: ask to maximize when not maximized, otherwise to unmaximize */
+		if (maximize_on) {
+			hb_unset_maximized(toplevel);
+			maximize_on = 0;
+			logline("vwin: requested unmaximize");
+		} else {
+			xdg_toplevel_set_maximized(toplevel);
+			maximize_on = 1;
+			logline("vwin: requested maximize");
+		}
+		return;
+	}
 	if (move_mode && on_win && seat && serial != 0) {
 		xdg_toplevel_move(toplevel, seat, serial);
 		logline("vwin: requested interactive move");
@@ -458,6 +481,8 @@ int main(int argc, char **argv) {
 		reposition_mode = 1;
 	} else if (strcmp(mode, "move") == 0) {
 		move_mode = 1;
+	} else if (strcmp(mode, "maximize") == 0) {
+		max_mode = 1;
 	} else if (strcmp(mode, "resize") == 0) {
 		resize_mode = 1;
 	} else {

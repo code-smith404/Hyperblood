@@ -90,6 +90,11 @@ pub struct ViewSlot {
     y: i32,
     w: i32,
     h: i32,
+    maximized: u32,
+    saved_x: i32,
+    saved_y: i32,
+    saved_w: i32,
+    saved_h: i32,
 }
 
 /// The whole compositor state. Handed to the bridge as a pointer; the bridge
@@ -126,7 +131,7 @@ pub struct State {
 }
 
 pub fn empty_slot() -> ViewSlot {
-    ViewSlot { present: 0, mapped: 0, floating: 0, ws: 0, handle: 0, x: 0, y: 0, w: 0, h: 0 }
+    ViewSlot { present: 0, mapped: 0, floating: 0, ws: 0, handle: 0, x: 0, y: 0, w: 0, h: 0, maximized: 0, saved_x: 0, saved_y: 0, saved_w: 0, saved_h: 0 }
 }
 
 pub fn new_state(hub: u64) -> State {
@@ -209,7 +214,7 @@ pub fn ws_tiled_count(s: State, ws: u32) -> u64 {
     let i: u64 = 0
     let n: u64 = 0
     while i < MAX_VIEWS {
-        if s.views[i].present != 0 && s.views[i].mapped != 0 && s.views[i].floating == 0 && s.views[i].ws == ws {
+        if s.views[i].present != 0 && s.views[i].mapped != 0 && s.views[i].floating == 0 && s.views[i].maximized == 0 && s.views[i].ws == ws {
             n += 1
         }
         i += 1
@@ -349,7 +354,16 @@ pub fn apply_layout(mut s: State, ws: u32) needs { Hub } {
                         parked += 1
                     }
                 } else if s.views[i].ws == ws {
-                    if s.views[i].floating == 0 {
+                    if s.views[i].maximized != 0 {
+                        // a client-maximized window fills the usable area and leaves the
+                        // tiling of the other windows alone
+                        s.views[i].x = ux
+                        s.views[i].y = uy
+                        s.views[i].w = uw
+                        s.views[i].h = uh
+                        let _ = Hub.view_set_position(h, ux, uy)
+                        let _ = Hub.view_set_size(h, uw, uh)
+                    } else if s.views[i].floating == 0 {
                         let g = tile_rect(rank, n, ux, uy, uw, uh)
                         s.views[i].x = g.x
                         s.views[i].y = g.y
@@ -449,6 +463,17 @@ pub fn begin_move(mut s: State, view: u64) needs { Hub } {
         Hub.log(c"move request for an unknown window")
     } else {
         let i = idx.to_u64()
+        // dragging a maximized window first restores its floating geometry
+        if s.views[i].maximized != 0 {
+            s.views[i].maximized = 0
+            s.views[i].x = s.views[i].saved_x
+            s.views[i].y = s.views[i].saved_y
+            s.views[i].w = s.views[i].saved_w
+            s.views[i].h = s.views[i].saved_h
+            let _ = Hub.view_set_maximized(view, 0)
+            let _ = Hub.view_set_position(view, s.views[i].x, s.views[i].y)
+            let _ = Hub.view_set_size(view, s.views[i].w, s.views[i].h)
+        }
         // dragging a tiled window pulls it out of the tiling: it floats from now on
         s.views[i].floating = 1
         if s.views[i].w < MIN_W || s.views[i].h < MIN_H {
@@ -1132,6 +1157,47 @@ pub fn handle_destroy(mut s: State, view: u64) needs { Hub } {
 }
 
 /// SUPER+F: make the focused window cover the output, or give the tiling back.
+/// xdg_toplevel.set_maximized from a client. Maximized means "fill the usable area and
+/// stay out of the tiling"; it is independent of fullscreen (which covers the whole
+/// output and hides the rest of the workspace).
+pub fn handle_request_maximize(mut s: State, view: u64, on: u32) needs { Hub } {
+    let idx = find_slot(s, view)
+    if idx < 0 {
+        Hub.log(c"maximize request for an unknown window")
+    } else {
+        let i = idx.to_u64()
+        if on != 0 {
+            if s.fullscreen == view {
+                s.fullscreen = 0
+                let _ = Hub.view_set_fullscreen(view, 0)
+            }
+            if s.views[i].maximized == 0 {
+                s.views[i].saved_x = s.views[i].x
+                s.views[i].saved_y = s.views[i].y
+                s.views[i].saved_w = s.views[i].w
+                s.views[i].saved_h = s.views[i].h
+                s.views[i].maximized = 1
+                let _ = Hub.view_set_maximized(view, 1)
+                apply_layout(mut s, s.ws)
+                Hub.log(c"client maximized a window")
+            }
+        } else {
+            if s.views[i].maximized != 0 {
+                s.views[i].maximized = 0
+                s.views[i].x = s.views[i].saved_x
+                s.views[i].y = s.views[i].saved_y
+                s.views[i].w = s.views[i].saved_w
+                s.views[i].h = s.views[i].saved_h
+                let _ = Hub.view_set_maximized(view, 0)
+                let _ = Hub.view_set_position(view, s.views[i].x, s.views[i].y)
+                let _ = Hub.view_set_size(view, s.views[i].w, s.views[i].h)
+                apply_layout(mut s, s.ws)
+                Hub.log(c"client unmaximized a window")
+            }
+        }
+    }
+}
+
 pub fn toggle_fullscreen(mut s: State) needs { Hub } {
     if s.fullscreen != 0 {
         let _ = Hub.view_set_fullscreen(s.fullscreen, 0)
@@ -1222,6 +1288,11 @@ pub fn on_request_move(mut s: State, view: u64) {
 @export("hb_blood_request_resize")
 pub fn on_request_resize(mut s: State, view: u64, edges: u32) {
     provide { Hub } { begin_resize(mut s, view, edges) }
+}
+
+@export("hb_blood_request_maximize")
+pub fn on_request_maximize(mut s: State, view: u64, on: u32) {
+    provide { Hub } { handle_request_maximize(mut s, view, on) }
 }
 
 @export("hb_blood_motion")

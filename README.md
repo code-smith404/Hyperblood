@@ -1,5 +1,7 @@
 # hyprblood
 
+<p align="center"><img src="artifacts/logo.webp" alt="Hyprblood logo" width="160"></p>
+
 A Hyprland-style Wayland desktop environment written in [Blood](https://bloodlang.dev): a
 wlroots compositor whose window-management policy lives in `.blood` files.
 
@@ -349,6 +351,12 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     Xlib test window (240x140, mapped at root 400,250) renders at exactly
     (400,250)–(639,389) above the fullscreen window, and a click at (500,320) arrives in
     the client as `button pressed at 100,70`. Artifact: `artifacts/xwayland-moved.png`.
+  - Client-requested maximize, with `vwin maximize` (a left click toggles
+    `xdg_toplevel.set_maximized` / `unset_maximized`): the first click logs `requested
+    maximize` and `client maximized a window`, the client is configured to 1280x690 (the
+    usable area below the 30px bar) and `grim` shows it at (0,30)–(1279,719); the second
+    click logs `requested unmaximize` and `client unmaximized a window`, the client is
+    configured back to 1268x678 and `grim` shows it tiled again at (6,36)–(1273,713).
   - Regression after the XWayland change (xdg path): `vwin flip` popup still flips to
     (895,505)–(1094,644), an item click closes it from the client side, and a SUPER-drag
     still moves the window from x=6 to x=306; `blood test` 33/33, `blood lint` clean.
@@ -378,8 +386,12 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   override-redirect focus like rofi, override-redirect windows not tied to workspaces,
   `_NET_WM_MOVERESIZE` not exercised live, X11 popups not managed by the Blood popup
   policy, drag-and-drop / clipboard between X11 and Wayland not checked).
-- Everything that makes Hyprland Hyprland beyond tiling is still open: maximize,
-  animations, per-window rules, multiple outputs, config reload, input configuration,
+- Maximize: a client-maximized view fills the usable area (below bars, like tiling) and
+  stays out of the tiling; it is not a separate "maximized" state on top of fullscreen, a
+  maximized view is not restored to a pre-maximize size when the output resizes, and only
+  xdg toplevels request it (X11 maximize requests via `_NET_WM_STATE` are not handled).
+- Everything that makes Hyprland Hyprland beyond tiling is still open: animations,
+  per-window rules, multiple outputs, config reload, input configuration,
   idle/session-lock.
 - The C bridge hard-codes a single output origin (0,0) and a 25/600 key repeat.
 - The keymap is a small fixed table in `compositor.blood`; there is no config file yet.

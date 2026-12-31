@@ -20,6 +20,7 @@ extern service Hub {
     fn view_set_size(view: u64, w: i32, h: i32) -> i32 = "hb_view_set_size"
     fn view_close(view: u64) -> i32 = "hb_view_close"
     fn view_set_fullscreen(view: u64, on: i32) -> i32 = "hb_view_set_fullscreen"
+    fn view_set_maximized(view: u64, on: i32) -> i32 = "hb_view_set_maximized"
     fn focus_view(hub: u64, view: u64) -> i32 = "hb_focus_view"
 
     fn cursor_x(hub: u64) -> f64 = "hb_cursor_x"

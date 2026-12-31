@@ -72,6 +72,7 @@ extern void hb_blood_view_unmap(void *s, uint64_t view);
 extern void hb_blood_view_destroy(void *s, uint64_t view);
 extern void hb_blood_request_move(void *s, uint64_t view);
 extern void hb_blood_request_resize(void *s, uint64_t view, uint32_t edges);
+extern void hb_blood_request_maximize(void *s, uint64_t view, uint32_t on);
 extern int32_t hb_blood_key(void *s, uint64_t device, uint32_t keycode, uint32_t state,
                             uint32_t time, uint32_t mods);
 extern void hb_blood_motion(void *s, uint32_t time);
@@ -142,6 +143,7 @@ struct hb_view {
 	int32_t x, y, w, h;                 /* box Blood asked for (X11 configure) */
 	struct wl_listener map, unmap, destroy, request_move, request_resize;
 	struct wl_listener request_configure; /* X11 only */
+	struct wl_listener request_maximize;  /* xdg only */
 };
 
 /* An override-redirect X11 window (menus, tooltips, popups of X11 apps). It is
@@ -247,6 +249,9 @@ static void view_map(struct wl_listener *l, void *data) {
 		}
 	}
 	if (v->hub->blood) hb_blood_view_map(v->hub->blood, up(v));
+	/* a client that asked to start maximized did so before it had a slot */
+	if (v->xdg && v->xdg->toplevel && v->xdg->toplevel->requested.maximized &&
+			v->hub->blood) hb_blood_request_maximize(v->hub->blood, up(v), 1);
 }
 
 static void view_unmap(struct wl_listener *l, void *data) {
@@ -266,6 +271,7 @@ static void view_destroy(struct wl_listener *l, void *data) {
 	wl_list_remove(&v->request_move.link);
 	wl_list_remove(&v->request_resize.link);
 	if (v->x11) wl_list_remove(&v->request_configure.link);
+	else wl_list_remove(&v->request_maximize.link);
 	wl_list_remove(&v->link);
 	if (hub->focused == v) hub->focused = NULL;
 	uint64_t id = up(v);
@@ -288,6 +294,14 @@ static void view_request_resize(struct wl_listener *l, void *data) {
 
 /* X11 clients may ask to be moved or resized themselves; the compositor answers
  * with the box Blood assigned the view, so tiling stays authoritative. */
+/* xdg_toplevel.set_maximized from the client: Blood decides what maximized means */
+static void view_request_maximize(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_view *v = wl_container_of(l, v, request_maximize);
+	int on = (v->xdg && v->xdg->toplevel && v->xdg->toplevel->requested.maximized) ? 1 : 0;
+	if (v->hub->blood) hb_blood_request_maximize(v->hub->blood, up(v), (uint32_t)on);
+}
+
 static void view_request_configure(struct wl_listener *l, void *data) {
 	struct hb_view *v = wl_container_of(l, v, request_configure);
 	struct wlr_xwayland_surface_configure_event *ev = data;
@@ -344,6 +358,8 @@ static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
 	wl_signal_add(&xs->toplevel->events.request_move, &v->request_move);
 	v->request_resize.notify = view_request_resize;
 	wl_signal_add(&xs->toplevel->events.request_resize, &v->request_resize);
+	v->request_maximize.notify = view_request_maximize;
+	wl_signal_add(&xs->toplevel->events.request_maximize, &v->request_maximize);
 	wl_list_insert(&hub->views, &v->link);
 }
 
@@ -472,6 +488,13 @@ int32_t hb_view_set_activated(uint64_t view, int32_t on) {
 	if (!v) return -1;
 	if (v->xdg) wlr_xdg_toplevel_set_activated(v->xdg, on != 0);
 	else if (v->x11) wlr_xwayland_surface_activate(v->x11, on != 0);
+	return 0;
+}
+
+int32_t hb_view_set_maximized(uint64_t view, int32_t on) {
+	struct hb_view *v = as(view);
+	if (!v) return -1;
+	if (v->xdg) wlr_xdg_toplevel_set_maximized(v->xdg, on != 0);
 	return 0;
 }
 
