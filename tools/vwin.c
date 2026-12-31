@@ -19,6 +19,11 @@
  *                    xdg_popup.reposition (token 0x3333) with an anchor rect
  *                    at window-local (400, 100), which must move the popup to
  *                    window-origin + (400, 100) relative to the parent
+ *   vwin move        no popup; a left press asks the compositor for an
+ *                    interactive move with xdg_toplevel.move (the serial of the
+ *                    press), the way a client-side title bar does
+ *   vwin resize      no popup; a left press asks for an interactive resize with
+ *                    xdg_toplevel.resize from the bottom-right corner
  *
  * Clicking inside the open popup logs the item click; clicking the window
  * while a popup is open closes it. Logs the toplevel configure size, the
@@ -69,6 +74,8 @@ static int popup_mapped;
 static int menu_nograb;      /* do not ask for an xdg_popup grab */
 static int reposition_mode;  /* clicking the popup sends xdg_popup.reposition */
 static int repositioned_once;
+static int move_mode;        /* left press calls xdg_toplevel.move */
+static int resize_mode;      /* left press calls xdg_toplevel.resize (bottom-right) */
 static int32_t anchor_x, anchor_y;
 static uint32_t popup_adjust;
 
@@ -273,7 +280,21 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
 	int on_popup = popup_wl && ptr_surface == popup_wl;
 	logline("vwin: button evdev=%u on %s serial=%u", button,
 		on_win ? "window" : on_popup ? "popup" : "other", serial);
-	if (!menu_mode || button != 0x110 /* BTN_LEFT */) return;
+	if (button != 0x110 /* BTN_LEFT */) return;
+	/* client-initiated interactive move/resize: the client passes the serial of
+	 * the press that started it, then the compositor drives the drag */
+	if (move_mode && on_win && seat && serial != 0) {
+		xdg_toplevel_move(toplevel, seat, serial);
+		logline("vwin: requested interactive move");
+		return;
+	}
+	if (resize_mode && on_win && seat && serial != 0) {
+		xdg_toplevel_resize(toplevel, seat, serial,
+			XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT);
+		logline("vwin: requested interactive resize (bottom-right)");
+		return;
+	}
+	if (!menu_mode) return;
 	if (on_win) {
 		if (popup) {
 			logline("vwin: menu closed by clicking the window again");
@@ -386,8 +407,12 @@ int main(int argc, char **argv) {
 		menu_mode = 1;
 		menu_nograb = 1;
 		reposition_mode = 1;
+	} else if (strcmp(mode, "move") == 0) {
+		move_mode = 1;
+	} else if (strcmp(mode, "resize") == 0) {
+		resize_mode = 1;
 	} else {
-		fprintf(stderr, "usage: vwin menu|flip|nograb|reposition\n");
+		fprintf(stderr, "usage: vwin menu|flip|nograb|reposition|move|resize\n");
 		return 2;
 	}
 

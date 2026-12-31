@@ -292,6 +292,14 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     while its grabbed popup is open logs `close requested` in the client and unmaps and
     destroys the window cleanly in the compositor; a second `vwin` afterwards still gets its
     popup opened and placed at the right spot.
+  - Client-initiated interactive move and resize, with `vwin move` and `vwin resize`
+    (the window calls `xdg_toplevel.move` / `xdg_toplevel.resize` with the press serial,
+    as a client-side title bar or edge does): a plain left drag from (300,300) to (600,300)
+    on `vwin move` logs `requested interactive move`, then `move grab started` / `move grab
+    ended` in the compositor, and `grim` shows the window moved from x=6 to x=306 (it
+    floats from then on). On `vwin resize`, a plain left drag from (1200,700) to (1000,600)
+    logs `requested interactive resize (bottom-right)` and the client receives shrinking
+    configures down to `configured 1068x608`; `grim` shows the window at (6,6)–(1073,613).
   - Regression after the popup changes: `vlayer menu` with a grab still opens at 0,32,
     takes an inside click, and closes on an outside click; `SUPER+Q` with a layer keyboard
     still logs `closed by compositor`; `SUPER+Shift+Q` still sends `closed` to all layers
@@ -304,9 +312,6 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
 
 ## Not done yet (honest limits)
 
-- Client-initiated `request_move` / `request_resize` (e.g. dragging a client's own title
-  bar or edge) are wired to the same grab code but not exercised live, since `foot` does
-  not send them.
 - Popups: the compositor tracks up to 32 popups at once; repositioning moves the popup
   visually at once and waits for the client's next configure to commit the final size (it
   does not delay the move until the configure is acknowledged). A popup whose parent surface
