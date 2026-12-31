@@ -294,7 +294,12 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     popup opened and placed at the right spot. Choosing an item in a `vwin` menu closes the
     popup from the client side while it still holds the grab (`menu closed by client`); the
     compositor cleans up the grab, and clicking the window again opens and places a new
-    popup at the new click point.
+    popup at the new click point. Typing (`wtype ok`) with a `vwin` popup open still reaches
+    the window (the popup's grab belongs to the same client), and after the popup closes.
+  - Fullscreen and workspaces with a view popup: after `SUPER+F` the window fills the output
+    and a `vwin flip` click at (1100,650) opens the popup at (901,511)–(1100,650);
+    `SUPER+2` hides the window and its popup together (`grim` shows only the wallpaper),
+    `SUPER+1` brings both back, and clicking an item closes the popup from the client side.
   - Client-initiated interactive move and resize, with `vwin move` and `vwin resize`
     (the window calls `xdg_toplevel.move` / `xdg_toplevel.resize` with the press serial,
     as a client-side title bar or edge does): a plain left drag from (300,300) to (600,300)

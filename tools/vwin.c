@@ -50,6 +50,7 @@ static struct wl_compositor *compositor;
 static struct wl_shm *shm;
 static struct wl_seat *seat;
 static struct wl_pointer *pointer;
+static struct wl_keyboard *keyboard;
 static struct xdg_wm_base *wm_base;
 
 /* window */
@@ -353,6 +354,43 @@ static const struct wl_pointer_listener pointer_listener = {
 	.axis_discrete = ptr_axis_discrete,
 };
 
+/* ── keyboard ───────────────────────────────────────────────────────────── */
+
+static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size) {
+	(void)data; (void)kb; (void)format; (void)size;
+	if (fd >= 0) close(fd);
+}
+static void kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s,
+		struct wl_array *keys) {
+	(void)data; (void)kb; (void)serial; (void)s; (void)keys;
+	logline("vwin: keyboard enter");
+}
+static void kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s) {
+	(void)data; (void)kb; (void)serial; (void)s;
+	logline("vwin: keyboard leave");
+}
+static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time, uint32_t key,
+		uint32_t state) {
+	(void)data; (void)kb; (void)serial; (void)time;
+	logline("vwin: key evdev=%u %s", key, state == WL_KEYBOARD_KEY_STATE_PRESSED ? "down" : "up");
+}
+static void kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
+		uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
+	(void)data; (void)kb; (void)serial; (void)dep; (void)lat; (void)lock; (void)group;
+}
+static void kb_repeat(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
+	(void)data; (void)kb; (void)rate; (void)delay;
+}
+
+static const struct wl_keyboard_listener keyboard_listener = {
+	.keymap = kb_keymap,
+	.enter = kb_enter,
+	.leave = kb_leave,
+	.key = kb_key,
+	.modifiers = kb_modifiers,
+	.repeat_info = kb_repeat,
+};
+
 /* ── registry / seat ────────────────────────────────────────────────────── */
 
 static void seat_caps(void *data, struct wl_seat *s, uint32_t caps) {
@@ -360,6 +398,10 @@ static void seat_caps(void *data, struct wl_seat *s, uint32_t caps) {
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !pointer) {
 		pointer = wl_seat_get_pointer(s);
 		wl_pointer_add_listener(pointer, &pointer_listener, NULL);
+	}
+	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard) {
+		keyboard = wl_seat_get_keyboard(s);
+		wl_keyboard_add_listener(keyboard, &keyboard_listener, NULL);
 	}
 }
 static void seat_name(void *data, struct wl_seat *s, const char *name) {
