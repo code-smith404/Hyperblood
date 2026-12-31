@@ -6,3 +6,6 @@
 # editor / OS noise
 *.swp
 .DS_Store
+
+# deploy key for pushing to code-smith404/Hyperblood (never commit)
+/.deploy/
