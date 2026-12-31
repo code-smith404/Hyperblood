@@ -9,19 +9,19 @@ fn overlaps(a: Geo, b: Geo) -> bool {
     }
 }
 
-// Tests for the pure parts of the policy: tiling geometry, keybindings and the
-// window table. The event handlers that talk to wlroots are exercised by running
+// Tests for the pure parts of the policy: tiling geometry, keybindings, config
+// parsing, the window table and swapping. The event handlers that talk to wlroots are exercised by running
 // the compositor headless (see README.md).
 
 test "a single window fills the output inside the gaps" {
-    let g = tile_rect(0, 1, 0, 0, 1920, 1080)
+    let g = tile_rect_gap(0, 1, 0, 0, 1920, 1080, 6)
     assert g.x == 6 && g.y == 6 && g.w == 1908 && g.h == 1068
 }
 
 test "master-stack splits three windows into a master and two stacked" {
-    let m = tile_rect(0, 3, 0, 0, 1920, 1080)
-    let a = tile_rect(1, 3, 0, 0, 1920, 1080)
-    let b = tile_rect(2, 3, 0, 0, 1920, 1080)
+    let m = tile_rect_gap(0, 3, 0, 0, 1920, 1080, 6)
+    let a = tile_rect_gap(1, 3, 0, 0, 1920, 1080, 6)
+    let b = tile_rect_gap(2, 3, 0, 0, 1920, 1080, 6)
     // usable 1908x1068: master 3/5 of (1908 - 6) = 1141, stack column 761
     assert m.x == 6 && m.y == 6 && m.w == 1141 && m.h == 1068
     assert a.x == 1153 && a.y == 6 && a.w == 761 && a.h == 531
@@ -35,12 +35,12 @@ test "tiled windows never overlap and stay inside the output" {
     while n <= 8 {
         let i: u64 = 0
         while i < n {
-            let a = tile_rect(i, n, 0, 0, 1920, 1080)
+            let a = tile_rect_gap(i, n, 0, 0, 1920, 1080, 6)
             assert a.x >= 6 && a.y >= 6
             assert a.x + a.w <= 1920 - 6 && a.y + a.h <= 1080 - 6
             let j: u64 = i + 1
             while j < n {
-                let b = tile_rect(j, n, 0, 0, 1920, 1080)
+                let b = tile_rect_gap(j, n, 0, 0, 1920, 1080, 6)
                 assert !overlaps(a, b)
                 j += 1
             }
@@ -51,52 +51,106 @@ test "tiled windows never overlap and stay inside the output" {
 }
 
 test "the layout follows the output offset and size" {
-    let g = tile_rect(0, 1, 100, 50, 800, 600)
+    let g = tile_rect_gap(0, 1, 100, 50, 800, 600, 6)
     assert g.x == 106 && g.y == 56 && g.w == 788 && g.h == 588
 }
 
 test "degenerate layout requests give an empty rect" {
-    let none = tile_rect(0, 0, 0, 0, 1920, 1080)
+    let none = tile_rect_gap(0, 0, 0, 0, 1920, 1080, 6)
     assert none.w == 0 && none.h == 0
-    let out_of_range = tile_rect(5, 3, 0, 0, 1920, 1080)
+    let out_of_range = tile_rect_gap(5, 3, 0, 0, 1920, 1080, 6)
     assert out_of_range.w == 0 && out_of_range.h == 0
-    let tiny = tile_rect(0, 1, 0, 0, 10, 10)
+    let tiny = tile_rect_gap(0, 1, 0, 0, 10, 10, 6)
     assert tiny.w == 0 && tiny.h == 0
     assert !overlaps(none, out_of_range)
 }
 
-test "SUPER bindings map to actions" {
-    assert key_action(MOD_LOGO, SYM_RETURN) == ACT_SPAWN_TERMINAL
-    assert key_action(MOD_LOGO, SYM_Q) == ACT_CLOSE
-    assert key_action(MOD_LOGO, SYM_C) == ACT_CLOSE
-    assert key_action(MOD_LOGO, SYM_J) == ACT_FOCUS_NEXT
-    assert key_action(MOD_LOGO, SYM_K) == ACT_FOCUS_PREV
-    assert key_action(MOD_LOGO, SYM_ESCAPE) == ACT_QUIT
-    assert key_action(MOD_LOGO, SYM_F) == ACT_FULLSCREEN
-    assert key_action(MOD_LOGO, SYM_1) == ACT_WS_BASE + 1
-    assert key_action(MOD_LOGO, SYM_9) == ACT_WS_BASE + 9
-    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_BANG) == ACT_MOVE_WS_BASE + 1
-    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_PAREN_L) == ACT_MOVE_WS_BASE + 9
-    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_Q) == ACT_QUIT
+test "default bindings map to actions" {
+    let cfg = default_config()
+    assert cfg.gaps == 6 && cfg.repeat_rate == 25 && cfg.repeat_delay == 600 && cfg.n_errors == 0
+    assert key_action(cfg, MOD_LOGO, SYM_RETURN) == ACT_SPAWN
+    assert key_action(cfg, MOD_LOGO, SYM_Q) == ACT_CLOSE
+    assert key_action(cfg, MOD_LOGO, SYM_C) == ACT_CLOSE
+    assert key_action(cfg, MOD_LOGO, SYM_J) == ACT_FOCUS_NEXT
+    assert key_action(cfg, MOD_LOGO, SYM_K) == ACT_FOCUS_PREV
+    assert key_action(cfg, MOD_LOGO, SYM_ESCAPE) == ACT_QUIT
+    assert key_action(cfg, MOD_LOGO, SYM_F) == ACT_FULLSCREEN
+    assert key_action(cfg, MOD_LOGO, 0x76) == ACT_FLOAT // v
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_J) == ACT_SWAP_NEXT
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_K) == ACT_SWAP_PREV
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, 0x72) == ACT_RELOAD // R
+    assert key_action(cfg, MOD_LOGO, SYM_1) == ACT_WS_BASE + 1
+    assert key_action(cfg, MOD_LOGO, SYM_9) == ACT_WS_BASE + 9
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_BANG) == ACT_MOVE_WS_BASE + 1
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_PAREN_L) == ACT_MOVE_WS_BASE + 9
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_Q) == ACT_QUIT
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_ESCAPE) == ACT_QUIT
     // Caps Lock or a shifted letter still finds the same binding
-    assert key_action(MOD_LOGO, SYM_J - 32) == ACT_FOCUS_NEXT
-    assert key_action(MOD_LOGO, SYM_K - 32) == ACT_FOCUS_PREV
-    assert key_action(MOD_LOGO, SYM_Q - 32) == ACT_CLOSE
+    assert key_action(cfg, MOD_LOGO, SYM_J - 32) == ACT_FOCUS_NEXT
+    assert key_action(cfg, MOD_LOGO, SYM_K - 32) == ACT_FOCUS_PREV
+    assert key_action(cfg, MOD_LOGO, SYM_Q - 32) == ACT_CLOSE
+    // Caps Lock itself (MOD2) is not part of the match
+    assert key_action(cfg, MOD_LOGO | 2, SYM_Q) == ACT_CLOSE
+    // the default spawn keeps its command
+    let si = find_binding(cfg, MOD_LOGO, SYM_RETURN)
+    assert si == 0
+    let b = cfg.binds[si.to_u64()]
+    assert b.act == ACT_SPAWN && b.cmd_len == 4
+    assert b.cmd[0] == 102 && b.cmd[1] == 111 && b.cmd[2] == 111 && b.cmd[3] == 116
 }
 
 test "unbound or modifier-less keys are left to the focused client" {
-    assert key_action(0, SYM_Q) == ACT_NONE
-    assert key_action(0, SYM_1) == ACT_NONE
-    assert key_action(MOD_SHIFT, SYM_Q) == ACT_NONE
-    assert key_action(MOD_ALT, SYM_RETURN) == ACT_NONE
-    assert key_action(MOD_LOGO, 0x74) == ACT_NONE // t
-    assert key_action(MOD_LOGO, 0x7a) == ACT_NONE // z
-    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_C) == ACT_CLOSE
-    assert key_action(MOD_LOGO | MOD_SHIFT, SYM_J) == ACT_FOCUS_NEXT
+    let cfg = default_config()
+    assert key_action(cfg, 0, SYM_Q) == ACT_NONE
+    assert key_action(cfg, 0, SYM_1) == ACT_NONE
+    assert key_action(cfg, MOD_SHIFT, SYM_Q) == ACT_NONE
+    assert key_action(cfg, MOD_ALT, SYM_RETURN) == ACT_NONE
+    assert key_action(cfg, MOD_LOGO, 0x74) == ACT_NONE // t
+    assert key_action(cfg, MOD_LOGO, 0x7a) == ACT_NONE // z
+    // modifiers must match exactly
+    assert key_action(cfg, MOD_LOGO | MOD_CTRL, SYM_Q) == ACT_NONE
+    assert key_action(cfg, MOD_LOGO | MOD_ALT, SYM_Q) == ACT_NONE
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_C) == ACT_NONE
+    assert key_action(cfg, MOD_LOGO | MOD_SHIFT, SYM_RETURN) == ACT_NONE
 }
 
-test "digit helpers cover plain and shifted digits" {
-    assert digit_workspace(SYM_1) == 1 && digit_workspace(SYM_9) == 9 && digit_workspace(0x30) == 0
+test "base_sym folds letters and shifted digits to their base key" {
+    assert base_sym(0x51) == 0x71 // Q -> q
+    assert base_sym(0x41) == 0x61 // A -> a
+    assert base_sym(0x5a) == 0x7a // Z -> z
+    assert base_sym(0x31) == 0x31
+    assert base_sym(0x21) == 0x31 // ! -> 1
+    assert base_sym(0x40) == 0x32 // @ -> 2
+    assert base_sym(0x23) == 0x33 // # -> 3
+    assert base_sym(0x24) == 0x34 // $ -> 4
+    assert base_sym(0x25) == 0x35 // % -> 5
+    assert base_sym(0x5e) == 0x36 // ^ -> 6
+    assert base_sym(0x26) == 0x37 // & -> 7
+    assert base_sym(0x2a) == 0x38 // * -> 8
+    assert base_sym(0x28) == 0x39 // ( -> 9
+    assert base_sym(0xff0d) == 0xff0d
+    assert base_sym(0x5b) == 0x5b // [ is left alone
+}
+
+test "key names map to XKB keysyms" {
+    assert key_sym(b"q") == 0x71 && key_sym(b"Q") == 0x71
+    assert key_sym(b"1") == 0x31 && key_sym(b"/") == 0x2f
+    assert key_sym(b"Return") == 0xff0d && key_sym(b"enter") == 0xff0d
+    assert key_sym(b"Escape") == 0xff1b && key_sym(b"Esc") == 0xff1b
+    assert key_sym(b"Tab") == 0xff09 && key_sym(b"Space") == 0x20
+    assert key_sym(b"BackSpace") == 0xff08 && key_sym(b"Delete") == 0xffff
+    assert key_sym(b"Home") == 0xff50 && key_sym(b"End") == 0xff57
+    assert key_sym(b"Prior") == 0xff55 && key_sym(b"Next") == 0xff56
+    assert key_sym(b"Left") == 0xff51 && key_sym(b"Up") == 0xff52
+    assert key_sym(b"Right") == 0xff53 && key_sym(b"Down") == 0xff54
+    assert key_sym(b"Insert") == 0xff63 && key_sym(b"Print") == 0xff61
+    assert key_sym(b"Menu") == 0xff67
+    assert key_sym(b"F1") == 0xffbe && key_sym(b"F12") == 0xffc9
+    assert key_sym(b"f5") == 0xffc2 && key_sym(b"F13") == 0
+    assert key_sym(b"") == 0 && key_sym(b"nope") == 0 && key_sym(b"F0") == 0
+}
+
+test "shifted digit helper maps !..( to workspaces 1..9" {
     assert shifted_digit_workspace(SYM_BANG) == 1 && shifted_digit_workspace(SYM_AT) == 2
     assert shifted_digit_workspace(SYM_HASH) == 3 && shifted_digit_workspace(SYM_DOLLAR) == 4
     assert shifted_digit_workspace(SYM_PERCENT) == 5 && shifted_digit_workspace(SYM_CARET) == 6
@@ -482,4 +536,147 @@ test "the popup table finds, reuses and frees slots" {
     assert free_popup(t) == 1
     t.popups[0] = empty_popup()
     assert find_popup(t, 0x700) == -1
+}
+
+test "tile_rect_gap honours the configured gap" {
+    let g0 = tile_rect_gap(0, 1, 0, 0, 1920, 1080, 0)
+    assert g0.x == 0 && g0.y == 0 && g0.w == 1920 && g0.h == 1080
+    let g20 = tile_rect_gap(0, 1, 0, 0, 1920, 1080, 20)
+    assert g20.x == 20 && g20.y == 20 && g20.w == 1880 && g20.h == 1040
+    let m = tile_rect_gap(0, 2, 0, 0, 1900, 1000, 10)
+    let r = tile_rect_gap(1, 2, 0, 0, 1900, 1000, 10)
+    assert m.x == 10 && m.y == 10
+    assert m.w == (1880 - 10) * 3 / 5 && m.h == 980
+    assert r.x == 10 + m.w + 10 && r.w == 1880 - m.w - 10
+    assert r.x + r.w == 1890
+    // clamped to 0..64, and degenerate areas stay zero
+    let clamp = tile_rect_gap(0, 1, 0, 0, 1920, 1080, 999)
+    assert clamp.x == 64 && clamp.w == 1792
+    let neg = tile_rect_gap(0, 1, 0, 0, 1920, 1080, -5)
+    assert neg.x == 0 && neg.w == 1920
+    let tiny = tile_rect_gap(0, 1, 0, 0, 10, 10, 6)
+    assert tiny.w == 0 && tiny.h == 0
+}
+
+test "config parses gaps, keyboard settings and exec-once" {
+    let c = parse_config("# my config\n\ngaps = 12\nkb_layout = us\nkb_variant = intl\nkb_options = ctrl:nocaps,compose:ralt\nkb_repeat = 40 300\nexec-once = foot -e htop\nexec-once = swaybg -i /wall.png\n")
+    assert c.n_errors == 0
+    assert c.gaps == 12
+    assert c.repeat_rate == 40 && c.repeat_delay == 300
+    assert c.kb_layout_len == 2 && c.kb_layout[0] == 117 && c.kb_layout[1] == 115
+    assert c.kb_variant_len == 4
+    assert c.kb_options_len == 24
+    assert c.n_exec == 2
+    assert c.exec_cmds[0].len == 12
+    assert c.exec_cmds[1].len == 19
+    assert c.exec_cmds[1].cmd[0] == 115 && c.exec_cmds[1].cmd[7] == 45 // 's', '-'
+    // a config file supplies its own bindings; defaults are not mixed in
+    assert c.n_binds == 0
+    assert key_action(c, MOD_LOGO, SYM_Q) == ACT_NONE
+}
+
+test "bind lines configure modifiers, keys, actions and commands" {
+    let c = parse_config("bind = SUPER, Q, close\nbind = SUPER SHIFT, Q, quit\nbind = SUPER, F11, fullscreen\nbind = SUPER, V, float\nbind = ALT, Tab, focus next\nbind = SUPER+SHIFT, K, focus prev\nbind = SUPER_CTRL, J, swap next\nbind = CTRL ALT, L, swap prev\nbind = SUPER, R, reload\nbind = SUPER, 5, workspace 5\nbind = SUPER SHIFT, 5, movetoworkspace 6\nbind = SUPER, T, spawn foot\nbind = SUPER, E, spawn firefox --new-window about:blank\n")
+    assert c.n_errors == 0
+    assert c.n_binds == 13
+    assert key_action(c, MOD_LOGO, SYM_Q) == ACT_CLOSE
+    assert key_action(c, MOD_LOGO | MOD_SHIFT, SYM_Q) == ACT_QUIT
+    assert key_action(c, MOD_LOGO, key_sym(b"F11")) == ACT_FULLSCREEN
+    assert key_action(c, MOD_LOGO, 0x76) == ACT_FLOAT
+    assert key_action(c, MOD_ALT, 0xff09) == ACT_FOCUS_NEXT
+    assert key_action(c, MOD_LOGO | MOD_SHIFT, SYM_K) == ACT_FOCUS_PREV
+    assert key_action(c, MOD_LOGO | MOD_CTRL, SYM_J) == ACT_SWAP_NEXT
+    assert key_action(c, MOD_CTRL | MOD_ALT, 0x6c) == ACT_SWAP_PREV
+    assert key_action(c, MOD_LOGO, 0x72) == ACT_RELOAD
+    assert key_action(c, MOD_LOGO, 0x35) == ACT_WS_BASE + 5
+    assert key_action(c, MOD_LOGO | MOD_SHIFT, 0x25) == ACT_MOVE_WS_BASE + 6 // % folds to 5
+    // no binding leaks in from the defaults
+    assert key_action(c, MOD_LOGO, 0x63) == ACT_NONE // C
+    let ti = find_binding(c, MOD_LOGO, 0x74) // T
+    assert ti >= 0
+    let tb = c.binds[ti.to_u64()]
+    assert tb.act == ACT_SPAWN && tb.cmd_len == 4
+    assert tb.cmd[0] == 102 && tb.cmd[3] == 116
+    let ei = find_binding(c, MOD_LOGO, 0x65) // E
+    assert ei >= 0
+    let eb = c.binds[ei.to_u64()]
+    assert eb.act == ACT_SPAWN && eb.cmd_len == 32
+    assert eb.cmd[0] == 102 && eb.cmd[6] == 120 && eb.cmd[7] == 32
+}
+
+test "a later bind for the same key wins and bad lines are counted" {
+    let c = parse_config("bind = SUPER, Q, quit\nbind = SUPER, Q, spawn foot\n")
+    assert c.n_errors == 0 && c.n_binds == 1
+    assert key_action(c, MOD_LOGO, SYM_Q) == ACT_SPAWN
+    let c2 = parse_config("gaps = 8\nbogus = 1\nnot a key value\nbind = SUPER, Q\nbind = SUPER, Q, dance\ngaps = 99\nkb_repeat = 0 0\nkb_repeat = 30\nbind = HYPER, Q, quit\nbind = SUPER, Nope, quit\nbind = SUPER, 0, workspace 0\nbind = SUPER, X, spawn\nbind = SUPER, Y, workspace\nbind = SUPER, Z, quit now\nbind = , W, quit\nexec-once =\nbind = SUPER, B, close\n")
+    assert c2.gaps == 8
+    assert c2.n_errors == 15
+    assert c2.n_binds == 1
+    assert c2.n_exec == 0
+    assert key_action(c2, MOD_LOGO, 0x62) == ACT_CLOSE
+}
+
+test "config tolerates CRLF, tabs, comments and a missing final newline" {
+    let c = parse_config("  # comment\r\n\tgaps\t=\t10\r\n\r\nbind = super, q, close")
+    assert c.n_errors == 0 && c.gaps == 10 && c.n_binds == 1
+    assert key_action(c, MOD_LOGO, SYM_Q) == ACT_CLOSE
+}
+
+test "exec-once is capped at eight commands" {
+    let c = parse_config("exec-once = a\nexec-once = b\nexec-once = c\nexec-once = d\nexec-once = e\nexec-once = f\nexec-once = g\nexec-once = h\nexec-once = i\n")
+    assert c.n_exec == 8 && c.n_errors == 1
+    assert c.exec_cmds[0].cmd[0] == 97 && c.exec_cmds[7].cmd[0] == 104
+}
+
+test "the binding table is capped at 64 entries" {
+    let c = empty_config()
+    let i: u32 = 0
+    let ok = true
+    while i < 64 {
+        if !add_bind(mut c, MOD_LOGO, 0x61 + i, ACT_CLOSE, 0) {
+            ok = false
+        }
+        i += 1
+    }
+    assert ok && c.n_binds == 64
+    assert !add_bind(mut c, MOD_LOGO, 0x30, ACT_CLOSE, 0)
+    assert c.n_binds == 64
+    assert key_action(c, MOD_LOGO, 0x61) == ACT_CLOSE
+    assert key_action(c, MOD_LOGO, 0x30) == ACT_NONE
+}
+
+test "swap_in_stack trades the whole slot with the neighbouring tiled window" {
+    let s = new_state(0)
+    let a = slot_for(mut s, 0x10).to_u64()
+    let b = slot_for(mut s, 0x20).to_u64()
+    let c = slot_for(mut s, 0x30).to_u64()
+    let d = slot_for(mut s, 0x40).to_u64()
+    let e = slot_for(mut s, 0x50).to_u64()
+    s.views[a].mapped = 1; s.views[a].ws = 1; s.views[a].handle = 0x10; s.views[a].x = 11
+    s.views[b].mapped = 1; s.views[b].ws = 1; s.views[b].handle = 0x20; s.views[b].x = 22
+    s.views[c].mapped = 1; s.views[c].ws = 1; s.views[c].handle = 0x30; s.views[c].x = 33
+    // d floats and e lives on workspace 2: swapping skips both
+    s.views[d].mapped = 1; s.views[d].ws = 1; s.views[d].handle = 0x40; s.views[d].floating = 1; s.views[d].x = 44
+    s.views[e].mapped = 1; s.views[e].ws = 2; s.views[e].handle = 0x50; s.views[e].x = 55
+    s.ws = 1
+    s.focused = 0x10
+    assert swap_in_stack(mut s, 1)
+    assert s.views[a].handle == 0x20 && s.views[a].x == 22
+    assert s.views[b].handle == 0x10 && s.views[b].x == 11
+    assert s.focused == 0x10
+    // 0x20 now sits in the first slot: there is no previous window
+    s.focused = 0x20
+    assert !swap_in_stack(mut s, -1)
+    // the floating window and the other workspace are skipped
+    s.focused = 0x10
+    assert swap_in_stack(mut s, 1)
+    assert s.views[b].handle == 0x30 && s.views[c].handle == 0x10
+    assert s.views[d].handle == 0x40 && s.views[d].floating == 1
+    assert s.views[e].handle == 0x50 && s.views[e].ws == 2
+    assert !swap_in_stack(mut s, 1)
+    // a floating focused window cannot be swapped, nor can an unknown handle
+    s.focused = 0x40
+    assert !swap_in_stack(mut s, 1)
+    s.focused = 0x999
+    assert !swap_in_stack(mut s, 1)
 }

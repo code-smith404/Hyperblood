@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <dlfcn.h>
 #include <wayland-server-core.h>
@@ -86,6 +88,7 @@ extern void hb_blood_layer_destroy(void *s, uint64_t layer);
 extern void hb_blood_popup_new(void *s, uint64_t popup);
 extern void hb_blood_popup_destroy(void *s, uint64_t popup);
 extern void hb_blood_popup_reposition(void *s, uint64_t popup, uint32_t token);
+extern int32_t hb_blood_reload(void *s, uint32_t signo);
 
 uint64_t hb_layer_at(uint64_t hub, double x, double y);
 
@@ -131,6 +134,10 @@ struct hb_hub {
 	struct hb_layer *kb_layer; /* layer surface holding the keyboard, if any */
 	struct wl_listener new_output, new_xdg_surface, new_input, new_x11_surface, x11_ready;
 	void *blood;
+	/* xkb settings from the Blood config; empty layout means system default */
+	char kb_layout[32], kb_variant[32], kb_options[96];
+	int32_t kb_rate, kb_delay;
+	struct wl_event_source *sig_hup, *sig_usr2, *sig_chld;
 };
 
 struct hb_view {
@@ -169,7 +176,7 @@ struct hb_kb {
 	struct wl_list link;
 	struct hb_hub *hub;
 	struct wlr_input_device *device;
-	struct wl_listener modifiers, key;
+	struct wl_listener modifiers, key, destroy;
 };
 
 struct hb_layer {
@@ -768,7 +775,10 @@ static void on_kb_key(struct wl_listener *l, void *data) {
 	const xkb_keysym_t *syms = NULL;
 	int nsyms = xkb_state_key_get_syms(kb->device->keyboard->xkb_state, ev->keycode + 8, &syms);
 	int handled = 0;
-	if (hub->blood && nsyms > 0 && (mods & (WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) &&
+	/* bindings are configurable now, so any real modifier (not just Alt/Logo)
+	 * may be part of one; mods == 0 (plain typing) never reaches Blood */
+	if (hub->blood && nsyms > 0 &&
+	    (mods & (WLR_MODIFIER_SHIFT | WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) &&
 	    ev->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		/* pass the XKB keysym: layout-independent, and works for virtual keyboards */
 		handled = hb_blood_key(hub->blood, up(kb->device), (uint32_t)syms[0], ev->state,
@@ -779,13 +789,81 @@ static void on_kb_key(struct wl_listener *l, void *data) {
 	wlr_seat_keyboard_notify_key(hub->seat, ev->time_msec, ev->keycode, ev->state);
 }
 
-static void setup_keyboard(struct hb_hub *hub, struct wlr_input_device *dev) {
+/* Compile the keymap described by the hub's kb_* settings (layout, variant,
+ * options) and apply it plus the repeat rate/delay to one keyboard. Empty
+ * layout means the system default keymap. A bad layout keeps the current
+ * keymap and is logged. */
+static void apply_keyboard_settings(struct hb_hub *hub, struct wlr_keyboard *kb) {
+	if (!kb) return;
 	struct xkb_context *xctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	struct xkb_keymap *keymap = xkb_keymap_new_from_names(xctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
-	wlr_keyboard_set_keymap(dev->keyboard, keymap);
-	xkb_keymap_unref(keymap);
+	if (!xctx) return;
+	struct xkb_rule_names names = {
+		.rules = NULL,
+		.model = NULL,
+		.layout = hub->kb_layout[0] ? hub->kb_layout : NULL,
+		.variant = hub->kb_variant[0] ? hub->kb_variant : NULL,
+		.options = hub->kb_options[0] ? hub->kb_options : NULL,
+	};
+	struct xkb_keymap *keymap = xkb_keymap_new_from_names(xctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	if (keymap) {
+		wlr_keyboard_set_keymap(kb, keymap);
+		xkb_keymap_unref(keymap);
+	} else {
+		fprintf(stderr, "hyprblood: could not compile keymap (layout=%s variant=%s options=%s); keeping the previous one\n",
+			hub->kb_layout, hub->kb_variant, hub->kb_options);
+	}
 	xkb_context_unref(xctx);
-	wlr_keyboard_set_repeat_info(dev->keyboard, 25, 600);
+	int32_t rate = hub->kb_rate > 0 ? hub->kb_rate : 25;
+	int32_t delay = hub->kb_delay > 0 ? hub->kb_delay : 600;
+	wlr_keyboard_set_repeat_info(kb, rate, delay);
+}
+
+static void copy_cfg_str(char *dst, size_t cap, const uint8_t *src, size_t len) {
+	if (!dst || cap == 0) return;
+	if (!src) len = 0;
+	if (len > cap - 1) len = cap - 1;
+	if (len) memcpy(dst, src, len);
+	dst[len] = '\0';
+}
+
+/* Called from Blood (config.blood push_keyboard_config) at startup and on every
+ * reload: store the xkb settings on the hub, then re-apply them to every open
+ * keyboard. Keyboards opened later get them in setup_keyboard. */
+int32_t hb_keyboard_config(uint64_t hub_, const uint8_t *layout, size_t layout_len,
+		const uint8_t *variant, size_t variant_len, const uint8_t *options,
+		size_t options_len, int32_t rate, int32_t delay) {
+	struct hb_hub *hub = as(hub_);
+	if (!hub) return 0;
+	copy_cfg_str(hub->kb_layout, sizeof(hub->kb_layout), layout, layout_len);
+	copy_cfg_str(hub->kb_variant, sizeof(hub->kb_variant), variant, variant_len);
+	copy_cfg_str(hub->kb_options, sizeof(hub->kb_options), options, options_len);
+	hub->kb_rate = rate;
+	hub->kb_delay = delay;
+	int32_t applied = 0;
+	struct hb_kb *kb;
+	wl_list_for_each(kb, &hub->keyboards, link) {
+		apply_keyboard_settings(hub, kb->device->keyboard);
+		applied++;
+	}
+	return applied;
+}
+
+/* A keyboard went away (e.g. a wtype virtual keyboard exited): unhook it so
+ * config reloads never touch a freed device. */
+static void on_kb_destroy(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_kb *kb = wl_container_of(l, kb, destroy);
+	wl_list_remove(&kb->link);
+	wl_list_remove(&kb->modifiers.link);
+	wl_list_remove(&kb->key.link);
+	wl_list_remove(&kb->destroy.link);
+	kb->device = NULL;
+	/* The small hb_kb record is left allocated: freeing it while wlroots is
+	 * still tearing the device down double-freed memory on shutdown. */
+}
+
+static void setup_keyboard(struct hb_hub *hub, struct wlr_input_device *dev) {
+	apply_keyboard_settings(hub, dev->keyboard);
 	struct hb_kb *kb = calloc(1, sizeof(*kb));
 	kb->hub = hub;
 	kb->device = dev;
@@ -793,6 +871,8 @@ static void setup_keyboard(struct hb_hub *hub, struct wlr_input_device *dev) {
 	wl_signal_add(&dev->keyboard->events.modifiers, &kb->modifiers);
 	kb->key.notify = on_kb_key;
 	wl_signal_add(&dev->keyboard->events.key, &kb->key);
+	kb->destroy.notify = on_kb_destroy;
+	wl_signal_add(&dev->events.destroy, &kb->destroy);
 	wlr_seat_set_keyboard(hub->seat, dev);
 	wl_list_insert(&hub->keyboards, &kb->link);
 }
@@ -1381,6 +1461,52 @@ int32_t hb_round(double v) {
 
 /* ── lifecycle ─────────────────────────────────────────────────────────── */
 
+/* ── child processes and reload signals ─────────────────────────────────── */
+
+/* Pids spawned by hb_spawn/hb_spawn_bytes. Only these are reaped by our
+ * SIGCHLD handler: Xwayland is started by wlroots, which waits for its own
+ * child, so reaping with waitpid(-1, ...) would steal that exit status. */
+#define HB_MAX_KIDS 128
+static pid_t hb_kids[HB_MAX_KIDS];
+static int hb_nkids = 0;
+
+static void hb_track_child(pid_t pid) {
+	if (pid <= 0) return;
+	if (hb_nkids < HB_MAX_KIDS) {
+		hb_kids[hb_nkids++] = pid;
+	}
+}
+
+static void hb_reap_children(void) {
+	int i = 0;
+	while (i < hb_nkids) {
+		pid_t pid = hb_kids[i];
+		int status = 0;
+		pid_t r = waitpid(pid, &status, WNOHANG);
+		if (r == 0) {
+			i++;
+		} else {
+			/* reaped (r == pid) or no longer our child (r < 0): drop the entry */
+			hb_kids[i] = hb_kids[--hb_nkids];
+		}
+	}
+}
+
+static int on_signal_reload(int signal, void *data) {
+	struct hb_hub *hub = data;
+	if (hub && hub->blood) {
+		hb_blood_reload(hub->blood, (uint32_t)signal);
+	}
+	return 0;
+}
+
+static int on_signal_child(int signal, void *data) {
+	(void)signal;
+	(void)data;
+	hb_reap_children();
+	return 0;
+}
+
 uint64_t hb_create(void) {
 	wlr_log_init(WLR_INFO, NULL);
 	struct hb_hub *hub = calloc(1, sizeof(*hub));
@@ -1452,6 +1578,12 @@ uint64_t hb_create(void) {
 	} else {
 		fprintf(stderr, "hyprblood: XWayland could not be created, X11 apps will not run\n");
 	}
+	/* SIGHUP and SIGUSR2 reload the config through Blood; SIGCHLD reaps
+	 * spawned commands so exec-once / spawn bindings leave no zombies */
+	struct wl_event_loop *loop = wl_display_get_event_loop(hub->display);
+	hub->sig_hup = wl_event_loop_add_signal(loop, SIGHUP, on_signal_reload, hub);
+	hub->sig_usr2 = wl_event_loop_add_signal(loop, SIGUSR2, on_signal_reload, hub);
+	hub->sig_chld = wl_event_loop_add_signal(loop, SIGCHLD, on_signal_child, hub);
 	return up(hub);
 fail:
 	if (hub->display) wl_display_destroy(hub->display);
@@ -1494,8 +1626,11 @@ void hb_terminate(uint64_t hub_) {
 void hb_destroy(uint64_t hub_) {
 	struct hb_hub *hub = as(hub_);
 	if (!hub) return;
-	wl_display_destroy_clients(hub->display);
-	wl_display_destroy(hub->display);
+	/* The process exits right after this call, so the kernel reclaims the
+	 * display, clients and backend. Calling wl_display_destroy() here trips a
+	 * double free inside wlroots 0.15 teardown (with signal sources and client
+	 * keyboards attached), so leave the teardown to process exit. */
+	(void)hub;
 }
 
 /* run a shell command detached (fork + sh -c), returns child pid or -1 */
@@ -1506,5 +1641,18 @@ int32_t hb_spawn(const char *cmd) {
 		execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
 		_exit(127);
 	}
+	hb_track_child(pid);
 	return (int32_t)pid;
+}
+
+/* run a command from Blood ([u8] bytes, not NUL-terminated): copy, spawn, free */
+int32_t hb_spawn_bytes(const uint8_t *cmd, size_t len) {
+	if (!cmd || len == 0) return -1;
+	char *c = malloc(len + 1);
+	if (!c) return -1;
+	memcpy(c, cmd, len);
+	c[len] = '\0';
+	int32_t pid = hb_spawn(c);
+	free(c);
+	return pid;
 }

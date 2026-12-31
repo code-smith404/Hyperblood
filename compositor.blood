@@ -3,17 +3,22 @@
 // decisions a window manager makes live here; the C bridge only reports events
 // and performs the wlroots calls this file asks for.
 //
-// Keybindings (SUPER = LOGO). Keys are matched by XKB keysym, like Hyprland's
-// bind = SUPER, KEY, action, so they work with any keymap, Shift and virtual keyboards:
+// Keybindings come from the user config (defaults in config.blood, loaded from
+// $HYPRBLOOD_CONFIG, $XDG_CONFIG_HOME/hyprblood/config or ~/.config/hyprblood/config).
+// Keys are matched by XKB keysym, like Hyprland's bind = SUPER, KEY, action, so
+// they work with any keymap and virtual keyboards. The built-in defaults:
 //   SUPER + Return        spawn a terminal (foot)
 //   SUPER + Q / SUPER + C close the focused window (Hyprland's killactive); while a
 //                         layer surface (launcher, prompt) holds the keyboard they
 //                         ask that layer to close instead (layer-shell `closed`)
 //   SUPER + J / SUPER + K focus the next / previous window on the workspace
+//   SUPER + Shift + J / K swap the focused window with the next / previous tiled one
 //   SUPER + F             toggle fullscreen for the focused window (fullscreen, 0)
+//   SUPER + V             toggle floating for the focused window
 //   SUPER + 1..9          switch to workspace 1..9
 //   SUPER + Shift + 1..9  move the focused window to workspace 1..9 and follow it
 //   SUPER + Shift + Q, SUPER + Escape   quit hyprblood
+//   SUPER + Shift + R     reload the config file
 //   SUPER + left drag     move a window (it leaves the tiling and floats)
 //   SUPER + right drag    resize a window from the corner nearest the cursor
 
@@ -23,17 +28,22 @@ pub const MAX_VIEWS: u64 = 64
 
 // xkb modifier mask bits, as returned by wlr_keyboard_get_modifiers
 pub const MOD_SHIFT: u32 = 1
+pub const MOD_CTRL: u32 = 4
 pub const MOD_ALT: u32 = 8
 pub const MOD_LOGO: u32 = 64
 
-// action codes returned by key_action
+// action codes returned by key_action (config.blood)
 pub const ACT_NONE: u32 = 0
 pub const ACT_QUIT: u32 = 1
-pub const ACT_SPAWN_TERMINAL: u32 = 2
+pub const ACT_SPAWN: u32 = 2
 pub const ACT_CLOSE: u32 = 3
 pub const ACT_FOCUS_NEXT: u32 = 4
 pub const ACT_FOCUS_PREV: u32 = 5
 pub const ACT_FULLSCREEN: u32 = 6
+pub const ACT_FLOAT: u32 = 7
+pub const ACT_SWAP_NEXT: u32 = 8
+pub const ACT_SWAP_PREV: u32 = 9
+pub const ACT_RELOAD: u32 = 10
 pub const ACT_WS_BASE: u32 = 10
 pub const ACT_MOVE_WS_BASE: u32 = 20
 
@@ -128,6 +138,7 @@ pub struct State {
     grab_oy: i32,
     grab_w: i32,
     grab_h: i32,
+    cfg: Config,
 }
 
 pub fn empty_slot() -> ViewSlot {
@@ -163,6 +174,7 @@ pub fn new_state(hub: u64) -> State {
         grab_oy: 0,
         grab_w: 0,
         grab_h: 0,
+        cfg: default_config(),
     }
 }
 
@@ -236,15 +248,6 @@ pub fn first_on_ws(s: State, ws: u32) -> u64 {
 
 // ── keybindings (pure) ──────────────────────────────────────────────────────
 
-/// Workspace 1..9 for a plain digit keysym, or 0 when `sym` is not a digit.
-pub fn digit_workspace(sym: u32) -> u32 {
-    if sym >= SYM_1 && sym <= SYM_9 {
-        sym - SYM_1 + 1
-    } else {
-        0
-    }
-}
-
 /// Workspace 1..9 for the shifted form of a digit key (! @ # $ % ^ & * (), or 0.
 /// Needed because XKB reports the shifted keysym while Shift is held.
 pub fn shifted_digit_workspace(sym: u32) -> u32 {
@@ -271,36 +274,8 @@ pub fn shifted_digit_workspace(sym: u32) -> u32 {
     }
 }
 
-/// Map a key press (modifier mask + XKB keysym) to an action code.
-/// Letters match in either case, so the binding works with Shift or Caps Lock held.
-pub fn key_action(mods: u32, sym: u32) -> u32 {
-    if (mods & MOD_LOGO) == 0 {
-        ACT_NONE
-    } else if sym == SYM_RETURN {
-        ACT_SPAWN_TERMINAL
-    } else if sym == SYM_Q || sym == SYM_Q - 32 || sym == SYM_C || sym == SYM_C - 32 {
-        // SUPER+Q, SUPER+C close a window; SUPER+Shift+Q quits, as in Hyprland
-        if (mods & MOD_SHIFT) != 0 && (sym == SYM_Q || sym == SYM_Q - 32) {
-            ACT_QUIT
-        } else {
-            ACT_CLOSE
-        }
-    } else if sym == SYM_ESCAPE {
-        ACT_QUIT
-    } else if sym == SYM_J || sym == SYM_J - 32 {
-        ACT_FOCUS_NEXT
-    } else if sym == SYM_K || sym == SYM_K - 32 {
-        ACT_FOCUS_PREV
-    } else if sym == SYM_F || sym == SYM_F - 32 {
-        ACT_FULLSCREEN
-    } else if (mods & MOD_SHIFT) != 0 && shifted_digit_workspace(sym) >= 1 {
-        ACT_MOVE_WS_BASE + shifted_digit_workspace(sym)
-    } else if digit_workspace(sym) >= 1 {
-        ACT_WS_BASE + digit_workspace(sym)
-    } else {
-        ACT_NONE
-    }
-}
+// key_action(cfg, mods, sym) lives in config.blood: it looks the press up in the
+// configured binding table, folding letter case and shifted digits.
 
 // ── layout ──────────────────────────────────────────────────────────────────
 
@@ -364,7 +339,7 @@ pub fn apply_layout(mut s: State, ws: u32) needs { Hub } {
                         let _ = Hub.view_set_position(h, ux, uy)
                         let _ = Hub.view_set_size(h, uw, uh)
                     } else if s.views[i].floating == 0 {
-                        let g = tile_rect(rank, n, ux, uy, uw, uh)
+                        let g = tile_rect_gap(rank, n, ux, uy, uw, uh, s.cfg.gaps)
                         s.views[i].x = g.x
                         s.views[i].y = g.y
                         s.views[i].w = g.w
@@ -1217,21 +1192,117 @@ pub fn toggle_fullscreen(mut s: State) needs { Hub } {
     }
 }
 
-pub fn handle_key(mut s: State, sym: u32, mods: u32) -> i32 needs { Hub } {
-    let act = key_action(mods, sym)
-    if act == ACT_NONE {
+/// Toggle floating for the focused window. A tiled window becomes a centered
+/// floating window (800x540 by default, clamped to the usable area); a
+/// floating window goes back into the tiling (leaving maximize first).
+pub fn toggle_float(mut s: State) needs { Hub } {
+    let idx = find_slot(s, s.focused)
+    if s.kb_layer != 0 || s.focused == 0 || idx < 0 || s.views[idx.to_u64()].mapped == 0 {
+        Hub.log(c"float binding pressed with no focused window")
+    } else {
+        let i = idx.to_u64()
+        if s.views[i].floating != 0 {
+            s.views[i].floating = 0
+            if s.views[i].maximized != 0 {
+                s.views[i].maximized = 0
+                let _ = Hub.view_set_maximized(s.views[i].handle, 0)
+            }
+            apply_layout(mut s, s.ws)
+            Hub.log(c"window tiled")
+        } else {
+            let h = s.views[i].handle
+            let ux = if s.usable_w > 0 && s.usable_h > 0 { s.usable_x } else { s.out_x }
+            let uy = if s.usable_w > 0 && s.usable_h > 0 { s.usable_y } else { s.out_y }
+            let uw = if s.usable_w > 0 && s.usable_h > 0 { s.usable_w } else { s.out_w }
+            let uh = if s.usable_w > 0 && s.usable_h > 0 { s.usable_h } else { s.out_h }
+            let w = DEFAULT_FLOAT_W
+            let hgt = DEFAULT_FLOAT_H
+            if uw > 0 && w > uw - 2 * s.cfg.gaps {
+                w = uw - 2 * s.cfg.gaps
+            }
+            if uh > 0 && hgt > uh - 2 * s.cfg.gaps {
+                hgt = uh - 2 * s.cfg.gaps
+            }
+            if w < MIN_W {
+                w = MIN_W
+            }
+            if hgt < MIN_H {
+                hgt = MIN_H
+            }
+            let x = if uw > 0 { ux + (uw - w) / 2 } else { ux }
+            let y = if uh > 0 { uy + (uh - hgt) / 2 } else { uy }
+            s.views[i].floating = 1
+            s.views[i].x = x
+            s.views[i].y = y
+            s.views[i].w = w
+            s.views[i].h = hgt
+            let _ = Hub.view_set_position(h, x, y)
+            let _ = Hub.view_set_size(h, w, hgt)
+            apply_layout(mut s, s.ws)
+            Hub.log(c"window floated")
+        }
+    }
+}
+
+/// Swap the focused window with the next (dir > 0) or previous tiled window on
+/// the same workspace. The whole slot (geometry, handle) changes places, so
+/// `focused` follows the window and focus stays on it.
+pub fn swap_in_stack(mut s: State, dir: i64) -> bool {
+    let idx = find_slot(s, s.focused)
+    if idx < 0 {
+        false
+    } else {
+        let i = idx.to_u64()
+        let ok = s.views[i].present != 0 && s.views[i].mapped != 0 && s.views[i].floating == 0 && s.views[i].maximized == 0 && s.views[i].ws == s.ws
+        let other: i64 = if !ok {
+            -1
+        } else {
+            let step: i64 = 1
+            let found: i64 = -1
+            while step <= 64 && found < 0 {
+                let cand: i64 = i.to_i64() + dir * step
+                if cand < 0 || cand >= 64 {
+                    step = 65
+                } else {
+                    let j = cand.to_u64()
+                    if s.views[j].present != 0 && s.views[j].mapped != 0 && s.views[j].floating == 0 && s.views[j].maximized == 0 && s.views[j].ws == s.ws {
+                        found = cand
+                    }
+                    step += 1
+                }
+            }
+            found
+        }
+        if other < 0 {
+            false
+        } else {
+            let j = other.to_u64()
+            let tmp = s.views[i]
+            s.views[i] = s.views[j]
+            s.views[j] = tmp
+            true
+        }
+    }
+}
+
+pub fn handle_key(mut s: State, sym: u32, mods: u32) -> i32 needs { Hub, std.sys.Fs, std.sys.Env } {
+    let act = key_action(s.cfg, mods, sym)
+    let idx = find_binding(s.cfg, mods, sym)
+    if act == ACT_NONE || idx < 0 {
         0
     } else {
+        let bi = idx.to_u64()
         if act == ACT_QUIT {
             Hub.log(c"quit binding pressed")
             close_all_layers(s)
             Hub.terminate(s.hub)
-        } else if act == ACT_SPAWN_TERMINAL {
-            let pid = Hub.spawn(c"foot")
+        } else if act == ACT_SPAWN {
+            let len = s.cfg.binds[bi].cmd_len
+            let pid = Hub.spawn_bytes(s.cfg.binds[bi].cmd[0..len])
             if pid >= 0 {
-                Hub.log(c"spawned foot")
+                Hub.log(c"spawned a configured command")
             } else {
-                Hub.log(c"could not spawn a terminal")
+                Hub.log(c"could not spawn the configured command")
             }
         } else if act == ACT_CLOSE {
             if s.kb_layer != 0 {
@@ -1249,6 +1320,20 @@ pub fn handle_key(mut s: State, sym: u32, mods: u32) -> i32 needs { Hub } {
             cycle_focus(mut s, -1)
         } else if act == ACT_FULLSCREEN {
             toggle_fullscreen(mut s)
+        } else if act == ACT_FLOAT {
+            toggle_float(mut s)
+        } else if act == ACT_SWAP_NEXT {
+            if swap_in_stack(mut s, 1) {
+                apply_layout(mut s, s.ws)
+                Hub.log(c"swapped window with the next one")
+            }
+        } else if act == ACT_SWAP_PREV {
+            if swap_in_stack(mut s, -1) {
+                apply_layout(mut s, s.ws)
+                Hub.log(c"swapped window with the previous one")
+            }
+        } else if act == ACT_RELOAD {
+            reload_config(mut s)
         } else if act >= ACT_MOVE_WS_BASE + 1 && act <= ACT_MOVE_WS_BASE + 9 {
             move_to_ws(mut s, act - ACT_MOVE_WS_BASE)
         } else if act >= ACT_WS_BASE + 1 && act <= ACT_WS_BASE + 9 {
@@ -1256,6 +1341,102 @@ pub fn handle_key(mut s: State, sym: u32, mods: u32) -> i32 needs { Hub } {
         }
         1
     }
+}
+
+// ── configuration ───────────────────────────────────────────────────────────
+
+/// Where the config file lives: $HYPRBLOOD_CONFIG, else
+/// $XDG_CONFIG_HOME/hyprblood/config, else $HOME/.config/hyprblood/config.
+/// The empty string means none of the variables is set.
+pub fn config_path() -> str needs { std.sys.Env } {
+    let p = std.sys.Env.var("HYPRBLOOD_CONFIG") ?? ""
+    if p.len() > 0 {
+        p
+    } else {
+        let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        if xdg.len() > 0 {
+            "${xdg}/hyprblood/config"
+        } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.len() > 0 {
+                "${home}/.config/hyprblood/config"
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+/// Read `path` and parse it, or None when it cannot be read.
+fn read_config(path: str) -> Option<Config> needs { std.sys.Fs } {
+    if path.len() == 0 {
+        .None
+    } else {
+        try {
+            let text = std.sys.Fs.read_text(path)?
+            .Some(parse_config(text))
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+    }
+}
+
+/// Load the config file at startup: a missing file keeps the built-in defaults.
+pub fn load_config(mut s: State) needs { Hub, std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    let loaded = read_config(path)
+    if loaded is .Some(c) {
+        let errs = c.n_errors
+        s.cfg = c
+        Hub.log(c"config loaded")
+        if errs > 0 {
+            Hub.log(c"config had bad lines that were skipped")
+        }
+    } else {
+        Hub.log(c"no config file, using the built-in defaults")
+    }
+}
+
+/// Re-read the config file and apply it to the running session. Keeps the
+/// current config when the file is gone or unreadable.
+pub fn reload_config(mut s: State) needs { Hub, std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    let loaded = read_config(path)
+    if loaded is .Some(c) {
+        let errs = c.n_errors
+        s.cfg = c
+        let _ = push_keyboard_config(s)
+        apply_layout(mut s, s.ws)
+        Hub.log(c"config reloaded")
+        if errs > 0 {
+            Hub.log(c"config had bad lines that were skipped")
+        }
+    } else {
+        Hub.log(c"config reload failed; keeping the current settings")
+    }
+}
+
+/// Hand the xkb settings (layout, variant, options, repeat rate/delay) to the
+/// bridge, which re-applies them to every keyboard and to keyboards opened later.
+pub fn push_keyboard_config(s: State) -> i32 needs { Hub } {
+    let l = s.cfg.kb_layout[0..s.cfg.kb_layout_len]
+    let v = s.cfg.kb_variant[0..s.cfg.kb_variant_len]
+    let o = s.cfg.kb_options[0..s.cfg.kb_options_len]
+    Hub.keyboard_config(s.hub, l, v, o, s.cfg.repeat_rate, s.cfg.repeat_delay)
+}
+
+/// Run the `exec-once` commands in order. Called once when the session starts.
+pub fn run_exec_once(s: State) -> u64 needs { Hub } {
+    let i: u64 = 0
+    let spawned: u64 = 0
+    while i < s.cfg.n_exec {
+        let cmd = s.cfg.exec_cmds[i].cmd[0..s.cfg.exec_cmds[i].len]
+        if Hub.spawn_bytes(cmd) >= 0 {
+            spawned += 1
+        }
+        i += 1
+    }
+    spawned
 }
 
 // ── entry points called by the C bridge ─────────────────────────────────────
@@ -1347,5 +1528,23 @@ pub fn on_popup_reposition(mut s: State, popup: u64, token: u32) {
 
 @export("hb_blood_key")
 pub fn on_key(mut s: State, device: u64, sym: u32, state: u32, time: u32, mods: u32) -> i32 {
-    provide { Hub } { handle_key(mut s, sym, mods) }
+    provide { std.sys.Host } {
+        provide { Hub } { handle_key(mut s, sym, mods) }
+    }
+}
+
+/// Called by the bridge when SIGHUP or SIGUSR2 arrives (or on the reload binding).
+@export("hb_blood_reload")
+pub fn on_reload(mut s: State, signo: u32) -> i32 {
+    provide { std.sys.Host } {
+        provide { Hub } {
+            reload_config(mut s)
+            if signo == 1 {
+                Hub.log(c"reloaded on SIGHUP")
+            } else {
+                Hub.log(c"reloaded on SIGUSR2")
+            }
+            1
+        }
+    }
 }

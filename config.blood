@@ -1,0 +1,640 @@
+// User configuration: parsing and lookup for `~/.config/hyprblood/config`.
+//
+// The file is line-based `key = value`; `#` starts a whole-line comment.
+// Unknown or malformed lines are counted in `Config.n_errors` and skipped,
+// so one typo never drops the rest of the file. Everything here is pure:
+// no FFI, no file access.
+
+namespace hyprblood
+
+pub const MAX_BINDS: u64 = 64
+pub const MAX_EXEC: u64 = 8
+pub const CMD_MAX: u64 = 96
+pub const KB_MAX: u64 = 32
+pub const KBOPT_MAX: u64 = 96
+pub const GAP_MIN: i32 = 0
+pub const GAP_MAX: i32 = 64
+
+/// One key binding: exact modifier mask + folded keysym -> action (+ argument).
+/// `cmd` holds the shell command for ACT_SPAWN bindings.
+@repr(C) @derive(Copy)
+pub struct Binding {
+    mods: u32,
+    sym: u32,
+    act: u32,
+    arg: u32,
+    cmd_len: u64,
+    cmd: [u8; 96],
+}
+
+/// One `exec-once` command, run when the session starts.
+@repr(C) @derive(Copy)
+pub struct ExecSlot {
+    len: u64,
+    cmd: [u8; 96],
+}
+
+/// The parsed user configuration plus the keyboard settings the bridge applies.
+@repr(C)
+pub struct Config {
+    gaps: i32,
+    repeat_rate: i32,
+    repeat_delay: i32,
+    n_binds: u64,
+    binds: [Binding; 64],
+    n_exec: u64,
+    exec_cmds: [ExecSlot; 8],
+    kb_layout_len: u64,
+    kb_layout: [u8; 32],
+    kb_variant_len: u64,
+    kb_variant: [u8; 32],
+    kb_options_len: u64,
+    kb_options: [u8; 96],
+    n_errors: u64,
+}
+
+pub fn empty_binding() -> Binding {
+    Binding { mods: 0, sym: 0, act: 0, arg: 0, cmd_len: 0, cmd: [0; 96] }
+}
+
+pub fn empty_exec() -> ExecSlot {
+    ExecSlot { len: 0, cmd: [0; 96] }
+}
+
+pub fn empty_config() -> Config {
+    Config {
+        gaps: 6,
+        repeat_rate: 25,
+        repeat_delay: 600,
+        n_binds: 0,
+        binds: [empty_binding(); 64],
+        n_exec: 0,
+        exec_cmds: [empty_exec(); 8],
+        kb_layout_len: 0,
+        kb_layout: [0; 32],
+        kb_variant_len: 0,
+        kb_variant: [0; 32],
+        kb_options_len: 0,
+        kb_options: [0; 96],
+        n_errors: 0,
+    }
+}
+
+fn binding_with_cmd(mods: u32, sym: u32, act: u32, arg: u32, cmd: [u8]) -> Binding {
+    let b = empty_binding()
+    b.mods = mods
+    b.sym = sym
+    b.act = act
+    b.arg = arg
+    let n = cmd.len()
+    if n > CMD_MAX {
+        n = CMD_MAX
+    }
+    let k: u64 = 0
+    while k < n {
+        b.cmd[k] = cmd[k]
+        k += 1
+    }
+    b.cmd_len = n
+    b
+}
+
+fn exec_with_cmd(cmd: [u8]) -> ExecSlot {
+    let e = empty_exec()
+    let n = cmd.len()
+    if n > CMD_MAX {
+        n = CMD_MAX
+    }
+    let k: u64 = 0
+    while k < n {
+        e.cmd[k] = cmd[k]
+        k += 1
+    }
+    e.len = n
+    e
+}
+
+/// Store `b`: a binding for the same modifiers + key is replaced in place,
+/// otherwise it is appended. False when the table is full.
+pub fn put_binding(mut c: Config, b: Binding) -> bool {
+    let i: u64 = 0
+    let at: i64 = -1
+    while i < c.n_binds && at < 0 {
+        if c.binds[i].mods == b.mods && c.binds[i].sym == b.sym {
+            at = i.to_i64()
+        } else {
+            i += 1
+        }
+    }
+    if at >= 0 {
+        c.binds[at.to_u64()] = b
+        true
+    } else if c.n_binds < MAX_BINDS {
+        c.binds[c.n_binds] = b
+        c.n_binds += 1
+        true
+    } else {
+        false
+    }
+}
+
+pub fn add_bind(mut c: Config, mods: u32, sym: u32, act: u32, arg: u32) -> bool {
+    put_binding(mut c, binding_with_cmd(mods, sym, act, arg, b""))
+}
+
+pub fn add_spawn(mut c: Config, mods: u32, sym: u32, cmd: [u8]) -> bool {
+    put_binding(mut c, binding_with_cmd(mods, sym, ACT_SPAWN, 0, cmd))
+}
+
+fn add_exec(mut c: Config, cmd: [u8]) -> bool {
+    if cmd.len() == 0 || c.n_exec >= MAX_EXEC {
+        false
+    } else {
+        c.exec_cmds[c.n_exec] = exec_with_cmd(cmd)
+        c.n_exec += 1
+        true
+    }
+}
+
+/// The built-in configuration: the default keymap and 6 px gaps.
+pub fn default_config() -> Config {
+    let c = empty_config()
+    // windows and session
+    let _ = add_spawn(mut c, MOD_LOGO, SYM_RETURN, b"foot")
+    let _ = add_bind(mut c, MOD_LOGO, SYM_Q, ACT_CLOSE, 0)
+    let _ = add_bind(mut c, MOD_LOGO, SYM_C, ACT_CLOSE, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, SYM_Q, ACT_QUIT, 0)
+    let _ = add_bind(mut c, MOD_LOGO, SYM_ESCAPE, ACT_QUIT, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, SYM_ESCAPE, ACT_QUIT, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, 0x72, ACT_RELOAD, 0) // R
+    // focus and stacking
+    let _ = add_bind(mut c, MOD_LOGO, SYM_J, ACT_FOCUS_NEXT, 0)
+    let _ = add_bind(mut c, MOD_LOGO, SYM_K, ACT_FOCUS_PREV, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, SYM_J, ACT_SWAP_NEXT, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, SYM_K, ACT_SWAP_PREV, 0)
+    // window state
+    let _ = add_bind(mut c, MOD_LOGO, SYM_F, ACT_FULLSCREEN, 0)
+    let _ = add_bind(mut c, MOD_LOGO, 0x76, ACT_FLOAT, 0) // V
+    // workspaces 1..9
+    let n: u32 = 1
+    while n <= 9 {
+        let sym = SYM_1 + (n - 1)
+        let _ = add_bind(mut c, MOD_LOGO, sym, ACT_WS_BASE + n, 0)
+        let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, sym, ACT_MOVE_WS_BASE + n, 0)
+        n += 1
+    }
+    c
+}
+
+// ── keysyms ─────────────────────────────────────────────────────────────────
+
+fn lower_byte(ch: u8) -> u8 {
+    if ch >= 65 && ch <= 90 {
+        ch + 32
+    } else {
+        ch
+    }
+}
+
+/// Fold a keysym to its base key so bindings match regardless of Shift or
+/// Caps Lock: A-Z become a-z, and the shifted digits ! @ # $ % ^ & * ( become
+/// 1..9. XKB reports the shifted keysym while Shift is held, so this is what
+/// lets `bind = SUPER SHIFT, 1, ...` see SUPER+Shift+1.
+pub fn base_sym(sym: u32) -> u32 {
+    if sym >= 65 && sym <= 90 {
+        sym + 32
+    } else {
+        // ! @ # $ % ^ & * ( map to workspaces 1..9, i.e. keysyms 1..9
+        let ws = shifted_digit_workspace(sym)
+        if ws >= 1 {
+            SYM_1 + (ws - 1)
+        } else {
+            sym
+        }
+    }
+}
+
+fn span_eq_ci(line: [u8], from: u64, to: u64, word: [u8]) -> bool {
+    if to < from || to - from != word.len() {
+        return false
+    }
+    let k: u64 = 0
+    let ok = true
+    while k < word.len() && ok {
+        if lower_byte(line[from + k]) != lower_byte(word[k]) {
+            ok = false
+        }
+        k += 1
+    }
+    ok
+}
+
+fn span_eq(line: [u8], from: u64, to: u64, word: [u8]) -> bool {
+    if to < from || to - from != word.len() {
+        return false
+    }
+    let k: u64 = 0
+    let ok = true
+    while k < word.len() && ok {
+        if line[from + k] != word[k] {
+            ok = false
+        }
+        k += 1
+    }
+    ok
+}
+
+/// Parse an unsigned decimal in `line[from..to]`, or -1 when it is empty or
+/// contains anything else.
+pub fn parse_uint(line: [u8], from: u64, to: u64) -> i64 {
+    if from >= to || to > line.len() {
+        return -1
+    }
+    let v: i64 = 0
+    let k: u64 = from
+    let ok = true
+    while k < to && ok {
+        let ch = line[k]
+        if ch < 48 || ch > 57 {
+            ok = false
+        } else {
+            v = v * 10 + (ch - 48).to_i64()
+            if v > 1000000 {
+                ok = false
+            }
+        }
+        k += 1
+    }
+    if ok {
+        v
+    } else {
+        -1
+    }
+}
+
+/// XKB keysym for a key name in the config: a single character (`q`, `1`, `/`),
+/// a named key (`Return`, `Escape`, `Tab`, `Space`, `Backspace`, `Delete`,
+/// `Home`, `End`, `Prior`, `Next`, `Left`, `Up`, `Right`, `Down`, `Insert`,
+/// `Print`, `Menu`, `F1`..`F12`), or 0 when the name is unknown.
+pub fn key_sym(name: [u8]) -> u32 {
+    let n = name.len()
+    if n == 0 {
+        return 0
+    }
+    if n == 1 {
+        return lower_byte(name[0]).to_u32()
+    }
+    if span_eq_ci(name, 0, n, b"return") || span_eq_ci(name, 0, n, b"enter") {
+        return 0xff0d
+    } else if span_eq_ci(name, 0, n, b"escape") || span_eq_ci(name, 0, n, b"esc") {
+        return 0xff1b
+    } else if span_eq_ci(name, 0, n, b"tab") {
+        return 0xff09
+    } else if span_eq_ci(name, 0, n, b"space") {
+        return 0x20
+    } else if span_eq_ci(name, 0, n, b"backspace") {
+        return 0xff08
+    } else if span_eq_ci(name, 0, n, b"delete") || span_eq_ci(name, 0, n, b"del") {
+        return 0xffff
+    } else if span_eq_ci(name, 0, n, b"home") {
+        return 0xff50
+    } else if span_eq_ci(name, 0, n, b"end") {
+        return 0xff57
+    } else if span_eq_ci(name, 0, n, b"prior") || span_eq_ci(name, 0, n, b"pageup") {
+        return 0xff55
+    } else if span_eq_ci(name, 0, n, b"next") || span_eq_ci(name, 0, n, b"pagedown") {
+        return 0xff56
+    } else if span_eq_ci(name, 0, n, b"left") {
+        return 0xff51
+    } else if span_eq_ci(name, 0, n, b"up") {
+        return 0xff52
+    } else if span_eq_ci(name, 0, n, b"right") {
+        return 0xff53
+    } else if span_eq_ci(name, 0, n, b"down") {
+        return 0xff54
+    } else if span_eq_ci(name, 0, n, b"insert") || span_eq_ci(name, 0, n, b"ins") {
+        return 0xff63
+    } else if span_eq_ci(name, 0, n, b"print") {
+        return 0xff61
+    } else if span_eq_ci(name, 0, n, b"menu") {
+        return 0xff67
+    } else if lower_byte(name[0]) == 102 && n <= 3 {
+        // F1..F12
+        let num: i64 = parse_uint(name, 1, n)
+        if num >= 1 && num <= 12 {
+            0xffbe + (num - 1).to_u32()
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+// ── lookup ──────────────────────────────────────────────────────────────────
+
+/// The modifier bits that make up a binding's exact modifier mask.
+pub fn mods_mask(mods: u32) -> u32 {
+    mods & (MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_LOGO)
+}
+
+/// Index into `cfg.binds` for this key press, or -1 when nothing is bound.
+/// Modifiers must match exactly (Caps Lock and other lock bits are ignored).
+pub fn find_binding(c: Config, mods: u32, sym: u32) -> i64 {
+    let m = mods_mask(mods)
+    let s = base_sym(sym)
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < c.n_binds && found < 0 {
+        if c.binds[i].mods == m && c.binds[i].sym == s {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// The action code for a key press, or ACT_NONE.
+pub fn key_action(c: Config, mods: u32, sym: u32) -> u32 {
+    let idx = find_binding(c, mods, sym)
+    if idx < 0 {
+        ACT_NONE
+    } else {
+        c.binds[idx.to_u64()].act
+    }
+}
+
+// ── config file parser ──────────────────────────────────────────────────────
+
+fn is_space(ch: u8) -> bool {
+    ch == 32 || ch == 9 || ch == 13
+}
+
+fn is_sep(ch: u8) -> bool {
+    ch == 32 || ch == 9 || ch == 13 || ch == 43 || ch == 95 // space, tab, CR, '+', '_'
+}
+
+/// Trim bytes `ch == 32 || 9 || 13` from both ends of `line[from..to]`.
+fn trim_span(line: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && is_space(line[a]) {
+        a += 1
+    }
+    while b > a && is_space(line[b - 1]) {
+        b -= 1
+    }
+    (a, b)
+}
+
+fn find_byte(line: [u8], from: u64, to: u64, ch: u8) -> i64 {
+    let k = from
+    let found: i64 = -1
+    while k < to && found < 0 {
+        if line[k] == ch {
+            found = k.to_i64()
+        }
+        k += 1
+    }
+    found
+}
+
+/// Modifier list such as `SUPER SHIFT`, `SUPER+SHIFT` or `SUPER_SHIFT`.
+/// Returns false on an unknown modifier or an empty list.
+fn parse_mods(line: [u8], from: u64, to: u64, mut mods: u32) -> bool {
+    let k = from
+    let any = false
+    let ok = true
+    while k < to && ok {
+        let start = k
+        while k < to && !is_sep(line[k]) {
+            k += 1
+        }
+        if k > start {
+            let m = parse_mod(line, start, k)
+            if m == 0 {
+                ok = false
+            } else {
+                mods |= m
+                any = true
+            }
+        }
+        while k < to && is_sep(line[k]) {
+            k += 1
+        }
+    }
+    ok && any
+}
+
+fn parse_mod(line: [u8], from: u64, to: u64) -> u32 {
+    if span_eq_ci(line, from, to, b"super") || span_eq_ci(line, from, to, b"logo") || span_eq_ci(line, from, to, b"win") {
+        MOD_LOGO
+    } else if span_eq_ci(line, from, to, b"shift") {
+        MOD_SHIFT
+    } else if span_eq_ci(line, from, to, b"ctrl") || span_eq_ci(line, from, to, b"control") {
+        MOD_CTRL
+    } else if span_eq_ci(line, from, to, b"alt") {
+        MOD_ALT
+    } else {
+        0
+    }
+}
+
+fn copy_field(mut c: Config, which: u32, src: [u8]) -> bool {
+    let max: u64 = if which == 2 { KBOPT_MAX } else { KB_MAX }
+    if src.len() > max {
+        false
+    } else {
+        let k: u64 = 0
+        if which == 0 {
+            while k < src.len() {
+                c.kb_layout[k] = src[k]
+                k += 1
+            }
+            c.kb_layout_len = src.len()
+        } else if which == 1 {
+            while k < src.len() {
+                c.kb_variant[k] = src[k]
+                k += 1
+            }
+            c.kb_variant_len = src.len()
+        } else {
+            while k < src.len() {
+                c.kb_options[k] = src[k]
+                k += 1
+            }
+            c.kb_options_len = src.len()
+        }
+        true
+    }
+}
+
+fn parse_repeat(mut c: Config, line: [u8], from: u64, to: u64) -> bool {
+    // "RATE DELAY"
+    let sp = find_byte(line, from, to, 32)
+    let tb = find_byte(line, from, to, 9)
+    let cut: i64 = if sp < 0 {
+        tb
+    } else if tb < 0 {
+        sp
+    } else if sp < tb {
+        sp
+    } else {
+        tb
+    }
+    if cut < 0 {
+        false
+    } else {
+        let cu = cut.to_u64()
+        let rate = parse_uint(line, from, cu)
+        let dt = trim_span(line, cu + 1, to)
+        let delay = parse_uint(line, dt.0, dt.1)
+        if rate < 1 || rate > 200 || delay < 50 || delay > 5000 {
+            false
+        } else {
+            c.repeat_rate = rate.to_i32()
+            c.repeat_delay = delay.to_i32()
+            true
+        }
+    }
+}
+
+fn parse_bind(mut c: Config, line: [u8], from: u64, to: u64) -> bool {
+    let c1 = find_byte(line, from, to, 44) // ','
+    if c1 < 0 {
+        return false
+    }
+    let u1 = c1.to_u64()
+    let c2 = find_byte(line, u1 + 1, to, 44)
+    if c2 < 0 {
+        return false
+    }
+    let u2 = c2.to_u64()
+    let mt = trim_span(line, from, u1)
+    let kt = trim_span(line, u1 + 1, u2)
+    let at = trim_span(line, u2 + 1, to)
+    // modifiers
+    let mods: u32 = 0
+    if !parse_mods(line, mt.0, mt.1, mut mods) {
+        return false
+    }
+    // key
+    let sym = key_sym(line[kt.0..kt.1])
+    if sym == 0 {
+        return false
+    }
+    // action name + optional argument
+    let sp = find_byte(line, at.0, at.1, 32)
+    let tb = find_byte(line, at.0, at.1, 9)
+    let cut: i64 = if sp < 0 {
+        tb
+    } else if tb < 0 {
+        sp
+    } else if sp < tb {
+        sp
+    } else {
+        tb
+    }
+    let name_end: u64 = if cut < 0 { at.1 } else { cut.to_u64() }
+    let arg_span = trim_span(line, name_end, at.1)
+    let arg = line[arg_span.0..arg_span.1]
+    if span_eq(line, at.0, name_end, b"spawn") {
+        arg.len() > 0 && put_binding(mut c, binding_with_cmd(mods, sym, ACT_SPAWN, 0, arg))
+    } else if span_eq(line, at.0, name_end, b"close") && arg.len() == 0 {
+        add_bind(mut c, mods, sym, ACT_CLOSE, 0)
+    } else if span_eq(line, at.0, name_end, b"quit") && arg.len() == 0 {
+        add_bind(mut c, mods, sym, ACT_QUIT, 0)
+    } else if span_eq(line, at.0, name_end, b"fullscreen") && arg.len() == 0 {
+        add_bind(mut c, mods, sym, ACT_FULLSCREEN, 0)
+    } else if span_eq(line, at.0, name_end, b"float") && arg.len() == 0 {
+        add_bind(mut c, mods, sym, ACT_FLOAT, 0)
+    } else if span_eq(line, at.0, name_end, b"reload") && arg.len() == 0 {
+        add_bind(mut c, mods, sym, ACT_RELOAD, 0)
+    } else if span_eq(line, at.0, name_end, b"focus") && span_eq(arg, 0, arg.len(), b"next") {
+        add_bind(mut c, mods, sym, ACT_FOCUS_NEXT, 0)
+    } else if span_eq(line, at.0, name_end, b"focus") && span_eq(arg, 0, arg.len(), b"prev") {
+        add_bind(mut c, mods, sym, ACT_FOCUS_PREV, 0)
+    } else if span_eq(line, at.0, name_end, b"swap") && span_eq(arg, 0, arg.len(), b"next") {
+        add_bind(mut c, mods, sym, ACT_SWAP_NEXT, 0)
+    } else if span_eq(line, at.0, name_end, b"swap") && span_eq(arg, 0, arg.len(), b"prev") {
+        add_bind(mut c, mods, sym, ACT_SWAP_PREV, 0)
+    } else if span_eq(line, at.0, name_end, b"workspace") {
+        let n = parse_uint(arg, 0, arg.len())
+        n >= 1 && n <= 9 && add_bind(mut c, mods, sym, ACT_WS_BASE + n.to_u32(), 0)
+    } else if span_eq(line, at.0, name_end, b"movetoworkspace") {
+        let n = parse_uint(arg, 0, arg.len())
+        n >= 1 && n <= 9 && add_bind(mut c, mods, sym, ACT_MOVE_WS_BASE + n.to_u32(), 0)
+    } else {
+        false
+    }
+}
+
+fn parse_line(mut c: Config, line: [u8]) {
+    let len = line.len()
+    let t = trim_span(line, 0, len)
+    let a = t.0
+    let b = t.1
+    if a >= b {
+        return
+    }
+    if line[a] == 35 { // '#'
+        return
+    }
+    let eq = find_byte(line, a, b, 61) // '='
+    if eq < 0 {
+        c.n_errors += 1
+        return
+    }
+    let e = eq.to_u64()
+    let kt = trim_span(line, a, e)
+    let vt = trim_span(line, e + 1, b)
+    let ka = kt.0
+    let kb = kt.1
+    let va = vt.0
+    let vb = vt.1
+    let ok = if span_eq(line, ka, kb, b"gaps") {
+        let v = parse_uint(line, va, vb)
+        if v >= GAP_MIN.to_i64() && v <= GAP_MAX.to_i64() {
+            c.gaps = v.to_i32()
+            true
+        } else {
+            false
+        }
+    } else if span_eq(line, ka, kb, b"kb_layout") {
+        copy_field(mut c, 0, line[va..vb])
+    } else if span_eq(line, ka, kb, b"kb_variant") {
+        copy_field(mut c, 1, line[va..vb])
+    } else if span_eq(line, ka, kb, b"kb_options") {
+        copy_field(mut c, 2, line[va..vb])
+    } else if span_eq(line, ka, kb, b"kb_repeat") {
+        parse_repeat(mut c, line, va, vb)
+    } else if span_eq(line, ka, kb, b"exec-once") {
+        add_exec(mut c, line[va..vb])
+    } else if span_eq(line, ka, kb, b"bind") {
+        parse_bind(mut c, line, va, vb)
+    } else {
+        false
+    }
+    if !ok {
+        c.n_errors += 1
+    }
+}
+
+/// Parse a config file. Valid lines are kept even when other lines are bad.
+pub fn parse_config(text: [u8]) -> Config {
+    let c = empty_config()
+    let len = text.len()
+    let i: u64 = 0
+    while i < len {
+        let start = i
+        while i < len && text[i] != 10 {
+            i += 1
+        }
+        let end = i
+        if i < len {
+            i += 1
+        }
+        parse_line(mut c, text[start..end])
+    }
+    c
+}

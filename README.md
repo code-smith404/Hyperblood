@@ -40,12 +40,71 @@ compositor with `grim` (wlr-screencopy).
 | `SUPER + Return` | spawn a terminal (`foot`) |
 | `SUPER + Q`, `SUPER + C` | close the focused window (`killactive`); while a layer surface holds the keyboard (launcher, prompt, menu) it asks that layer to close instead |
 | `SUPER + J` / `SUPER + K` | focus the next / previous window on this workspace |
+| `SUPER + Shift + J` / `SUPER + Shift + K` | swap the focused window with the next / previous tiled window |
 | `SUPER + F` | toggle fullscreen for the focused window (`fullscreen, 0`) |
+| `SUPER + V` | toggle floating (float: centered 800×540 clamped to the usable area; unfloat: back into the tiling) |
 | `SUPER + 1..9` | switch to workspace 1..9 |
 | `SUPER + Shift + 1..9` | move the focused window to workspace 1..9 and follow it |
+| `SUPER + Shift + R` | reload the config file |
 | `SUPER + Shift + Q`, `SUPER + Escape` | quit |
 | `SUPER + left drag` | move a window (it leaves the tiling and floats) |
 | `SUPER + right drag` | resize from the corner nearest the cursor |
+
+These are the built-in defaults. A config file can replace the whole binding table, change the
+gaps and keyboard settings, and run startup commands — see Configuration below.
+
+## Configuration
+
+The config file is read at startup and lives at the first of:
+
+1. `$HYPRBLOOD_CONFIG` (a path to any file)
+2. `$XDG_CONFIG_HOME/hyprblood/config`
+3. `$HOME/.config/hyprblood/config`
+
+If no file exists the built-in defaults above are used. The format is one `key = value` per
+line; `#` starts a whole-line comment, blank lines are ignored, and unknown or malformed lines
+are skipped and counted (they never drop the rest of the file). A config file's `bind` lines
+replace the whole default keymap: list every binding you want.
+
+```ini
+gaps = 10                       # 0..64 px between tiled windows and screen edges
+kb_layout = us                  # xkb layout, variant and options
+kb_variant = intl
+kb_options = ctrl:nocaps
+kb_repeat = 40 300              # repeat rate (keys/s) and delay (ms)
+
+exec-once = foot -e htop        # run once when the session starts (max 8)
+exec-once = swaybg -i /wall.png
+
+bind = SUPER, Return, spawn foot
+bind = SUPER, Q, close
+bind = SUPER SHIFT, Q, quit
+bind = SUPER, J, focus next
+bind = SUPER SHIFT, J, swap next
+bind = SUPER, F, fullscreen
+bind = SUPER, V, float
+bind = SUPER, 1, workspace 1
+bind = SUPER SHIFT, 1, movetoworkspace 1
+bind = SUPER SHIFT, R, reload
+bind = SUPER, T, spawn foot -e htop
+bind = ALT, Tab, focus next
+```
+
+- `bind = MODS, KEY, ACTION [arg]` (up to 64 bindings). Modifiers: `SUPER`/`LOGO`/`WIN`,
+  `SHIFT`, `CTRL`/`CONTROL`, `ALT`, separated by spaces, `+` or `_`; at least one is required
+  and modifiers must match exactly. Keys are single characters or names such as `Return`,
+  `Escape`, `Tab`, `Space`, `Backspace`, `Delete`, `Home`, `End`, `Prior`, `Next`, `Left`,
+  `Up`, `Right`, `Down`, `Insert`, `Print`, `Menu`, `F1`..`F12`; letter case and the shifted
+  digits `!@#$%^&*(` fold to the base key. Actions: `spawn <sh command>`, `close`, `quit`,
+  `focus next|prev`, `swap next|prev`, `fullscreen`, `float`, `workspace 1..9`,
+  `movetoworkspace 1..9`, `reload`. A later `bind` for the same modifiers + key replaces the
+  earlier one.
+- `gaps`, `kb_layout`, `kb_variant`, `kb_options`, `kb_repeat` are applied at startup and on
+  reload; the keymap settings are re-applied to every open keyboard, including virtual ones.
+- Reload with `SUPER + Shift + R` (if bound), `kill -HUP <pid>` or `kill -USR2 <pid>`: the
+  file is re-read, bindings, gaps and keyboard settings are re-applied, and the current
+  workspace is re-tiled. A missing/unreadable file keeps the current settings on reload.
+- Spawned commands and `exec-once` children are reaped (SIGCHLD), so they leave no zombies.
 
 Tiled windows use a master-stack: window 0 is the master on the left (3/5 of the usable
 width, full height), the rest stack in a column on the right. Floating windows keep their own
@@ -243,7 +302,13 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
 
 ## What was verified
 
-- `blood test` 21/21, `blood check` ok, `blood lint` 0 findings.
+- `blood test` 43/43, `blood check` ok, `blood lint` 0 findings.
+- Daily-driver additions verified live on a headless output with a config file: custom
+  `bind = SUPER, T, spawn ...`, `SUPER+Shift+T`, `SUPER+S/Shift+S` swap, `SUPER+V` float/unfloat,
+  `SUPER+Shift+2` move-to-workspace, `gaps = 14`, `kb_layout`/`kb_repeat`, two `exec-once`
+  commands ran once (no zombie children left after they exited), a custom binding and
+  `gaps = 24` took effect after `kill -HUP` (and `SIGUSR2`) with a deliberately bad config
+  line reported and skipped, and the quit binding exits with status 0.
 - Headless 1280x720 output, real `foot` clients: three terminals tiled master-left
   (6,6 757×708) with two stacked right (769,6 and 769,363, 505×351 each), see
   `artifacts/headless-3-terminals.png`.
@@ -424,7 +489,11 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   X11 maximize request only counts when both maximize atoms are set (half-vertical or
   half-horizontal maximize through `_NET_WM_STATE` is treated as not maximized).
 - Everything that makes Hyprland Hyprland beyond tiling is still open: animations,
-  per-window rules, multiple outputs, config reload, input configuration,
-  idle/session-lock.
-- The C bridge hard-codes a single output origin (0,0) and a 25/600 key repeat.
-- The keymap is a small fixed table in `compositor.blood`; there is no config file yet.
+  per-window rules, multiple outputs, touchpad/libinput settings, idle/session-lock.
+- The C bridge hard-codes a single output origin (0,0); key repeat, xkb layout/variant/options
+  and bindings/gaps come from the config file.
+- Config limits: 64 bindings, 8 `exec-once` commands, 96-byte command strings, 32-byte
+  layout/variant, 96-byte options; a keyboard binding needs at least one of SUPER/SHIFT/CTRL/ALT
+  (modifier-less keys are never grabbed); `spawn` runs through `/bin/sh -c`; there are no
+  per-device settings and errors are only logged as a count ("config had bad lines"), not with
+  line numbers.

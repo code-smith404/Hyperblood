@@ -2,7 +2,8 @@
 //
 // Layout is a master-stack: window 0 is the master on the left (3/5 of the
 // usable width, full height); windows 1..n-1 are stacked in a column on the
-// right. `GAP` pixels separate windows from each other and from the screen edge.
+// right. The configured `gaps` (6 px by default) separate windows from each
+// other and from the screen edge.
 
 // Space between tiled windows and around the screen edge, in layout pixels.
 namespace hyprblood
@@ -18,9 +19,12 @@ pub struct Geo {
 }
 
 /// Where window `i` of `n` tiled windows goes inside the output area
-/// `(ox, oy, ow, oh)`. Out-of-range requests and degenerate areas give a zero rect.
-pub fn tile_rect(i: u64, n: u64, ox: i32, oy: i32, ow: i32, oh: i32) -> Geo {
-    let g: i64 = GAP
+/// `(ox, oy, ow, oh)`, with `gap` pixels around and between windows (the user's
+/// `gaps` config, clamped to 0..64 px).
+/// Out-of-range requests and degenerate areas give a zero rect.
+pub fn tile_rect_gap(i: u64, n: u64, ox: i32, oy: i32, ow: i32, oh: i32, gap: i32) -> Geo {
+    let clamped: i32 = if gap < 0 { 0 } else if gap > 64 { 64 } else { gap }
+    let g: i64 = clamped.to_i64()
     let x0: i64 = ox.to_i64() + g
     let y0: i64 = oy.to_i64() + g
     let w: i64 = ow.to_i64() - 2 * g

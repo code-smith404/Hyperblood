@@ -11,7 +11,8 @@ extern service Hub {
     fn terminate(hub: u64) = "hb_terminate"
     fn destroy(hub: u64) = "hb_destroy"
     fn log(msg: std.ffi.CStr) = "hb_log"
-    fn spawn(cmd: std.ffi.CStr) -> i32 = "hb_spawn"
+    fn spawn_bytes(cmd: [u8]) -> i32 = "hb_spawn_bytes"
+    fn keyboard_config(hub: u64, layout: [u8], variant: [u8], options: [u8], rate: i32, delay: i32) -> i32 = "hb_keyboard_config"
 
     fn output_width(output: u64) -> i32 = "hb_output_width"
     fn output_height(output: u64) -> i32 = "hb_output_height"
@@ -41,13 +42,17 @@ extern service Hub {
 }
 
 /// Start the compositor and run until it is terminated.
-/// A `-s <command>` argument spawns a startup command, like tinywl.
-pub fn run_session() needs { Hub, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+/// The config file is read before the backend starts (so the first layout uses
+/// the configured gaps and the first keyboard gets the configured keymap), and
+/// `exec-once` commands are spawned once the WAYLAND_DISPLAY socket exists.
+pub fn run_session() needs { Hub, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let hub = Hub.create()
     if hub == 0 {
         Hub.log(c"could not create the wlroots backend")
     } else {
         let s = new_state(hub)
+        load_config(mut s)
+        let _ = push_keyboard_config(s)
         let started = provide { Hub } { Hub.start(hub, mut s) }
         if started == 0 {
             Hub.log(c"could not start the backend")
@@ -57,6 +62,10 @@ pub fn run_session() needs { Hub, std.sys.Stdio } fails { std.sys.IoError, std.M
             let _ = std.sys.Stdio.write_err_bytes(sock.to_str()?)?
             let _ = std.sys.Stdio.write_err_bytes("\nhyprblood: SUPER+Return terminal, SUPER+Q close, SUPER+J/K focus, SUPER+F fullscreen, SUPER+1..9 workspaces, layer-shell ready, SUPER+Esc quit\n")?
             Hub.log(c"ready")
+            let n = run_exec_once(s)
+            if n > 0 {
+                Hub.log(c"started exec-once commands")
+            }
             provide { Hub } { Hub.run(hub, mut s) }
             Hub.log(c"display loop ended")
         }
@@ -64,7 +73,7 @@ pub fn run_session() needs { Hub, std.sys.Stdio } fails { std.sys.IoError, std.M
     }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     provide { Hub } {
         run_session()?
     }
