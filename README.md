@@ -146,6 +146,30 @@ still dismiss it.
 
 ![A non-grabbing popup moved by xdg_popup.reposition from the left to x=600](artifacts/popup-reposition.png)
 
+## XWayland (X11 apps)
+
+Hyprblood starts a lazy XWayland server (wlroots XWM) when the first X11 client
+connects; the compositor log prints `xwayland ready on DISPLAY=:0`. Plain
+(non-override-redirect) X11 windows are ordinary views: they go through the same Blood
+layout, focus, workspaces, fullscreen, SUPER-drag and SUPER+Q close paths as xdg
+toplevels, and receive their box through `wlr_xwayland_surface_configure`
+(`ConfigureNotify`). Their keyboard focus is driven by `wlr_xwayland_surface_activate`
+plus a normal keyboard enter on the X11 surface, so typing works like in any other
+window. Override-redirect X11 windows (menus, tooltips, popups of X11 apps) are not
+tiled or focused by Blood: each gets its own scene node placed at its X root
+coordinates and raised above the window it belongs to, and pointer clicks reach it
+through normal surface focus.
+
+Limits of the XWayland support: there is no XWayland-specific focus model (e.g. rofi
+style override-redirect windows that grab the keyboard are not handed keyboard focus),
+override-redirect windows are not tied to a Blood workspace and do not follow a tiled
+parent when it moves or hides, X11 clients cannot drag their own windows through
+`_NET_WM_MOVERESIZE` (the request is wired to the same move/resize grabs as xdg
+requests, but only the xdg side has been exercised live), and X11 popups are not managed
+by the popup placement policy in `popups.blood` (they are separate override-redirect
+windows positioned by Xwayland). A system without `/tmp/.X11-unix` makes Xwayland create
+that directory itself (as root-owned `1777` would normally be) on first use.
+
 ## Build and run
 
 Dependencies (Debian/Ubuntu):
@@ -153,7 +177,7 @@ Dependencies (Debian/Ubuntu):
 ```sh
 sudo apt-get install -y clang-16 libwlroots-dev libwayland-dev libxkbcommon-dev \
     wayland-protocols libdrm-dev libpixman-1-dev
-# optional: foot wayland-utils grim wtype swaybg
+# optional: foot wayland-utils grim wtype swaybg xwayland x11-apps x11-utils
 ```
 
 Then, with the Blood toolchain on `PATH`:
@@ -308,6 +332,26 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     floats from then on). On `vwin resize`, a plain left drag from (1200,700) to (1000,600)
     logs `requested interactive resize (bottom-right)` and the client receives shrinking
     configures down to `configured 1068x608`; `grim` shows the window at (6,6)–(1073,613).
+  - XWayland, with `xeyes`, `xmessage` and `xev` from `x11-apps` / `x11-utils` run as
+    `DISPLAY=:0 xeyes` etc. against the headless compositor: the first client starts
+    Xwayland lazily (`xwayland ready on DISPLAY=:0`, socket `/tmp/.X11-unix/X0` created by
+    wlroots), and `xeyes` is mapped and tiled; `grim` shows its black/white stippled
+    window filling exactly the tiled box (6,6)–(1273,713), with no wallpaper left inside
+    it. A second client (`xmessage`) is tiled beside it, and `SUPER+Q` closes the focused
+    X11 window (compositor: `asked the focused window to close`, then `window unmapped` /
+    `window destroyed`; the process becomes a zombie). With `xev` focused, `wtype ok`
+    makes `xev` log `KeyPress` for keysym `o` and `k`, and a virtual-pointer click logs
+    `ButtonPress`, so keyboard and pointer input reach X11 clients. `SUPER`+left-drag on
+    `xev` logs `move grab started` / `move grab ended` and the client receives
+    `ConfigureNotify` at its new x (6 → 206, i.e. the window floated and followed the
+    drag); `SUPER+F` logs `entered fullscreen` and the X11 window fills the output;
+    `SUPER+2` hides it (wallpaper only) and `SUPER+1` brings it back. An override-redirect
+    Xlib test window (240x140, mapped at root 400,250) renders at exactly
+    (400,250)–(639,389) above the fullscreen window, and a click at (500,320) arrives in
+    the client as `button pressed at 100,70`. Artifact: `artifacts/xwayland-moved.png`.
+  - Regression after the XWayland change (xdg path): `vwin flip` popup still flips to
+    (895,505)–(1094,644), an item click closes it from the client side, and a SUPER-drag
+    still moves the window from x=6 to x=306; `blood test` 33/33, `blood lint` clean.
   - Regression after the popup changes: `vlayer menu` with a grab still opens at 0,32,
     takes an inside click, and closes on an outside click; `SUPER+Q` with a layer keyboard
     still logs `closed by compositor`; `SUPER+Shift+Q` still sends `closed` to all layers
@@ -330,7 +374,11 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   or `set_layer`-specific handling (a changed layer is reparented on commit), and layer
   surfaces are placed on the single output only. `xdg_wm_base` is advertised as version 3
   just so `xdg_popup.reposition` is available to clients; nothing newer is implemented.
-- Everything that makes Hyprland Hyprland beyond tiling is still open: XWayland, maximize,
+- XWayland: see the limits listed in the XWayland section (no keyboard-grabbing
+  override-redirect focus like rofi, override-redirect windows not tied to workspaces,
+  `_NET_WM_MOVERESIZE` not exercised live, X11 popups not managed by the Blood popup
+  policy, drag-and-drop / clipboard between X11 and Wayland not checked).
+- Everything that makes Hyprland Hyprland beyond tiling is still open: maximize,
   animations, per-window rules, multiple outputs, config reload, input configuration,
   idle/session-lock.
 - The C bridge hard-codes a single output origin (0,0) and a 25/600 key repeat.

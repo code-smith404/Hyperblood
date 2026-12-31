@@ -36,6 +36,7 @@
 #include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/xwayland.h>
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
 #include "wlr-layer-shell-unstable-v1-protocol.h"
@@ -117,15 +118,17 @@ struct hb_hub {
 	struct wlr_scene_tree *window_tree;    /* views sit between bottom and top layers */
 	struct wlr_output_layout *layout;
 	struct wlr_xdg_shell *xdg_shell;
+	struct wlr_compositor *compositor;
+	struct wlr_xwayland *xwayland;
 	struct wlr_layer_shell_v1 *layer_shell;
 	struct wlr_cursor *cursor;
 	struct wlr_xcursor_manager *cursor_mgr;
 	struct wlr_seat *seat;
 	char socket[64];
-	struct wl_list views, outputs, keyboards, layers, popups, listeners;
+	struct wl_list views, outputs, keyboards, layers, popups, listeners, x11_or;
 	struct hb_view *focused;
 	struct hb_layer *kb_layer; /* layer surface holding the keyboard, if any */
-	struct wl_listener new_output, new_xdg_surface, new_input;
+	struct wl_listener new_output, new_xdg_surface, new_input, new_x11_surface, x11_ready;
 	void *blood;
 };
 
@@ -133,8 +136,24 @@ struct hb_view {
 	struct wl_list link;
 	struct hb_hub *hub;
 	struct wlr_xdg_surface *xdg;
+	struct wlr_xwayland_surface *x11;   /* set for X11 windows, NULL for xdg */
+	struct wl_surface *x11_surface;     /* wl_surface our scene node was made for */
 	struct wlr_scene_node *node;
+	int32_t x, y, w, h;                 /* box Blood asked for (X11 configure) */
 	struct wl_listener map, unmap, destroy, request_move, request_resize;
+	struct wl_listener request_configure; /* X11 only */
+};
+
+/* An override-redirect X11 window (menus, tooltips, popups of X11 apps). It is
+ * positioned in root coordinates by Xwayland itself, so it gets a scene node at
+ * its X position and is not tiled or focused by Blood. */
+struct hb_x11_or {
+	struct wl_list link;
+	struct hb_hub *hub;
+	struct wlr_xwayland_surface *xs;
+	struct wlr_scene_node *node;
+	struct wl_surface *surf;
+	struct wl_listener map, set_geometry, destroy;
 };
 
 struct hb_output {
@@ -194,9 +213,39 @@ static inline void *as(uint64_t v) { return (void *)(uintptr_t)v; }
 
 /* ── views ─────────────────────────────────────────────────────────────── */
 
+/* the wl_surface a view is drawn through, whichever protocol created it */
+static struct wl_surface *view_surface(struct hb_view *v) {
+	if (v->xdg) return v->xdg->surface;
+	if (v->x11) return v->x11->surface;
+	return NULL;
+}
+
+/* X11 windows learn their box through ConfigureNotify; xdg through set_size */
+static void x11_configure(struct hb_view *v) {
+	if (!v->x11) return;
+	int32_t w = v->w > 0 ? v->w : (int32_t)v->x11->width;
+	int32_t h = v->h > 0 ? v->h : (int32_t)v->x11->height;
+	if (w <= 0) w = 1;
+	if (h <= 0) h = 1;
+	wlr_xwayland_surface_configure(v->x11, (int16_t)v->x, (int16_t)v->y,
+		(uint16_t)w, (uint16_t)h);
+}
+
 static void view_map(struct wl_listener *l, void *data) {
 	(void)data;
 	struct hb_view *v = wl_container_of(l, v, map);
+	if (v->x11 && v->x11->surface && v->x11->surface != v->x11_surface) {
+		/* the wl_surface of an X11 window only exists once it maps; the old node
+		 * (if any) was destroyed together with its surface */
+		struct wlr_scene_surface *ss = wlr_scene_surface_create(
+			&v->hub->window_tree->node, v->x11->surface);
+		if (ss) {
+			v->node = &ss->node;
+			v->node->data = v;
+			v->x11_surface = v->x11->surface;
+			wlr_scene_node_set_position(v->node, v->x, v->y);
+		}
+	}
 	if (v->hub->blood) hb_blood_view_map(v->hub->blood, up(v));
 }
 
@@ -216,6 +265,7 @@ static void view_destroy(struct wl_listener *l, void *data) {
 	wl_list_remove(&v->destroy.link);
 	wl_list_remove(&v->request_move.link);
 	wl_list_remove(&v->request_resize.link);
+	if (v->x11) wl_list_remove(&v->request_configure.link);
 	wl_list_remove(&v->link);
 	if (hub->focused == v) hub->focused = NULL;
 	uint64_t id = up(v);
@@ -233,6 +283,18 @@ static void view_request_resize(struct wl_listener *l, void *data) {
 	struct wlr_xdg_toplevel_resize_event *ev = data;
 	struct hb_view *v = wl_container_of(l, v, request_resize);
 	if (v->hub->blood) hb_blood_request_resize(v->hub->blood, up(v), ev->edges);
+	(void)ev;
+}
+
+/* X11 clients may ask to be moved or resized themselves; the compositor answers
+ * with the box Blood assigned the view, so tiling stays authoritative. */
+static void view_request_configure(struct wl_listener *l, void *data) {
+	struct hb_view *v = wl_container_of(l, v, request_configure);
+	struct wlr_xwayland_surface_configure_event *ev = data;
+	if (!v->x11) return;
+	if (v->w <= 0 && ev->width > 0) v->w = ev->width;
+	if (v->h <= 0 && ev->height > 0) v->h = ev->height;
+	x11_configure(v);
 }
 
 static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
@@ -285,45 +347,139 @@ static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
 	wl_list_insert(&hub->views, &v->link);
 }
 
+/* ── XWayland ──────────────────────────────────────────────────────────── */
+
+static void x11_or_map(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_x11_or *o = wl_container_of(l, o, map);
+	struct wlr_surface *s = o->xs->surface;
+	if (!s) return;
+	if (!o->node || o->surf != s) {
+		struct wlr_scene_surface *ss = wlr_scene_surface_create(
+			&o->hub->window_tree->node, s);
+		if (!ss) return;
+		o->node = &ss->node;
+		o->surf = s;
+	}
+	wlr_scene_node_set_position(o->node, o->xs->x, o->xs->y);
+	wlr_scene_node_raise_to_top(o->node);
+}
+
+static void x11_or_set_geometry(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_x11_or *o = wl_container_of(l, o, set_geometry);
+	if (o->node) wlr_scene_node_set_position(o->node, o->xs->x, o->xs->y);
+}
+
+static void x11_or_destroy(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_x11_or *o = wl_container_of(l, o, destroy);
+	wl_list_remove(&o->map.link);
+	wl_list_remove(&o->set_geometry.link);
+	wl_list_remove(&o->destroy.link);
+	wl_list_remove(&o->link);
+	free(o);
+}
+
+static void handle_new_x11_surface(struct wl_listener *l, void *data) {
+	struct hb_hub *hub = wl_container_of(l, hub, new_x11_surface);
+	struct wlr_xwayland_surface *xs = data;
+	if (xs->override_redirect) {
+		struct hb_x11_or *o = calloc(1, sizeof(*o));
+		if (!o) return;
+		o->hub = hub;
+		o->xs = xs;
+		o->map.notify = x11_or_map;
+		wl_signal_add(&xs->events.map, &o->map);
+		o->set_geometry.notify = x11_or_set_geometry;
+		wl_signal_add(&xs->events.set_geometry, &o->set_geometry);
+		o->destroy.notify = x11_or_destroy;
+		wl_signal_add(&xs->events.destroy, &o->destroy);
+		wl_list_insert(&hub->x11_or, &o->link);
+		return;
+	}
+	struct hb_view *v = calloc(1, sizeof(*v));
+	if (!v) return;
+	v->hub = hub;
+	v->x11 = xs;
+	v->x = xs->x;
+	v->y = xs->y;
+	v->w = xs->width;
+	v->h = xs->height;
+	xs->data = v;
+	/* at new_surface time the wl_surface does not exist yet; the scene node is
+	 * created when the window maps and its first buffer is committed */
+	v->map.notify = view_map; wl_signal_add(&xs->events.map, &v->map);
+	v->unmap.notify = view_unmap; wl_signal_add(&xs->events.unmap, &v->unmap);
+	v->destroy.notify = view_destroy; wl_signal_add(&xs->events.destroy, &v->destroy);
+	v->request_move.notify = view_request_move;
+	wl_signal_add(&xs->events.request_move, &v->request_move);
+	v->request_resize.notify = view_request_resize;
+	wl_signal_add(&xs->events.request_resize, &v->request_resize);
+	v->request_configure.notify = view_request_configure;
+	wl_signal_add(&xs->events.request_configure, &v->request_configure);
+	wl_list_insert(&hub->views, &v->link);
+}
+
+static void handle_x11_ready(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_hub *hub = wl_container_of(l, hub, x11_ready);
+	fprintf(stderr, "hyprblood: xwayland ready on DISPLAY=%s\n",
+		hub->xwayland->display_name ? hub->xwayland->display_name : "?");
+	fflush(stderr);
+}
+
 int32_t hb_view_set_position(uint64_t view, int32_t x, int32_t y) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
-	wlr_scene_node_set_position(v->node, x, y);
+	v->x = x;
+	v->y = y;
+	if (v->node) wlr_scene_node_set_position(v->node, x, y);
+	x11_configure(v);
 	return 0;
 }
 
 int32_t hb_view_set_size(uint64_t view, int32_t w, int32_t h) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
-	wlr_xdg_toplevel_set_size(v->xdg, w, h);
+	v->w = w;
+	v->h = h;
+	if (v->xdg) wlr_xdg_toplevel_set_size(v->xdg, w, h);
+	else x11_configure(v);
 	return 0;
 }
 
 int32_t hb_view_set_floating_size(uint64_t view, int32_t w, int32_t h) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
-	wlr_xdg_toplevel_set_size(v->xdg, w, h);
+	v->w = w;
+	v->h = h;
+	if (v->xdg) wlr_xdg_toplevel_set_size(v->xdg, w, h);
+	else x11_configure(v);
 	return 0;
 }
 
 int32_t hb_view_set_fullscreen(uint64_t view, int32_t on) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
-	wlr_xdg_toplevel_set_fullscreen(v->xdg, on != 0);
+	if (v->xdg) wlr_xdg_toplevel_set_fullscreen(v->xdg, on != 0);
+	else if (v->x11) wlr_xwayland_surface_set_fullscreen(v->x11, on != 0);
 	return 0;
 }
 
 int32_t hb_view_set_activated(uint64_t view, int32_t on) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
-	wlr_xdg_toplevel_set_activated(v->xdg, on != 0);
+	if (v->xdg) wlr_xdg_toplevel_set_activated(v->xdg, on != 0);
+	else if (v->x11) wlr_xwayland_surface_activate(v->x11, on != 0);
 	return 0;
 }
 
 int32_t hb_view_close(uint64_t view) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
-	wlr_xdg_toplevel_send_close(v->xdg);
+	if (v->xdg) wlr_xdg_toplevel_send_close(v->xdg);
+	else if (v->x11) wlr_xwayland_surface_close(v->x11);
 	return 0;
 }
 
@@ -331,6 +487,10 @@ int32_t hb_view_close(uint64_t view) {
 int32_t hb_view_geometry(uint64_t view, int32_t *out) {
 	struct hb_view *v = as(view);
 	if (!v || !out) return -1;
+	if (v->x11) {
+		out[0] = v->x; out[1] = v->y; out[2] = v->w; out[3] = v->h;
+		return 0;
+	}
 	struct wlr_box box = {0};
 	wlr_xdg_surface_get_geometry(v->xdg, &box);
 	out[0] = box.x; out[1] = box.y; out[2] = box.width; out[3] = box.height;
@@ -340,7 +500,8 @@ int32_t hb_view_geometry(uint64_t view, int32_t *out) {
 int32_t hb_view_title(uint64_t view, char *buf, size_t len) {
 	struct hb_view *v = as(view);
 	if (!v || !buf || len == 0) return 0;
-	const char *t = v->xdg->toplevel->title ? v->xdg->toplevel->title : "";
+	const char *t = v->xdg ? (v->xdg->toplevel->title ? v->xdg->toplevel->title : "")
+		: (v->x11 && v->x11->title ? v->x11->title : "");
 	int32_t n = (int32_t)strlen(t);
 	if ((size_t)n > len - 1) n = (int32_t)(len - 1);
 	memcpy(buf, t, (size_t)n);
@@ -355,21 +516,31 @@ int32_t hb_focus_view(uint64_t hub_, uint64_t view) {
 	struct hb_view *v = as(view);
 	/* if a layer surface holds the keyboard, a view must still be re-entered */
 	if (hub->focused == v && !hub->kb_layer) return 0;
-	if (hub->focused) wlr_xdg_toplevel_set_activated(hub->focused->xdg, false);
+	struct hb_view *old = hub->focused;
+	if (old) {
+		if (old->xdg) wlr_xdg_toplevel_set_activated(old->xdg, false);
+		else if (old->x11) wlr_xwayland_surface_activate(old->x11, false);
+	}
 	hub->focused = v;
 	hub->kb_layer = NULL;
 	if (!v) {
 		wlr_seat_keyboard_notify_clear_focus(hub->seat);
 		return 0;
 	}
-	wlr_scene_node_raise_to_top(v->node);
-	wlr_xdg_toplevel_set_activated(v->xdg, true);
+	struct wlr_surface *surf = view_surface(v);
+	if (v->node) wlr_scene_node_raise_to_top(v->node);
+	if (v->xdg) wlr_xdg_toplevel_set_activated(v->xdg, true);
+	else if (v->x11) wlr_xwayland_surface_activate(v->x11, true);
+	if (!surf) {
+		wlr_seat_keyboard_notify_clear_focus(hub->seat);
+		return 0;
+	}
 	struct wlr_keyboard *kb = wlr_seat_get_keyboard(hub->seat);
 	if (kb) {
-		wlr_seat_keyboard_notify_enter(hub->seat, v->xdg->surface,
+		wlr_seat_keyboard_notify_enter(hub->seat, surf,
 			kb->keycodes, kb->num_keycodes, &kb->modifiers);
 	} else {
-		wlr_seat_keyboard_notify_enter(hub->seat, v->xdg->surface, NULL, 0, NULL);
+		wlr_seat_keyboard_notify_enter(hub->seat, surf, NULL, 0, NULL);
 	}
 	return 0;
 }
@@ -1189,6 +1360,7 @@ uint64_t hb_create(void) {
 	wl_list_init(&hub->layers);
 	wl_list_init(&hub->listeners);
 	wl_list_init(&hub->popups);
+	wl_list_init(&hub->x11_or);
 
 	hub->display = wl_display_create();
 	if (!hub->display) goto fail;
@@ -1199,7 +1371,7 @@ uint64_t hb_create(void) {
 	wlr_renderer_init_wl_display(hub->renderer, hub->display);
 	hub->allocator = wlr_allocator_autocreate(hub->backend, hub->renderer);
 	if (!hub->allocator) goto fail;
-	wlr_compositor_create(hub->display, hub->renderer);
+	hub->compositor = wlr_compositor_create(hub->display, hub->renderer);
 	wlr_data_device_manager_create(hub->display);
 	wlr_screencopy_manager_v1_create(hub->display);
 	hub->layout = wlr_output_layout_create();
@@ -1237,6 +1409,18 @@ uint64_t hb_create(void) {
 	attach(hub, &vp_mgr->events.new_virtual_pointer, on_new_virtual_pointer, NULL);
 	attach(hub, &hub->seat->events.request_set_cursor, on_request_set_cursor, NULL);
 	attach(hub, &hub->seat->events.request_set_selection, on_request_set_selection, NULL);
+	/* XWayland starts lazily on the first X11 client; failure is not fatal, the
+	 * rest of the compositor keeps working without X11 apps */
+	hub->xwayland = wlr_xwayland_create(hub->display, hub->compositor, true);
+	if (hub->xwayland) {
+		wlr_xwayland_set_seat(hub->xwayland, hub->seat);
+		hub->new_x11_surface.notify = handle_new_x11_surface;
+		wl_signal_add(&hub->xwayland->events.new_surface, &hub->new_x11_surface);
+		hub->x11_ready.notify = handle_x11_ready;
+		wl_signal_add(&hub->xwayland->events.ready, &hub->x11_ready);
+	} else {
+		fprintf(stderr, "hyprblood: XWayland could not be created, X11 apps will not run\n");
+	}
 	return up(hub);
 fail:
 	if (hub->display) wl_display_destroy(hub->display);
