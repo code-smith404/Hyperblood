@@ -31,6 +31,7 @@ extern service Hub {
     fn layer_read(layer: u64, mut info: LayerInfo) -> i32 = "hb_layer_read"
     fn layer_configure(layer: u64, x: i32, y: i32, w: i32, h: i32) -> i32 = "hb_layer_configure"
     fn layer_focus(layer: u64, on: i32) -> i32 = "hb_layer_focus"
+    fn layer_close(layer: u64) -> i32 = "hb_layer_close"
 }
 
 /// Start the compositor and run until it is terminated.

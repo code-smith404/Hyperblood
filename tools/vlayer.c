@@ -11,6 +11,11 @@
  *   vlayer corner    overlay, top|right, 120x80, margin 8, exclusive 0, #e9c46a
  *   vlayer launcher  overlay, centred 400x300, exclusive keyboard, #e76f51
  *   vlayer prompt    top layer, centred 320x120, on-demand keyboard, #4a4e69
+ *   vlayer menu      top layer bar button 180x32 at top-left, exclusive 32, on-demand
+ *                    keyboard, #6d597a; a left click opens an xdg_popup menu (200x140,
+ *                    #b56576) below it with an xdg_popup grab, clicking a menu item
+ *                    logs it, clicking outside dismisses the popup, clicking the
+ *                    button again closes it. Logs the layer-shell `closed` event.
  *
  * Build: see tools/build.sh (runs wayland-scanner on proto/wlr-layer-shell-unstable-v1.xml).
  */
@@ -27,19 +32,36 @@
 
 #include <wayland-client.h>
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
 
 static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
 static struct wl_seat *seat;
+static struct wl_pointer *pointer;
 static struct wl_keyboard *keyboard;
 static struct zwlr_layer_shell_v1 *layer_shell;
+static struct xdg_wm_base *wm_base;
 
 static struct wl_surface *surface;
 static struct zwlr_layer_surface_v1 *layer_surface;
 static struct wl_buffer *buffer;
 static uint32_t colour = 0xff27a39b;
 static uint32_t cur_w, cur_h;
+
+/* pointer state */
+static struct wl_surface *ptr_surface;
+static double ptr_x, ptr_y;
+
+/* menu preset + its popup */
+static int menu_mode;
+static uint32_t menu_colour = 0xffb56576;
+static struct wl_surface *popup_wl;
+static struct xdg_surface *popup_xdg;
+static struct xdg_popup *popup;
+static struct wl_buffer *popup_buf;
+static uint32_t popup_w, popup_h;
+static int popup_mapped;
 
 /* preset */
 static uint32_t req_width, req_height;
@@ -61,14 +83,14 @@ static int create_shm_file(size_t size) {
 	return fd;
 }
 
-static struct wl_buffer *make_buffer(uint32_t w, uint32_t h) {
+static struct wl_buffer *make_buffer(uint32_t col, uint32_t w, uint32_t h) {
 	uint32_t stride = w * 4;
 	size_t size = (size_t)stride * h;
 	int fd = create_shm_file(size);
 	if (fd < 0) return NULL;
 	uint32_t *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (data == MAP_FAILED) { close(fd); return NULL; }
-	for (size_t i = 0; i < (size_t)w * h; i++) data[i] = colour;
+	for (size_t i = 0; i < (size_t)w * h; i++) data[i] = col;
 	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
 	struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride,
 		WL_SHM_FORMAT_ARGB8888);
@@ -81,12 +103,162 @@ static struct wl_buffer *make_buffer(uint32_t w, uint32_t h) {
 static void draw(void) {
 	if (cur_w == 0 || cur_h == 0) return;
 	if (buffer) wl_buffer_destroy(buffer);
-	buffer = make_buffer(cur_w, cur_h);
+	buffer = make_buffer(colour, cur_w, cur_h);
 	if (!buffer) { logline("vlayer: buffer allocation failed"); return; }
 	wl_surface_attach(surface, buffer, 0, 0);
 	wl_surface_damage_buffer(surface, 0, 0, (int32_t)cur_w, (int32_t)cur_h);
 	wl_surface_commit(surface);
 }
+
+/* ── popup (bar menu) ───────────────────────────────────────────────────── */
+
+static void menu_close(void) {
+	if (popup) { xdg_popup_destroy(popup); popup = NULL; }
+	if (popup_xdg) { xdg_surface_destroy(popup_xdg); popup_xdg = NULL; }
+	if (popup_wl) { wl_surface_destroy(popup_wl); popup_wl = NULL; }
+	if (popup_buf) { wl_buffer_destroy(popup_buf); popup_buf = NULL; }
+	popup_w = popup_h = 0;
+	popup_mapped = 0;
+}
+
+static void popup_handle_configure(void *data, struct xdg_popup *p, int32_t x, int32_t y,
+		int32_t w, int32_t h) {
+	(void)data; (void)p;
+	popup_w = (uint32_t)w;
+	popup_h = (uint32_t)h;
+	logline("vlayer: popup configure at %d,%d %dx%d", x, y, w, h);
+}
+
+static void popup_handle_popup_done(void *data, struct xdg_popup *p) {
+	(void)data; (void)p;
+	logline("vlayer: popup done");
+	menu_close();
+}
+
+static const struct xdg_popup_listener popup_listener = {
+	.configure = popup_handle_configure,
+	.popup_done = popup_handle_popup_done,
+};
+
+static void popup_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+	(void)data;
+	xdg_surface_ack_configure(xs, serial);
+	if (popup_w == 0 || popup_h == 0 || !popup_wl) return;
+	if (popup_buf) { wl_buffer_destroy(popup_buf); popup_buf = NULL; }
+	popup_buf = make_buffer(menu_colour, popup_w, popup_h);
+	if (!popup_buf) return;
+	wl_surface_attach(popup_wl, popup_buf, 0, 0);
+	wl_surface_damage_buffer(popup_wl, 0, 0, (int32_t)popup_w, (int32_t)popup_h);
+	wl_surface_commit(popup_wl);
+	if (!popup_mapped) {
+		popup_mapped = 1;
+		logline("vlayer: popup mapped %ux%u", popup_w, popup_h);
+	}
+}
+
+static const struct xdg_surface_listener popup_xdg_surface_listener = {
+	.configure = popup_xdg_surface_configure,
+};
+
+static void menu_open(uint32_t grab_serial) {
+	if (!wm_base) { logline("vlayer: compositor has no xdg_wm_base, cannot open a popup"); return; }
+	popup_wl = wl_compositor_create_surface(compositor);
+	popup_xdg = xdg_wm_base_get_xdg_surface(wm_base, popup_wl);
+	xdg_surface_add_listener(popup_xdg, &popup_xdg_surface_listener, NULL);
+
+	struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm_base);
+	xdg_positioner_set_size(pos, 200, 140);
+	xdg_positioner_set_anchor_rect(pos, 0, 0, 180, 32);
+	xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
+	xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+
+	/* the layer-shell protocol: create the popup with a NULL parent, then hand it
+	 * to the layer surface before its initial commit */
+	popup = xdg_surface_get_popup(popup_xdg, NULL, pos);
+	xdg_positioner_destroy(pos);
+	xdg_popup_add_listener(popup, &popup_listener, NULL);
+	zwlr_layer_surface_v1_get_popup(layer_surface, popup);
+
+	/* grab before the initial commit: wlroots ends it when a press lands outside
+	 * the popup, and sends popup_done so we can destroy it */
+	if (seat && grab_serial != 0) xdg_popup_grab(popup, seat, grab_serial);
+
+	wl_surface_commit(popup_wl);
+	logline("vlayer: menu opened (%s grab)", grab_serial != 0 ? "with" : "without");
+}
+
+/* ── pointer ────────────────────────────────────────────────────────────── */
+
+static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
+		struct wl_surface *s, wl_fixed_t sx, wl_fixed_t sy) {
+	(void)data; (void)p; (void)serial;
+	ptr_surface = s;
+	ptr_x = wl_fixed_to_double(sx);
+	ptr_y = wl_fixed_to_double(sy);
+	if (s == surface) {
+		logline("vlayer: pointer enter layer surface");
+	} else if (popup_wl && s == popup_wl) {
+		logline("vlayer: pointer enter popup at %.0f,%.0f", ptr_x, ptr_y);
+	}
+}
+static void ptr_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+	(void)data; (void)p; (void)serial;
+	if (s == surface) logline("vlayer: pointer leave layer surface");
+	if (popup_wl && s == popup_wl) logline("vlayer: pointer leave popup");
+	if (ptr_surface == s) ptr_surface = NULL;
+}
+static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
+	(void)data; (void)p; (void)time;
+	ptr_x = wl_fixed_to_double(sx);
+	ptr_y = wl_fixed_to_double(sy);
+}
+static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
+		uint32_t button, uint32_t state) {
+	(void)data; (void)p; (void)time;
+	if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+	int on_layer = ptr_surface && ptr_surface == surface;
+	int on_popup = popup_wl && ptr_surface == popup_wl;
+	logline("vlayer: button evdev=%u on %s serial=%u", button,
+		on_layer ? "layer surface" : on_popup ? "popup" : "other", serial);
+	if (!menu_mode || button != 0x110 /* BTN_LEFT */) return;
+	if (on_layer) {
+		if (popup) {
+			logline("vlayer: menu closed by clicking the button again");
+			menu_close();
+		} else {
+			menu_open(serial);
+		}
+	} else if (on_popup) {
+		logline("vlayer: menu item clicked at %.0f,%.0f", ptr_x, ptr_y);
+	}
+}
+static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {
+	(void)data; (void)p; (void)time; (void)axis; (void)value;
+}
+static void ptr_frame(void *data, struct wl_pointer *p) { (void)data; (void)p; }
+static void ptr_axis_source(void *data, struct wl_pointer *p, uint32_t src) {
+	(void)data; (void)p; (void)src;
+}
+static void ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t t, uint32_t a) {
+	(void)data; (void)p; (void)t; (void)a;
+}
+static void ptr_axis_discrete(void *data, struct wl_pointer *p, uint32_t a, int32_t d) {
+	(void)data; (void)p; (void)a; (void)d;
+}
+
+static const struct wl_pointer_listener pointer_listener = {
+	.enter = ptr_enter,
+	.leave = ptr_leave,
+	.motion = ptr_motion,
+	.button = ptr_button,
+	.axis = ptr_axis,
+	.frame = ptr_frame,
+	.axis_source = ptr_axis_source,
+	.axis_stop = ptr_axis_stop,
+	.axis_discrete = ptr_axis_discrete,
+};
+
+/* ── layer surface ──────────────────────────────────────────────────────── */
 
 static void ls_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t serial,
 		uint32_t width, uint32_t height) {
@@ -99,8 +271,14 @@ static void ls_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t 
 }
 
 static void ls_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
-	(void)data; (void)ls;
+	(void)data;
 	logline("vlayer: closed by compositor");
+	menu_close();
+	zwlr_layer_surface_v1_destroy(ls);
+	layer_surface = NULL;
+	if (surface) { wl_surface_destroy(surface); surface = NULL; }
+	if (buffer) { wl_buffer_destroy(buffer); buffer = NULL; }
+	wl_display_flush(display);
 	exit(0);
 }
 
@@ -108,6 +286,8 @@ static const struct zwlr_layer_surface_v1_listener ls_listener = {
 	.configure = ls_configure,
 	.closed = ls_closed,
 };
+
+/* ── keyboard ───────────────────────────────────────────────────────────── */
 
 static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size) {
 	(void)data; (void)kb; (void)format; (void)size;
@@ -144,8 +324,14 @@ static const struct wl_keyboard_listener keyboard_listener = {
 	.repeat_info = kb_repeat,
 };
 
+/* ── registry / seat ────────────────────────────────────────────────────── */
+
 static void seat_caps(void *data, struct wl_seat *s, uint32_t caps) {
 	(void)data;
+	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !pointer) {
+		pointer = wl_seat_get_pointer(s);
+		wl_pointer_add_listener(pointer, &pointer_listener, NULL);
+	}
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard) {
 		keyboard = wl_seat_get_keyboard(s);
 		wl_keyboard_add_listener(keyboard, &keyboard_listener, NULL);
@@ -155,6 +341,12 @@ static void seat_name(void *data, struct wl_seat *s, const char *name) {
 	(void)data; (void)s; (void)name;
 }
 static const struct wl_seat_listener seat_listener = { .capabilities = seat_caps, .name = seat_name };
+
+static void wm_ping(void *data, struct xdg_wm_base *wm, uint32_t serial) {
+	(void)data;
+	xdg_wm_base_pong(wm, serial);
+}
+static const struct xdg_wm_base_listener wm_base_listener = { .ping = wm_ping };
 
 static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 		const char *iface, uint32_t version) {
@@ -169,6 +361,9 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 	} else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
 		/* version 4 carries keyboard interactivity "on_demand" (value 2) */
 		layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, version < 4 ? version : 4);
+	} else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
+		wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, version < 3 ? version : 3);
+		xdg_wm_base_add_listener(wm_base, &wm_base_listener, NULL);
 	}
 }
 static void registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
@@ -225,8 +420,18 @@ int main(int argc, char **argv) {
 		kb = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
 		ns = "prompt";
 		colour = 0xff4a4e69;
+	} else if (strcmp(mode, "menu") == 0) {
+		layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+		anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+		exclusive = 32;
+		req_width = 180;
+		req_height = 32;
+		kb = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+		ns = "menu";
+		colour = 0xff6d597a;
+		menu_mode = 1;
 	} else {
-		fprintf(stderr, "usage: vlayer bar|bottom|corner|launcher|prompt\n");
+		fprintf(stderr, "usage: vlayer bar|bottom|corner|launcher|prompt|menu\n");
 		return 2;
 	}
 

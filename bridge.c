@@ -37,6 +37,7 @@
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
+#include "wlr-layer-shell-unstable-v1-protocol.h"
 
 /* Event handlers exported by Blood (hyprblood/compositor.blood). Each one receives the
  * Blood `State *` first, then plain C values. Blood makes every policy decision. */
@@ -184,15 +185,19 @@ static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
 	struct hb_hub *hub = wl_container_of(l, hub, new_xdg_surface);
 	struct wlr_xdg_surface *xs = data;
 	if (xs->role == WLR_XDG_SURFACE_ROLE_POPUP) {
-		/* a popup belongs to a view (menus, tooltips) or to a layer surface (bar menus) */
+		/* a popup belongs to a view (menus, tooltips) or to a layer surface (bar
+		 * menus). The scene graph places a popup node at popup->geometry relative
+		 * to its parent node, so a bar menu lands at the bar's origin plus the
+		 * positioner result, and follows the bar when the bar moves. */
 		struct wlr_surface *ps = xs->popup->parent;
-		struct wlr_xdg_surface *parent = ps ? wlr_xdg_surface_from_wlr_surface(ps) : NULL;
-		if (parent && parent->data) {
-			xs->data = wlr_scene_xdg_surface_create(parent->data, xs);
-		} else if (ps && wlr_surface_is_layer_surface(ps)) {
+		if (!ps) return;
+		if (wlr_surface_is_layer_surface(ps)) {
 			struct wlr_layer_surface_v1 *plr = wlr_layer_surface_v1_from_wlr_surface(ps);
 			struct hb_layer *pl = plr ? plr->data : NULL;
-			if (pl) xs->data = wlr_scene_xdg_surface_create(pl->node, xs);
+			if (pl && pl->node) xs->data = wlr_scene_xdg_surface_create(pl->node, xs);
+		} else if (wlr_surface_is_xdg_surface(ps)) {
+			struct wlr_xdg_surface *parent = wlr_xdg_surface_from_wlr_surface(ps);
+			if (parent && parent->data) xs->data = wlr_scene_xdg_surface_create(parent->data, xs);
 		}
 		return;
 	}
@@ -692,6 +697,17 @@ int32_t hb_layer_focus(uint64_t layer, int32_t on) {
 	return 0;
 }
 
+/* Ask a layer surface to close: sends the protocol's `closed` event. The client
+ * destroys its surface in response, which comes back through layer_unmap and
+ * layer_destroy. Sending it is a Blood decision (SUPER+Q on a layer holding the
+ * keyboard, or quitting). */
+int32_t hb_layer_close(uint64_t layer) {
+	struct hb_layer *hl = as(layer);
+	if (!hl || !hl->wlr || !hl->wlr->resource) return -1;
+	zwlr_layer_surface_v1_send_closed(hl->wlr->resource);
+	return 0;
+}
+
 /* layer surface (or one of its popups) under layout coordinates x, y; 0 when none */
 uint64_t hb_layer_at(uint64_t hub_, double x, double y) {
 	struct hb_hub *hub = as(hub_);
@@ -705,8 +721,9 @@ uint64_t hb_layer_at(uint64_t hub_, double x, double y) {
 			struct wlr_layer_surface_v1 *lr = wlr_layer_surface_v1_from_wlr_surface(surface);
 			return (lr && lr->data) ? up(lr->data) : 0;
 		}
+		if (!wlr_surface_is_xdg_surface(surface)) break;
 		struct wlr_xdg_surface *xs = wlr_xdg_surface_from_wlr_surface(surface);
-		if (xs && xs->role == WLR_XDG_SURFACE_ROLE_POPUP && xs->popup && xs->popup->parent) {
+		if (xs->role == WLR_XDG_SURFACE_ROLE_POPUP && xs->popup && xs->popup->parent) {
 			surface = xs->popup->parent;
 			depth++;
 		} else {
@@ -840,6 +857,7 @@ int32_t hb_run(uint64_t hub_, void *state) {
 
 void hb_terminate(uint64_t hub_) {
 	struct hb_hub *hub = as(hub_);
+	wl_display_flush_clients(hub->display);
 	wl_display_terminate(hub->display);
 }
 

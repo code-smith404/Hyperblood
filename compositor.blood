@@ -6,7 +6,9 @@
 // Keybindings (SUPER = LOGO). Keys are matched by XKB keysym, like Hyprland's
 // bind = SUPER, KEY, action, so they work with any keymap, Shift and virtual keyboards:
 //   SUPER + Return        spawn a terminal (foot)
-//   SUPER + Q / SUPER + C close the focused window (Hyprland's killactive)
+//   SUPER + Q / SUPER + C close the focused window (Hyprland's killactive); while a
+//                         layer surface (launcher, prompt) holds the keyboard they
+//                         ask that layer to close instead (layer-shell `closed`)
 //   SUPER + J / SUPER + K focus the next / previous window on the workspace
 //   SUPER + F             toggle fullscreen for the focused window (fullscreen, 0)
 //   SUPER + 1..9          switch to workspace 1..9
@@ -717,6 +719,34 @@ pub fn layer_click(mut s: State, layer: u64) needs { Hub } {
     }
 }
 
+/// Ask a layer surface to close: the bridge sends the layer-shell `closed` event
+/// and the client destroys its surface in response (which comes back through
+/// unmap and destroy). Used for SUPER+Q while the layer has the keyboard and
+/// for every layer on quit, so bars and launchers can shut down cleanly.
+pub fn close_layer(s: State, layer: u64) needs { Hub } {
+    let idx = find_layer(s, layer)
+    if idx >= 0 {
+        let _ = Hub.layer_close(layer)
+        Hub.log(c"asked layer surface to close")
+    }
+}
+
+/// Ask every tracked layer surface to close, on quit.
+pub fn close_all_layers(s: State) needs { Hub } {
+    let i: u64 = 0
+    let n: u32 = 0
+    while i < MAX_LAYERS {
+        if s.layers[i].present != 0 {
+            let _ = Hub.layer_close(s.layers[i].handle)
+            n += 1
+        }
+        i += 1
+    }
+    if n > 0 {
+        Hub.log(c"asked layer surfaces to close")
+    }
+}
+
 /// Take the keyboard back from layer `layer` when it unmaps or is destroyed and
 /// hand it to the focused window again.
 fn release_layer_kb(mut s: State, layer: u64) needs { Hub } {
@@ -896,6 +926,7 @@ pub fn handle_key(mut s: State, sym: u32, mods: u32) -> i32 needs { Hub } {
     } else {
         if act == ACT_QUIT {
             Hub.log(c"quit binding pressed")
+            close_all_layers(s)
             Hub.terminate(s.hub)
         } else if act == ACT_SPAWN_TERMINAL {
             let pid = Hub.spawn(c"foot")
@@ -905,7 +936,10 @@ pub fn handle_key(mut s: State, sym: u32, mods: u32) -> i32 needs { Hub } {
                 Hub.log(c"could not spawn a terminal")
             }
         } else if act == ACT_CLOSE {
-            if s.focused != 0 {
+            if s.kb_layer != 0 {
+                // a launcher or prompt holds the keyboard: close it, not the window underneath
+                close_layer(s, s.kb_layer)
+            } else if s.focused != 0 {
                 let _ = Hub.view_close(s.focused)
                 Hub.log(c"asked the focused window to close")
             } else {
