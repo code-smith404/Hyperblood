@@ -8,8 +8,9 @@ wlroots compositor whose window-management policy lives in `.blood` files.
 ![HyperBlood's default desktop: three foot terminals tiled with crimson and grey focus borders, a dark red wallpaper and a slim top bar](artifacts/default-desktop.png)
 
 *Captured from the running compositor with `grim` (headless 1280×720): three foot terminals tiled in
-the default look, with waybar, `swaybg` and a themed foot as layer-shell / client add-ons. The bare
-compositor without a bar or wallpaper looks like `artifacts/headless-3-terminals.png`.*
+the default look — one running `fastfetch`, one listing the repository, one showing `git status`
+and `uname -sr` — with waybar and `swaybg` as layer-shell add-ons. The bare compositor without a
+bar or wallpaper looks like `artifacts/headless-3-terminals.png`.*
 
 | File | What it does |
 | --- | --- |
@@ -44,16 +45,17 @@ Out of the box hyprblood draws its own window frame, so the first launch already
 
 ## Screenshots
 
-All captures are real `grim` grabs from the running compositor on a headless 1280×720 output. The
-polished desktop shot uses layer-shell and client add-ons (waybar, `swaybg`, a themed foot); the
-bare-defaults shot is the compositor on its own.
+All captures are real `grim` grabs from the running compositor on a headless 1280×720 output, with
+plain `foot` shells started by the compositor's own `foot` command and driven with `wtype`. The
+desktop shot adds waybar (top layer) and `swaybg` (background layer); the bare-defaults shot is the
+compositor on its own.
 
 | | |
 | :--: | :--: |
-| ![Desktop: three tiled foot terminals, crimson focus border, slim top bar and dark red wallpaper](artifacts/default-desktop.png) | ![Bare defaults: three tiled themed terminals on a near-black backdrop, crimson and grey borders, no bar or wallpaper](artifacts/headless-3-terminals.png) |
-| **Desktop** — the default look with waybar, a wallpaper and themed foot | **Bare defaults** — backdrop, 10 px gaps, focus borders, no title bars |
+| ![Desktop: three tiled foot terminals showing fastfetch, ls and git status, crimson focus border, slim top bar and dark red wallpaper](artifacts/default-desktop.png) | ![Bare defaults: three tiled foot terminals on a near-black backdrop, crimson and grey borders, no bar or wallpaper](artifacts/headless-3-terminals.png) |
+| **Desktop** — the default look with waybar and a swaybg wallpaper: `fastfetch`, `ls`, `git status` / `uname -sr` | **Bare defaults** — backdrop, 10 px gaps, focus borders, no title bars |
 | ![Floating terminal with a crimson border over two tiled terminals](artifacts/floating-terminal.png) | ![wofi launcher on the overlay layer over the desktop, with "foot" typed in](artifacts/launcher.png) |
-| **Floating** — `SUPER+V`: the master terminal floats above the tiling | **Launcher** — wofi on the overlay layer over the desktop |
+| **Floating** — `SUPER+V`: the `fastfetch` terminal floats above the other two | **Launcher** — wofi on the overlay layer, filtered to the real `foot` desktop entries |
 
 Other captures in `artifacts/`:
 
@@ -337,9 +339,10 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   (no client-side title bar), the focused window is outlined in `#dc2626` and unfocused ones in
   `#2f2f35`; focus changes, float/unfloat, fullscreen (border hidden) and closing all keep the
   frames correct, and the near-black backdrop `#0a0a0d` shows in the gaps without a wallpaper.
-  Checked by inspecting the `grim` captures (`artifacts/default-desktop.png`,
-  `artifacts/headless-3-terminals.png`, `artifacts/floating-terminal.png`,
-  `artifacts/launcher.png`).
+  fastfetch run inside foot reports `WM hyprblood (Wayland)`, `Terminal foot 1.13.1` and
+  `Display 1280x720, 60 Hz`. Checked by inspecting the `grim` captures
+  (`artifacts/default-desktop.png`, `artifacts/headless-3-terminals.png`,
+  `artifacts/floating-terminal.png`, `artifacts/launcher.png`).
 - Daily-driver additions verified live on a headless output with a config file: custom
   `bind = SUPER, T, spawn ...`, `SUPER+Shift+T`, `SUPER+S/Shift+S` swap, `SUPER+V` float/unfloat,
   `SUPER+Shift+2` move-to-workspace, `gaps = 14`, `kb_layout`/`kb_repeat`, two `exec-once`

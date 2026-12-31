@@ -156,7 +156,7 @@ fn add_exec(mut c: Config, cmd: [u8]) -> bool {
     }
 }
 
-/// The built-in configuration: the default keymap and 6 px gaps.
+/// The built-in configuration: the default keymap and 10 px gaps.
 pub fn default_config() -> Config {
     let c = empty_config()
     // windows and session
