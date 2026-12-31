@@ -16,7 +16,7 @@ wlroots compositor whose window-management policy lives in `.blood` files.
 | `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
-| `tools/vpointer.c`, `tools/vlayer.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag) for grab tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab). |
+| `tools/vpointer.c`, `tools/vlayer.c`, `tools/vwin.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag) for grab tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab); `vwin` is a plain application window (xdg toplevel) whose left click opens an xdg popup on the window (presets `menu`, `flip`, `nograb`, `reposition`; `move` and `resize` ask the compositor to start an interactive move/resize, the way a client-side title bar does). |
 
 ## How the two halves talk
 
@@ -76,10 +76,13 @@ policy in Blood:
   takes it when it maps; an `on_demand` surface takes it on a plain click inside it. While a
   layer has the keyboard, SUPER bindings still work; clicking a window, or the layer
   unmapping/destroying, hands the keyboard back to the focused window.
-- **Popups (menus, tooltips)**: an `xdg_popup` handed to a layer surface through
-  `zwlr_layer_surface_v1.get_popup` (the way bars open menus) becomes a child of that
-  layer's scene node, positioned by wlroots at the positioner's geometry relative to the
-  layer surface — a menu anchored below a bar lands below the bar and moves with it. The
+- **Popups (menus, tooltips)**: an `xdg_popup` is a child of its parent's scene node —
+  either a layer surface (through `zwlr_layer_surface_v1.get_popup`, the way bars open
+  menus) or an application window (`xdg_surface.get_popup` with the window's
+  `xdg_surface` as parent, the way toolkits open menus, combos and tooltips). It is
+  positioned at the positioner's geometry relative to the parent's origin — a menu
+  anchored below a bar lands below the bar, a popup anchored at a window's click point
+  lands there — and moves with it. The
   bridge does not touch `wlr_xdg_surface_from_wlr_surface` on a non-xdg parent (wlroots
   asserts there); pointer hit-testing finds the popup surface and `hb_layer_at` walks a popup
   back up to its layer. Where a popup goes is decided in `popups.blood`: it mirrors the
@@ -95,10 +98,13 @@ policy in Blood:
   the new positioner, answers `repositioned` with the same token, then sends the new
   configure.
 - **Dismissal**: a press inside an open popup reaches the client; a press outside dismisses
-  it. If the client took an `xdg_popup.grab`, wlroots ends the grab, sends `popup_done` and
-  forwards the press as usual. If the client did **not** take a grab (menus and tooltips that
-  want to stay open while you interact elsewhere, or that forgot to grab), the compositor
-  itself sends `popup_done` and swallows that one press so the click only closes the menu.
+  it, and that dismissing click is not passed on to whatever is underneath (it closes the
+  menu, it does not also press the button or focus the window there). If the client took an
+  `xdg_popup.grab`, wlroots ends the grab and sends `popup_done`; the grab swallows the
+  press. If the client did **not** take a grab (menus and tooltips that want to stay open
+  while you interact elsewhere, or that forgot to grab), the compositor itself sends
+  `popup_done` and swallows that one press. This works the same for popups on windows and
+  popups on bars.
 - **Closed**: `SUPER+Q` while a layer holds the keyboard sends that layer the protocol's
   `closed` event (it closes the launcher/menu, not the window underneath), and on quit every
   layer surface is sent `closed` before the display is flushed and torn down, so bars and
@@ -115,6 +121,16 @@ Click the left mouse button on the `menu` button to open its popup
 (`./tools/gen/vpointer click none left 90 16`), click inside the popup for an item, click
 outside to dismiss it, and press `SUPER+Q` while the menu or a launcher holds the keyboard to
 send it `closed` (`wtype -M logo -k q -m logo`).
+
+Popups can also belong to windows rather than bars: `./tools/gen/vwin menu &` opens a plain
+window that fills the screen; a left click inside it opens a popup anchored at the click
+point (`./tools/gen/vpointer click none left 300 300`), clicking an item inside logs it and
+an outside click (on the bar, or on the window) dismisses the popup without clicking
+through. `vwin flip` asks for `flip_x|flip_y|slide_x|slide_y`: clicking near the window's
+bottom-right corner (`1100 650`) must flip the popup up and left, and dragging the window
+with SUPER+left-drag makes the open popup follow and slide back on-screen. `vwin nograb`
+opens the popup without a grab (an outside click on the window must still dismiss it), and
+`vwin reposition` moves the popup to window-local (400,100) when you click an item in it.
 
 Popup placements have their own presets: `./tools/gen/vlayer flip &` is a bottom-left bar
 whose menu asks to `flip_y|slide_y` and must appear above the bar (click `90 704`);
@@ -166,7 +182,7 @@ wtype -M logo -k j -m logo   # inject SUPER+J through the virtual keyboard
 ```
 
 To exercise the pointer grabs on a headless output, build the test clients once
-(`./tools/build.sh` → `tools/gen/vpointer` and `tools/gen/vlayer`) and drive the
+(`./tools/build.sh` → `tools/gen/vpointer`, `tools/gen/vlayer` and `tools/gen/vwin`) and drive the
 compositor with them:
 
 ```sh
@@ -249,6 +265,33 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     no-grab popup logs `dismissed popup on outside click` in the compositor and `popup
     done` in the client, and the client gets **no** button press for that click. `vlayer
     nograb` shows the same outside-click dismissal on the original top-bar menu preset.
+  - Window-parented popups, with `vwin` (an xdg toplevel, 1268×678 at (6,36) next to the
+    30px bar): `vwin menu` with a click at screen (1100,650) → window-local (1094,614) opens
+    a popup whose parent is the window's `xdg_surface`; with no constraints it logs `popup
+    configure at 1094,614 200x140` and `grim` shows it at (1100,650)–(1279,719), the raw
+    position, partially off-screen. Hovering at (1150,680) logs `pointer enter popup at
+    50,30`, the inside click logs `menu item clicked at 50,30`, and an outside click on the
+    bar logs `popup done` (the grab ends; the bar receives no press).
+  - `vwin flip` with a click at (1100,650) logs `popup configure at 895,475 200x140`;
+    `grim` shows it at (901,511)–(1100,650), flipped up and left from the click point
+    (`artifacts/popup-window-flip.png`). Clicking inside logs `menu item clicked at 99,49`.
+    Dragging the window 300px right with `vpointer drag logo left 300 300 600 300` moves the
+    open popup with it: the compositor re-places it as the window moves (`popup configure
+    at 887,475`, `849,475`, `812,475`, `774,475`) and `grim` shows the popup at
+    (1080,511)–(1279,650) against the window's new left edge at x=306
+    (`artifacts/popup-window-drag.png`).
+  - `vwin reposition` (no grab): click at (300,300) opens the popup at window-local
+    (294,264); clicking the item logs `menu item clicked at 100,50`, `requested reposition
+    token=13107`, `repositioned token=13107`, then `popup configure at 400,100 200x140`,
+    and `grim` shows it at (406,136)–(605,275). An outside click on the bar logs
+    `dismissed popup on outside click` and `popup done` with no press reaching the bar.
+  - `vwin nograb`: with the popup open at (300,300), a click on the **parent window** at
+    (900,500) logs `dismissed popup on outside click` and `popup done` in the client, and
+    the window gets no button event for that click (the next click at (1000,600) opens a
+    new popup there, confirming the press was consumed). Closing a window with `SUPER+Q`
+    while its grabbed popup is open logs `close requested` in the client and unmaps and
+    destroys the window cleanly in the compositor; a second `vwin` afterwards still gets its
+    popup opened and placed at the right spot.
   - Regression after the popup changes: `vlayer menu` with a grab still opens at 0,32,
     takes an inside click, and closes on an outside click; `SUPER+Q` with a layer keyboard
     still logs `closed by compositor`; `SUPER+Shift+Q` still sends `closed` to all layers

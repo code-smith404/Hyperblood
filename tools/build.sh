@@ -1,5 +1,6 @@
 #!/bin/sh
-# build.sh — build the test clients: vpointer (virtual pointer/keyboard) and vlayer (layer shell).
+# build.sh — build the test clients: vpointer (virtual pointer/keyboard), vlayer (layer shell)
+# and vwin (xdg toplevel with a popup).
 # Needs wayland-scanner, wayland-client and xkbcommon (dev packages). Run ./proto/gen.sh first.
 set -eu
 cd "$(dirname "$0")/.."
@@ -23,3 +24,7 @@ cc -O1 -Wall -Wextra tools/vlayer.c \
 	"$G/wlr-layer-shell-unstable-v1.c" "$G/xdg-shell-protocol.c" \
 	-I"$G" $(pkg-config --cflags --libs wayland-client) -o "$G/vlayer"
 echo "built $G/vlayer"
+# vwin — application window (xdg toplevel) test client with a popup
+cc -O1 -Wall -Wextra tools/vwin.c "$G/xdg-shell-protocol.c" \
+	-I"$G" $(pkg-config --cflags --libs wayland-client) -o "$G/vwin"
+echo "built $G/vwin"
