@@ -18,7 +18,7 @@ compositor without a bar or wallpaper looks like `artifacts/headless-3-terminals
 | `popups.blood` | Pure popup policy: positioner anchor/gravity geometry, flip/slide/resize constraints, the popup table helpers and the inside-popup hit test. No FFI. |
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`. |
-| `tests.blood` | 33 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
+| `tests.blood` | 43 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
 | `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
@@ -42,17 +42,25 @@ Out of the box hyprblood draws its own window frame, so the first launch already
 - **Gaps** — 10 px around and between tiled windows by default; `gaps = 0..64` in the config
   file changes it.
 
-All captures in `artifacts/` were grabbed from the running compositor with `grim` on the headless
-1280×720 output:
+## Screenshots
+
+All captures are real `grim` grabs from the running compositor on a headless 1280×720 output. The
+polished desktop shot uses layer-shell and client add-ons (waybar, `swaybg`, a themed foot); the
+bare-defaults shot is the compositor on its own.
+
+| | |
+| :--: | :--: |
+| ![Desktop: three tiled foot terminals, crimson focus border, slim top bar and dark red wallpaper](artifacts/default-desktop.png) | ![Bare defaults: three tiled themed terminals on a near-black backdrop, crimson and grey borders, no bar or wallpaper](artifacts/headless-3-terminals.png) |
+| **Desktop** — the default look with waybar, a wallpaper and themed foot | **Bare defaults** — backdrop, 10 px gaps, focus borders, no title bars |
+| ![Floating terminal with a crimson border over two tiled terminals](artifacts/floating-terminal.png) | ![wofi launcher on the overlay layer over the desktop, with "foot" typed in](artifacts/launcher.png) |
+| **Floating** — `SUPER+V`: the master terminal floats above the tiling | **Launcher** — wofi on the overlay layer over the desktop |
+
+Other captures in `artifacts/`:
 
 | File | Shows |
 | --- | --- |
-| `default-desktop.png` | three foot terminals in the default tiling with waybar, a swaybg wallpaper and a themed foot prompt |
-| `headless-3-terminals.png` | bare defaults: built-in backdrop, 10 px gaps and borders, no bar or wallpaper |
 | `headless-2-terminals.png` | master and one stacked window after the third closes |
-| `floating-terminal.png` | `SUPER+V`: the master terminal floating above the tiled windows, border included |
-| `launcher.png` | wofi on the overlay layer over the desktop |
-| `layers-*.png`, `popup-*.png`, `xwayland-*.png` | layer-shell, popup and XWayland captures from the test suite (taken before the default-look pass, with the then-default 6 px gap) |
+| `headless-workspace-2-empty.png` | an empty workspace: only the `#0a0a0d` backdrop |
 
 ## How the two halves talk
 
@@ -150,8 +158,6 @@ and windows on other workspaces are parked off-screen.
 `zwlr_layer_shell_v1` is implemented the way a full desktop needs it, with the placement
 policy in Blood:
 
-![Bars on the top and bottom layers shrink the tiling; a corner overlay and a navy wallpaper behind](artifacts/layers-bars.png)
-
 - **Stacking order** is four scene trees created by the bridge in back-to-front order:
   background → bottom → tiled/floating windows → top → overlay. A layer surface lives in the
   tree of its layer; a bar on `top` or `overlay` draws over windows, a wallpaper on
@@ -205,10 +211,6 @@ policy in Blood:
   layer surface is sent `closed` before the display is flushed and torn down, so bars and
   launchers exit cleanly. `vlayer` destroys its surface and exits on `closed`.
 
-![A bar menu: an xdg popup on the top layer below its bar button, with the wallpaper and tiled terminals behind](artifacts/layers-popup.png)
-
-![An exclusive-keyboard launcher on the overlay layer, centred over the tiled terminals](artifacts/layers-launcher.png)
-
 Try it headless: `swaybg -c '#1d3557' &` for a wallpaper, then
 `./tools/gen/vlayer bar &`, `./tools/gen/vlayer bottom &`, `./tools/gen/vlayer corner &`,
 `./tools/gen/vlayer launcher &`, `./tools/gen/vlayer prompt &` or `./tools/gen/vlayer menu &`.
@@ -234,12 +236,6 @@ asks to `slide_x|flip_y|slide_y` (click `1240 704`); `./tools/gen/vlayer reposit
 top bar whose non-grabbing menu moves to x=600 when you click an item inside it; and
 `./tools/gen/vlayer nograb &` is the top-bar menu without a grab, so an outside click must
 still dismiss it.
-
-![A bottom bar menu flipped above its bar after the bar's exclusive zone made it overflow](artifacts/popup-flip.png)
-
-![A right-edge menu slid left so it stays inside the output](artifacts/popup-slide.png)
-
-![A non-grabbing popup moved by xdg_popup.reposition from the left to x=600](artifacts/popup-reposition.png)
 
 ## XWayland (X11 apps)
 
@@ -300,7 +296,7 @@ Then, with the Blood toolchain on `PATH`:
 ```sh
 export BLOOD_CC=clang-16
 ./proto/gen.sh          # once; needs wayland-scanner + wayland-protocols
-blood test              # 21/21
+blood test              # 43/43
 blood check && blood lint
 blood build             # produces ./hyprblood
 ```
@@ -361,29 +357,24 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   the focused window and the next one takes focus, `SUPER+Shift+Q` quits the display loop
   cleanly.
 - `SUPER+F` toggles fullscreen live: the focused window covers the full 1280×720 output
-  without decorations (`artifacts/headless-fullscreen.png`) and toggling again restores
-  the tiling (`artifacts/headless-fullscreen-off.png`).
+  without decorations and toggling again restores the tiling.
 - Pointer grabs via `tools/gen/vpointer`: a plain click forwards to the client; `SUPER+left
-  drag` floats the master at +400,+200 and reflows the other window into the master tile
-  (`artifacts/headless-drag-move.png`); `SUPER+right drag` resizes the floating window from
-  the nearest corner in 200 px steps down to 957×508 at (406,406) and the tiled window
-  stays put on release (`artifacts/headless-drag-resize.png`).
-- The layer-shell, popup and XWayland captures below were taken before the default-look pass,
-  when the built-in gap was still 6 px; the coordinates describe those captures.
+  drag` floats the master at +400,+200 and reflows the other window into the master tile;
+  `SUPER+right drag` resizes the floating window from the nearest corner in 200 px steps
+  down to 957×508 at (406,406) and the tiled window stays put on release.
 - Layer shell live on headless, with `swaybg` and `tools/gen/vlayer`:
   - `swaybg -c '#1d3557'` maps on the background layer with exclusive zone -1: it fills the
-    whole output and shows through the gaps and around the windows
-    (`artifacts/layers-bars.png` has the navy wallpaper behind everything).
+    whole output and shows through the gaps and around the windows.
   - A top bar (top layer, top|left|right, exclusive 30, 1280×30) and a bottom bar
     (exclusive 40, 1280×40) shrink the usable area to y=30, h=650: both `foot` windows
     re-tile to (6,36) 757×638 and (769,36) 505×638, bottom edge at y=674, clear of the
-    bottom bar at y=680 (`artifacts/layers-bars.png`).
+    bottom bar at y=680.
   - A corner overlay (top|right, 120×80, margin 8, exclusive 0) lands at (1152,8) above the
-    top bar and the stack window without reserving space (`artifacts/layers-bars.png`).
+    top bar and the stack window without reserving space.
   - Killing the bars logs `layer surface unmapped` / `destroyed` and the windows reflow
     straight back to (6,6) 757×708 and (769,6) 505×708 — verified by a follow-up `grim`.
   - An exclusive-keyboard launcher (overlay, centred 400×300) gets `keyboard enter` on map
-    and receives the keys typed with `wtype` (`artifacts/layers-launcher.png`).
+    and receives the keys typed with `wtype`.
   - An on-demand prompt gets no keyboard on map; a plain click inside it gives it the
     keyboard and keys arrive; clicking a window underneath logs `keyboard leave` and the
     keyboard returns to the window. Killing a focused-keyboard layer also logs unmap and
@@ -392,30 +383,28 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     `xdg_popup` (200×140, created with `xdg_surface.get_popup(NULL, positioner)` and
     `zwlr_layer_surface_v1.get_popup`, with an `xdg_popup.grab`). The client logs
     `popup configure at 0,32 200x140` and `popup mapped 200x140`; `grim` shows the menu at
-    (0,32)–(200,172), below the button and above the tiled terminals
-    (`artifacts/layers-popup.png`). Moving the pointer into it logs
+    (0,32)–(200,172), below the button and above the tiled terminals. Moving the pointer into it logs
     `pointer enter popup at 100,68` (screen 100,100 minus the popup origin) and a click
     there logs `button ... on popup` and `menu item clicked at 100,68`; keys typed with
     `wtype` reach the client while the popup is open. Clicking a window outside the popup
     logs `pointer leave popup` and `popup done` and the popup disappears; the layer stays.
   - Popup constraints, with `vlayer flip` (180×32 bottom-left bar, popup 200×140 anchored
     bottom-left/bottom-right asking `flip_y|slide_y`): the client logs `popup configure at
-    0,-140 200x140`, and `grim` shows it at (0,548)–(200,688) above the bar
-    (`artifacts/popup-flip.png`). Clicking inside reaches the popup; starting
+    0,-140 200x140`, and `grim` shows it at (0,548)–(200,688) above the bar. Clicking inside reaches the popup; starting
     `vlayer bottom` (a full-width 40px exclusive bar) shrinks the usable area and the
     compositor re-places the popup with `popup configure at 0,-148 200x140`. An outside
     click on a window ends the grab with `popup done`.
   - Popup sliding, with `vlayer slide` (1280×32 bottom bar, button at x 1200–1280, popup
     220×140 asking `slide_x|flip_y|slide_y`): `popup configure at 1060,-140 220x140`;
-    `grim` shows it at (1060,548)–(1279,687), flush with the right edge above the bar
-    (`artifacts/popup-slide.png`). Inside clicks reach the popup; outside clicks send
+    `grim` shows it at (1060,548)–(1279,687), flush with the right edge above the bar.
+    Inside clicks reach the popup; outside clicks send
     `popup done`.
   - Client-driven reposition and non-grab dismissal, with `vlayer reposition` (1280×32 top
     bar, popup opened with no `xdg_popup.grab`): `popup configure at 0,32 200x140`, and a
     click inside it makes the client send `xdg_popup.reposition` (token 0x2222). The
     compositor logs `popup repositioned`; the client logs `repositioned token=8738`
     **before** `popup configure at 600,32 200x140`, and `grim` shows the popup at
-    (600,32)–(799,171) (`artifacts/popup-reposition.png`). Clicking the bar outside the
+    (600,32)–(799,171). Clicking the bar outside the
     no-grab popup logs `dismissed popup on outside click` in the compositor and `popup
     done` in the client, and the client gets **no** button press for that click. `vlayer
     nograb` shows the same outside-click dismissal on the original top-bar menu preset.
@@ -427,13 +416,12 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     50,30`, the inside click logs `menu item clicked at 50,30`, and an outside click on the
     bar logs `popup done` (the grab ends; the bar receives no press).
   - `vwin flip` with a click at (1100,650) logs `popup configure at 895,475 200x140`;
-    `grim` shows it at (901,511)–(1100,650), flipped up and left from the click point
-    (`artifacts/popup-window-flip.png`). Clicking inside logs `menu item clicked at 99,49`.
+    `grim` shows it at (901,511)–(1100,650), flipped up and left from the click point.
+    Clicking inside logs `menu item clicked at 99,49`.
     Dragging the window 300px right with `vpointer drag logo left 300 300 600 300` moves the
     open popup with it: the compositor re-places it as the window moves (`popup configure
     at 887,475`, `849,475`, `812,475`, `774,475`) and `grim` shows the popup at
-    (1080,511)–(1279,650) against the window's new left edge at x=306
-    (`artifacts/popup-window-drag.png`).
+    (1080,511)–(1279,650) against the window's new left edge at x=306.
   - `vwin reposition` (no grab): click at (300,300) opens the popup at window-local
     (294,264); clicking the item logs `menu item clicked at 100,50`, `requested reposition
     token=13107`, `repositioned token=13107`, then `popup configure at 400,100 200x140`,
@@ -478,7 +466,7 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     `SUPER+2` hides it (wallpaper only) and `SUPER+1` brings it back. An override-redirect
     Xlib test window (240x140, mapped at root 400,250) renders at exactly
     (400,250)–(639,389) above the fullscreen window, and a click at (500,320) arrives in
-    the client as `button pressed at 100,70`. Artifact: `artifacts/xwayland-moved.png`.
+    the client as `button pressed at 100,70`.
   - Client-requested maximize, with `vwin maximize` (a left click toggles
     `xdg_toplevel.set_maximized` / `unset_maximized`): the first click logs `requested
     maximize` and `client maximized a window`, the client is configured to 1280x690 (the
@@ -491,7 +479,7 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     a titlebar maximize button. With the 30px bar and the window tiled at (6,36)–(1273,713),
     the first click logs `requested maximize`, the compositor logs `client maximized a
     window`, the client is configured to 1280x690 at (0,30) and `grim` shows it at
-    (0,30)–(1279,719) (artifact `artifacts/xwayland-maximized.png`); `xprop` on the X window
+    (0,30)–(1279,719); `xprop` on the X window
     while maximized reports `_NET_WM_STATE(ATOM) = _NET_WM_STATE_MAXIMIZED_VERT,
     _NET_WM_STATE_MAXIMIZED_HORZ, _NET_WM_STATE_FOCUSED`. The second click logs `requested
     unmaximize` and `client unmaximized a window`, the client is configured back to
