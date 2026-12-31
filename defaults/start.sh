@@ -18,5 +18,12 @@ if command -v swaybg >/dev/null 2>&1; then
 fi
 
 if command -v waybar >/dev/null 2>&1; then
-    waybar -c "$dir/waybar/config.jsonc" -s "$dir/waybar/style.css" &
+    # waybar needs a session bus for its modules. A bare TTY, a container or a CI
+    # runner has none, and without one waybar draws an empty bar, so give it its
+    # own bus when the session does not already provide one.
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+        dbus-run-session -- waybar -c "$dir/waybar/config.jsonc" -s "$dir/waybar/style.css" &
+    else
+        waybar -c "$dir/waybar/config.jsonc" -s "$dir/waybar/style.css" &
+    fi
 fi

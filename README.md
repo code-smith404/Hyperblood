@@ -390,21 +390,41 @@ curl -fsSL https://raw.githubusercontent.com/code-smith404/Hyperblood/main/insta
 Prefer to do it by hand? Dependencies (Debian/Ubuntu):
 
 ```sh
-sudo apt-get install -y clang-16 libwlroots-dev libwayland-dev libxkbcommon-dev \
-    wayland-protocols libdrm-dev libpixman-1-dev liblua5.4-dev
-# optional, used by the default look: swaybg waybar wofi foot
+# any clang works; clang-16 is only the name the toolchain used to assume
+sudo apt-get install -y clang libwayland-dev libxkbcommon-dev \
+    wayland-protocols libdrm-dev libpixman-1-dev liblua5.4-dev meson ninja-build
+# only Debian 12 / Ubuntu 22.04 still package a 0.15 wlroots; elsewhere the
+# installer builds 0.15.1 for you and needs these too
+sudo apt-get install -y libwlroots-dev
+sudo apt-get install -y cmake xwayland libxcb1-dev libxcb-composite0-dev \
+    libxcb-res0-dev libxcb-xfixes0-dev libxcb-dri3-dev libxcb-present-dev \
+    libxcb-render-util0-dev libgbm-dev libegl-dev libgles-dev libudev-dev \
+    libseat-dev libinput-dev libx11-dev libx11-xcb-dev libxcursor-dev
+# optional, used by the default look: swaybg waybar wofi foot dbus-x11
 # optional, for the captures and tests: grim wtype wayland-utils xwayland x11-apps x11-utils
 ```
 
 Then, with the Blood toolchain on `PATH`:
 
 ```sh
-export BLOOD_CC=clang-16
+export BLOOD_CC=clang
 ./proto/gen.sh          # once; needs wayland-scanner + wayland-protocols
 blood test              # 43/43
 blood check && blood lint
 blood build             # produces ./hyprblood
 ```
+
+`blood test` builds its own runner and does not inherit `LD_LIBRARY_PATH`, so when
+wlroots was built into the bundle (`~/.local/opt/hyperblood/wlroots/lib`) register that
+directory with the loader before running the suite:
+
+```sh
+echo "$HOME/.local/opt/hyperblood/wlroots/lib" | sudo tee /etc/ld.so.conf.d/hyperblood.conf
+sudo ldconfig
+```
+
+Without it every case fails with `libwlroots.so.10: cannot open shared object file`, which
+looks like 43 broken tests but is only the loader.
 
 `blood-lint.json` allows `large_copy_struct` for the 80-byte `LayerSlot` table (32 fixed
 slots, copied by value, which keeps the layer table code simple).
