@@ -164,10 +164,11 @@ install_deps() {
         # Everything here is needed to build wlroots 0.15.1 with XWayland and the
         # X11 (windowed) backend: libxcb carries the xcb-* headers/.pc files,
         # xcb-util-* the extra ones, xorg-xwayland provides Xwayland.
+        # (Arch calls the libseat package "seatd"; systemd-libs carries libudev.)
         as_root pacman -Sy --needed --noconfirm clang gcc make \
             wayland wayland-protocols libxkbcommon libdrm pixman lua54 \
             pkgconf git curl tar meson ninja \
-            mesa libglvnd libinput libseat systemd-libs hwdata \
+            mesa libglvnd libinput seatd systemd-libs hwdata \
             libxcb xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
             libx11 xorg-xwayland
         if [ "$SKIP_OPTIONAL" -eq 0 ]; then

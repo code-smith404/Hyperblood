@@ -373,8 +373,9 @@ curl -fsSL https://raw.githubusercontent.com/code-smith404/Hyperblood/main/insta
   manual builds). `--build-wlroots` forces it.
 - Package managers: `apt-get` on Debian/Ubuntu (tested on Debian 12) and `pacman` on Arch
   (`clang gcc make wayland wayland-protocols libxkbcommon libdrm pixman lua54 pkgconf git curl
-  tar meson ninja mesa libglvnd libinput libseat systemd-libs hwdata libxcb xcb-util-wm
-  xcb-util-renderutil xcb-util-image xcb-util-keysyms libx11 xorg-xwayland`),
+  tar meson ninja mesa libglvnd libinput seatd systemd-libs hwdata libxcb xcb-util-wm
+  xcb-util-renderutil xcb-util-image xcb-util-keysyms libx11 xorg-xwayland`; Arch calls the
+  libseat package `seatd`),
   plus `dnf` on Fedora (best-effort; Fedora's Lua is `lua-devel`, check that `lua5.4.pc` exists
   if the Blood link step fails). Only the Debian and bundled-wlroots paths were run when this
   was written; the Arch/Fedora package lists come from their package indexes, not a live run.
@@ -412,7 +413,7 @@ On Arch (and other distros with wlroots newer than 0.15) the packages are:
 
 ```sh
 sudo pacman -S --needed clang gcc make wayland wayland-protocols libxkbcommon libdrm \
-    pixman lua54 pkgconf git curl tar meson ninja mesa libglvnd libinput libseat \
+    pixman lua54 pkgconf git curl tar meson ninja mesa libglvnd libinput seatd \
     systemd-libs libxcb xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
     libx11 xorg-xwayland hwdata
 # optional default-look tools: swaybg waybar wofi foot
