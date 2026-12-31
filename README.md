@@ -19,7 +19,7 @@ config file that starts no bar or wallpaper the compositor looks like
 | `layers.blood` | Pure layer-shell policy: anchors, margins, exclusive zones, strut maths and where a bar, panel, launcher or wallpaper goes (`layer_box`). No FFI. |
 | `popups.blood` | Pure popup policy: positioner anchor/gravity geometry, flip/slide/resize constraints, the popup table helpers and the inside-popup hit test. No FFI. |
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
-| `install.sh` | Quick installer for the online one-liner: system dependencies, Blood toolchain if missing, wlroots 0.15.1 built into the bundle when the system has none (Arch, Fedora, rolling distros), clone, protocol headers, `blood build`, then `~/.local/opt/hyperblood/` (binary + `defaults/`, plus `wlroots/` when bundled) and a `bin/hyprblood` symlink or loader wrapper. POSIX `sh`, flags `--prefix`, `--ref`, `--no-deps`, `--no-optional`, `--build-wlroots`. |
+| `install.sh` | Quick installer for the online one-liner: system dependencies, Blood toolchain if missing, wlroots 0.15.1 built into the bundle when the system has none (Arch, Fedora, rolling distros), clone, protocol headers, `blood build`, then `~/.local/opt/hyperblood/` (binary + `defaults/`, plus `wlroots/` with a `cc` compiler wrapper when bundled) and a `bin/hyprblood` symlink or loader wrapper. POSIX `sh`, flags `--prefix`, `--ref`, `--no-deps`, `--no-optional`, `--build-wlroots`. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`, which loads the config, starts `exec-once`, and launches the default look (`defaults/start.sh` next to the binary) when no config file exists. |
 | `tests.blood` | 43 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
 | `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), `wofi.sh` + `wofi/config` + `wofi/style.css` (the launcher in the same theme, used by the default `SUPER+D` unless you have your own `~/.config/wofi`), a complete commented `config.lua`, and optional terminal themes — `foot/foot.ini`, `fastfetch/config.jsonc` — to copy into `~/.config`. |
@@ -364,12 +364,17 @@ curl -fsSL https://raw.githubusercontent.com/code-smith404/Hyperblood/main/insta
   called just `wlroots`), so the installer builds wlroots `0.15.1` from source into
   `~/.local/opt/hyperblood/wlroots` and `~/.local/bin/hyprblood` becomes a small wrapper that
   runs the compositor with `LD_LIBRARY_PATH` pointing at it. Blood links libraries by bare
-  name (`-lwlroots`), so the build uses `CPATH`/`LIBRARY_PATH` instead of pkg-config. This is
-  the path the one-liner takes on Arch; it adds about a minute and needs `meson`, `ninja`, and
-  the wlroots build headers (listed below for manual builds). `--build-wlroots` forces it.
+  name (`-lwlroots`) and strips `CPATH` from the compiler's environment, so the installer
+  leaves a compiler wrapper at `<prefix>/opt/hyperblood/wlroots/cc` and builds with
+  `BLOOD_CC` set to it. wlroots is configured with `-Dxwayland=enabled` so a missing Xwayland
+  or xcb header fails the configure step with a clear message instead of silently producing a
+  wlroots without XWayland. This is the path the one-liner takes on Arch; it adds about a
+  minute and needs `meson`, `ninja`, Xwayland and the wlroots build headers (listed below for
+  manual builds). `--build-wlroots` forces it.
 - Package managers: `apt-get` on Debian/Ubuntu (tested on Debian 12) and `pacman` on Arch
   (`clang gcc make wayland wayland-protocols libxkbcommon libdrm pixman lua54 pkgconf git curl
-  tar meson ninja`, then mesa/EGL, libinput, libseat, xcb and Xwayland headers best-effort),
+  tar meson ninja mesa libglvnd libinput libseat systemd-libs hwdata libxcb xcb-util-wm
+  xcb-util-renderutil xcb-util-image xcb-util-keysyms libx11 xorg-xwayland`),
   plus `dnf` on Fedora (best-effort; Fedora's Lua is `lua-devel`, check that `lua5.4.pc` exists
   if the Blood link step fails). Only the Debian and bundled-wlroots paths were run when this
   was written; the Arch/Fedora package lists come from their package indexes, not a live run.
@@ -413,21 +418,67 @@ sudo pacman -S --needed clang gcc make wayland wayland-protocols libxkbcommon li
 # optional default-look tools: swaybg waybar wofi foot
 ```
 
-Arch has no wlroots 0.15 package, so build 0.15.1 into a private prefix and point the
-compiler and loader at it. Blood links libraries by bare name (no pkg-config), so headers come
-from `CPATH` and the link/runtime lookup from `LIBRARY_PATH`/`LD_LIBRARY_PATH`:
+Arch has no wlroots 0.15 package, so build 0.15.1 into a private prefix. Keep
+`-Dxwayland=enabled`: with the default `auto` wlroots silently drops
+XWayland support when `Xwayland` or an xcb header is missing, and the HyprBlood build then fails
+on `wlr/xwayland.h`. Blood links libraries by bare name (no pkg-config) and strips `CPATH`
+from the compiler's environment, so pass the bundled headers through a tiny compiler wrapper
+(`BLOOD_CC`) and the loader path at run time:
 
 ```sh
+sudo pacman -S --needed xwayland   # plus the packages above
 curl -fsSL https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.15.1/wlroots-0.15.1.tar.gz | tar xz
 cd wlroots-0.15.1
-meson setup build --prefix="$HOME/.local" --libdir=lib --buildtype=release -Dexamples=false -Dwerror=false
+meson setup build --prefix="$HOME/.local" --libdir=lib --buildtype=release \
+    -Dexamples=false -Dwerror=false -Dxwayland=enabled
 ninja -C build install
 cd ..
-export CPATH="$HOME/.local/include" LIBRARY_PATH="$HOME/.local/lib" LD_LIBRARY_PATH="$HOME/.local/lib"
-export BLOOD_CC=clang
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/wlroots-cc" <<'EOF'
+#!/bin/sh
+CPATH="$HOME/.local/include${CPATH:+:$CPATH}"
+LIBRARY_PATH="$HOME/.local/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export CPATH LIBRARY_PATH
+exec clang "$@"
+EOF
+chmod +x "$HOME/.local/bin/wlroots-cc"
+export BLOOD_CC="$HOME/.local/bin/wlroots-cc"
 ./proto/gen.sh && blood build
-./hyprblood
+LD_LIBRARY_PATH="$HOME/.local/lib" ./hyprblood
 ```
+
+On Debian/Ubuntu, `--build-wlroots` with the installer installs the extra build packages itself
+(`xwayland`, `meson`, `ninja-build`, `libxcb-*-dev`, `libgbm-dev`, `libegl-dev`, `libgles-dev`,
+`libudev-dev`, `libseat-dev`, `libinput-dev`, `libx11-dev`); without root, install those by
+hand and pass `--no-deps`. When the installer builds wlroots itself it leaves the wrapper at
+`~/.local/opt/hyperblood/wlroots/cc`, so a manual rebuild later is
+`BLOOD_CC=~/.local/opt/hyperblood/wlroots/cc blood build` and the installed launcher sets
+`LD_LIBRARY_PATH`.
+
+### Try it in a window (nested on your current desktop)
+
+You do not have to log out to try it. wlroots 0.15 has an X11 backend that opens the
+compositor as an ordinary resizable window on your current session (start it from a terminal
+inside your desktop). It needs XWayland — most Wayland desktops set `DISPLAY`; if
+`echo $DISPLAY` is empty, start `Xwayland :1 &` and use `DISPLAY=:1`:
+
+```sh
+WLR_BACKENDS=x11 hyprblood
+# or, from a checkout: WLR_BACKENDS=x11 ./hyprblood
+```
+
+- A 1024×768 window opens with the full default look (bar, wallpaper, tiled windows) and
+  resizes with the window. `WLR_X11_OUTPUTS=1` is the default; `WLR_RENDERER=pixman` forces the
+  software renderer if EGL/DRI3 misbehaves.
+- Click the window to give it keyboard focus, then use the normal bindings (`SUPER+Return`,
+  `SUPER+Q`, `SUPER+1..9`, …). Your host desktop keeps its own shortcuts, so some `SUPER`
+  combinations may be taken by the host before HyperBlood sees them.
+- This exercises layout, focus, workspaces, layer-shell (bar/wallpaper) and clients; it does
+  not exercise DRM/KMS or libinput (real monitors, touchpad, lid), so use a TTY session on
+  real hardware for those.
+- The installer checks the wlroots `config.h` it built and warns if the X11 backend was left
+  out (it needs the xcb/dri3/present/shm/xfixes headers listed above). `hyprblood` without
+  `WLR_BACKENDS` still uses the real DRM + libinput backends.
 
 Run on real hardware (DRM + libinput) simply as `./hyprblood`. To try it without a GPU
 or seat, as in the screenshots:
@@ -456,6 +507,13 @@ moves in small steps and releases. The client has to send modifier state itself 
 wlroots 0.15's virtual keyboard does not update xkb state from key events.
 
 ## What was verified
+
+- Nested window mode (`WLR_BACKENDS=x11`) on Debian 12 under `Xvfb`: the installed bundle with
+  its bundled wlroots 0.15.1 (XWayland + X11 backend enabled) opened a 1024×768 window showing
+  the default bar, wallpaper and a tiled `foot` with the crimson focus border; `SUPER+D` opened
+  the bundled wofi theme inside it, and a `grim` capture from the nested compositor matched the
+  window content. Not verified: windowed mode on a real Wayland desktop's XWayland (no DRM, no
+  host shortcut interaction here) or real hardware.
 
 - `blood test` 43/43, `blood check` ok, `blood lint` 0 findings.
 - Default look, headless 1280×720 with real `foot` clients: foot reports `using SSD decorations`

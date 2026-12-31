@@ -161,14 +161,15 @@ install_deps() {
         # Arch's official repos have no wlroots 0.15 (and no package called just
         # "wlroots" on every mirror), so wlroots 0.15.1 is built into the bundle;
         # these are the packages that build needs. lua54 provides lua5.4.
+        # Everything here is needed to build wlroots 0.15.1 with XWayland and the
+        # X11 (windowed) backend: libxcb carries the xcb-* headers/.pc files,
+        # xcb-util-* the extra ones, xorg-xwayland provides Xwayland.
         as_root pacman -Sy --needed --noconfirm clang gcc make \
             wayland wayland-protocols libxkbcommon libdrm pixman lua54 \
-            pkgconf git curl tar meson ninja
-        as_root pacman -S --needed --noconfirm \
-            mesa libglvnd libinput libseat systemd-libs libxcb \
-            xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
-            libx11 xorg-xwayland hwdata ||
-            say "some wlroots build packages from Arch were not available; the build will say which one is missing"
+            pkgconf git curl tar meson ninja \
+            mesa libglvnd libinput libseat systemd-libs hwdata \
+            libxcb xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
+            libx11 xorg-xwayland
         if [ "$SKIP_OPTIONAL" -eq 0 ]; then
             as_root pacman -S --needed --noconfirm swaybg waybar wofi foot ||
                 say "optional tools (swaybg waybar wofi foot) were not all available; continuing without them"
@@ -190,6 +191,29 @@ install_blood() {
     command -v blood >/dev/null 2>&1 || die "Blood was installed but blood is not on PATH; add ~/.blood/bin to PATH and re-run"
 }
 
+# Packages needed only when wlroots 0.15.1 is built from source here: Xwayland
+# and the xcb/EGL/input headers wlroots and its XWayland + X11 backends use.
+install_wlroots_deps() {
+    if command -v apt-get >/dev/null 2>&1; then
+        say "installing packages needed to build wlroots $WLR_VERSION"
+        as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            meson ninja-build xwayland libxcb1-dev libxcb-composite0-dev \
+            libxcb-icccm4-dev libxcb-res0-dev libxcb-xfixes0-dev libxcb-dri3-dev \
+            libxcb-present-dev libxcb-shm0-dev libxcb-render0-dev \
+            libxcb-render-util0-dev libxcb-xinput-dev libxcb-xkb-dev \
+            libgbm-dev libegl-dev libgles-dev libudev-dev libseat-dev \
+            libinput-dev libx11-dev libx11-xcb-dev libxcursor-dev
+    elif command -v dnf >/dev/null 2>&1; then
+        say "installing packages needed to build wlroots $WLR_VERSION"
+        as_root dnf install -y meson ninja-build xorg-x11-server-Xwayland \
+            libxcb-devel xcb-util-wm-devel xcb-util-renderutil-devel \
+            xcb-util-image-devel xcb-util-keysyms-devel libX11-devel \
+            mesa-libgbm-devel mesa-libEGL-devel mesa-libGLES-devel \
+            libudev-devel libseat-devel libinput-devel libXcursor-devel ||
+            say "some wlroots build packages were not available; the build will say which one is missing"
+    fi
+}
+
 # Sets WLR_BUNDLED=1 and CPATH/LIBRARY_PATH when wlroots 0.15.1 is built into
 # $DEST/wlroots; otherwise uses the system's wlroots 0.15 package.
 ensure_wlroots() {
@@ -208,10 +232,16 @@ ensure_wlroots() {
         return
     fi
 
+    if [ "$SKIP_DEPS" -eq 0 ]; then
+        install_wlroots_deps
+    fi
+
     command -v curl >/dev/null 2>&1 || die "curl is needed to download wlroots $WLR_VERSION"
     command -v tar >/dev/null 2>&1 || die "tar is needed to unpack wlroots $WLR_VERSION"
     command -v meson >/dev/null 2>&1 || die "meson is needed to build wlroots $WLR_VERSION (e.g. apt-get install meson ninja-build, pacman -S meson ninja)"
     command -v ninja >/dev/null 2>&1 || die "ninja is needed to build wlroots $WLR_VERSION (e.g. apt-get install ninja-build, pacman -S ninja)"
+    command -v Xwayland >/dev/null 2>&1 ||
+        say "warning: Xwayland is not on PATH; wlroots needs it (package xwayland / xorg-xwayland) and the configure step will fail without it"
 
     wdir="$CLEANUP/wlroots"
     wlog="$wdir/build.log"
@@ -223,11 +253,14 @@ ensure_wlroots() {
 
     say "building wlroots $WLR_VERSION into $DEST/wlroots (about a minute)"
     rm -rf "$DEST/wlroots"
+    # -Dxwayland=enabled matters: with the default "auto" wlroots quietly skips
+    # XWayland support when Xwayland or an xcb header is missing, and then the
+    # HyprBlood build fails with a missing wlr/xwayland.h instead.
     if ! meson setup "$wdir/build" "$wdir/src/wlroots-$WLR_VERSION" \
         --prefix="$DEST/wlroots" --libdir=lib --buildtype=release \
-        -Dexamples=false -Dwerror=false >"$wlog" 2>&1; then
+        -Dexamples=false -Dwerror=false -Dxwayland=enabled >"$wlog" 2>&1; then
         tail -n 25 "$wlog" >&2 || true
-        die "wlroots $WLR_VERSION could not be configured — a build dependency is missing (wayland-protocols, libdrm, mesa/EGL, libxkbcommon, libudev, libinput, libseat, libxcb and xcb-util-*; see README)"
+        die "wlroots $WLR_VERSION could not be configured — Xwayland and the xcb/EGL/input headers are needed (xwayland, libxcb-{composite,icccm,res,xfixes,dri3,present,shm,render,render-util,xinput}-dev, libgbm/egl/gles, libudev, libseat, libinput, wayland-protocols; see README)"
     fi
     jobs=$(nproc 2>/dev/null || echo 2)
     if ! ninja -C "$wdir/build" -j"$jobs" >>"$wlog" 2>&1 || ! ninja -C "$wdir/build" install >>"$wlog" 2>&1; then
@@ -235,6 +268,12 @@ ensure_wlroots() {
         die "wlroots $WLR_VERSION failed to build"
     fi
     [ -f "$DEST/wlroots/lib/libwlroots.so" ] || die "wlroots install did not produce $DEST/wlroots/lib/libwlroots.so"
+    if ! grep -q 'WLR_HAS_XWAYLAND 1' "$DEST/wlroots/include/wlr/config.h" || [ ! -f "$DEST/wlroots/include/wlr/xwayland.h" ]; then
+        die "wlroots $WLR_VERSION was built without XWayland support; HyprBlood cannot build against it. Install Xwayland and the xcb development packages (see README) and re-run."
+    fi
+    if grep -q 'WLR_HAS_X11_BACKEND 0' "$DEST/wlroots/include/wlr/config.h"; then
+        say "note: wlroots was built without its X11 (windowed) backend; only real DRM sessions and the headless backend are available"
+    fi
     say "wlroots $WLR_VERSION installed in $DEST/wlroots"
     WLR_BUNDLED=1
     CPATH="$DEST/wlroots/include${CPATH:+:$CPATH}"
@@ -262,6 +301,27 @@ fi
 export BLOOD_CC
 
 ensure_wlroots
+
+if [ "$WLR_BUNDLED" -eq 1 ]; then
+    # Blood drops CPATH from the compiler's environment (LIBRARY_PATH survives),
+    # so hand the bundled wlroots headers to clang through a tiny wrapper and
+    # point Blood at it. The wrapper stays in the bundle for manual rebuilds:
+    #   BLOOD_CC=<prefix>/opt/hyperblood/wlroots/cc blood build
+    real_cc=$(command -v "$BLOOD_CC" 2>/dev/null || true)
+    [ -n "$real_cc" ] || die "could not resolve the compiler '$BLOOD_CC' to a path"
+    cat >"$DEST/wlroots/cc" <<EOF
+#!/bin/sh
+# Blood compiler wrapper: compiles against the bundled wlroots $WLR_VERSION and
+# links its libraries. Installed by HyperBlood's install.sh.
+CPATH="$DEST/wlroots/include\${CPATH:+:\$CPATH}"
+LIBRARY_PATH="$DEST/wlroots/lib\${LIBRARY_PATH:+:\$LIBRARY_PATH}"
+export CPATH LIBRARY_PATH
+exec "$real_cc" "\$@"
+EOF
+    chmod 755 "$DEST/wlroots/cc"
+    BLOOD_CC="$DEST/wlroots/cc"
+    export BLOOD_CC
+fi
 
 # Running from a checkout? Build that. Piped to sh? $0 is the shell, not a file.
 script_dir=""
