@@ -2,13 +2,13 @@
 //
 // Layout is a master-stack: window 0 is the master on the left (3/5 of the
 // usable width, full height); windows 1..n-1 are stacked in a column on the
-// right. The configured `gaps` (6 px by default) separate windows from each
+// right. The configured `gaps` (10 px by default) separate windows from each
 // other and from the screen edge.
 
 // Space between tiled windows and around the screen edge, in layout pixels.
 namespace hyprblood
 
-pub const GAP: i64 = 6
+pub const GAP: i64 = 10
 
 @repr(C) @derive(Copy)
 pub struct Geo {

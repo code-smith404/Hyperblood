@@ -33,6 +33,7 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_screencopy_v1.h>
+#include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_virtual_pointer_v1.h>
@@ -120,6 +121,7 @@ struct hb_hub {
 	struct wlr_scene *scene;
 	struct wlr_scene_tree *layer_trees[4]; /* background, bottom, top, overlay */
 	struct wlr_scene_tree *window_tree;    /* views sit between bottom and top layers */
+	struct wlr_scene_rect *bg;             /* built-in backdrop behind the background layer */
 	struct wlr_output_layout *layout;
 	struct wlr_xdg_shell *xdg_shell;
 	struct wlr_compositor *compositor;
@@ -147,7 +149,10 @@ struct hb_view {
 	struct wlr_xwayland_surface *x11;   /* set for X11 windows, NULL for xdg */
 	struct wl_surface *x11_surface;     /* wl_surface our scene node was made for */
 	struct wlr_scene_node *node;
+	struct wlr_scene_tree *deco;        /* focus border, drawn just under the surface */
+	struct wlr_scene_rect *border;
 	int32_t x, y, w, h;                 /* box Blood asked for (X11 configure) */
+	int mapped, fullscreen;             /* fullscreen windows draw no border */
 	struct wl_listener map, unmap, destroy, request_move, request_resize;
 	struct wl_listener request_configure; /* X11 only */
 	struct wl_listener request_maximize;  /* xdg only */
@@ -220,6 +225,17 @@ static void hb_popup_attach(struct hb_hub *hub, struct wlr_xdg_surface *xs,
 	struct wlr_scene_node *parent_node, uint32_t parent_kind, uint64_t parent);
 static inline void *as(uint64_t v) { return (void *)(uintptr_t)v; }
 
+/* ── default look ──────────────────────────────────────────────────────── */
+
+/* The built-in look: a near-black backdrop, a 2 px crimson border around the
+ * focused window and a quiet grey one around the others. Hyprblood draws no
+ * title bars, so clients are told to use server-side decorations and keep
+ * their own mismatched ones off the screen (xdg-decoration). */
+#define HB_BORDER 2
+static const float HB_BG_COLOR[4] = { 0.039f, 0.039f, 0.051f, 1.0f };      /* #0a0a0d */
+static const float HB_BORDER_FOCUS[4] = { 0.863f, 0.149f, 0.149f, 1.0f };   /* #dc2626 */
+static const float HB_BORDER_IDLE[4] = { 0.184f, 0.184f, 0.208f, 1.0f };    /* #2f2f35 */
+
 /* ── views ─────────────────────────────────────────────────────────────── */
 
 /* the wl_surface a view is drawn through, whichever protocol created it */
@@ -227,6 +243,35 @@ static struct wl_surface *view_surface(struct hb_view *v) {
 	if (v->xdg) return v->xdg->surface;
 	if (v->x11) return v->x11->surface;
 	return NULL;
+}
+
+/* One outer rectangle per view: bigger than the window by the border width and
+ * drawn underneath it, so only the rim shows. It follows every position and
+ * size change, hides while the view is unmapped, parked or fullscreen, and
+ * takes the focus colour while the view is the focused one. */
+static void view_deco_sync(struct hb_view *v) {
+	if (!v->deco || !v->border) return;
+	int on = v->mapped && !v->fullscreen && v->w > 0 && v->h > 0;
+	wlr_scene_node_set_enabled(&v->deco->node, on);
+	if (!on) return;
+	wlr_scene_rect_set_size(v->border, v->w + 2 * HB_BORDER, v->h + 2 * HB_BORDER);
+	wlr_scene_node_set_position(&v->deco->node, v->x - HB_BORDER, v->y - HB_BORDER);
+	wlr_scene_rect_set_color(v->border,
+		v->hub->focused == v ? HB_BORDER_FOCUS : HB_BORDER_IDLE);
+}
+
+/* the border tree is created before the surface node, so the window draws on
+ * top of it; focus raises both, border first */
+static void view_deco_create(struct hb_view *v) {
+	v->deco = wlr_scene_tree_create(&v->hub->window_tree->node);
+	if (!v->deco) return;
+	v->border = wlr_scene_rect_create(&v->deco->node, 1, 1, HB_BORDER_IDLE);
+	if (!v->border) {
+		wlr_scene_node_destroy(&v->deco->node);
+		v->deco = NULL;
+		return;
+	}
+	wlr_scene_node_set_enabled(&v->deco->node, false);
 }
 
 /* X11 windows learn their box through ConfigureNotify; xdg through set_size */
@@ -243,6 +288,7 @@ static void x11_configure(struct hb_view *v) {
 static void view_map(struct wl_listener *l, void *data) {
 	(void)data;
 	struct hb_view *v = wl_container_of(l, v, map);
+	v->mapped = 1;
 	if (v->x11 && v->x11->surface && v->x11->surface != v->x11_surface) {
 		/* the wl_surface of an X11 window only exists once it maps; the old node
 		 * (if any) was destroyed together with its surface */
@@ -261,12 +307,15 @@ static void view_map(struct wl_listener *l, void *data) {
 			v->hub->blood) hb_blood_request_maximize(v->hub->blood, up(v), 1);
 	if (v->x11 && v->x11->maximized_vert && v->x11->maximized_horz &&
 			v->hub->blood) hb_blood_request_maximize(v->hub->blood, up(v), 1);
+	view_deco_sync(v);
 }
 
 static void view_unmap(struct wl_listener *l, void *data) {
 	(void)data;
 	struct hb_view *v = wl_container_of(l, v, unmap);
+	v->mapped = 0;
 	if (v->hub->focused == v) v->hub->focused = NULL;
+	view_deco_sync(v);
 	if (v->hub->blood) hb_blood_view_unmap(v->hub->blood, up(v));
 }
 
@@ -283,6 +332,7 @@ static void view_destroy(struct wl_listener *l, void *data) {
 	if (v->x11) wl_list_remove(&v->request_configure.link);
 	wl_list_remove(&v->link);
 	if (hub->focused == v) hub->focused = NULL;
+	if (v->deco) wlr_scene_node_destroy(&v->deco->node);
 	uint64_t id = up(v);
 	free(v);
 	if (hub->blood) hb_blood_view_destroy(hub->blood, id);
@@ -360,6 +410,7 @@ static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
 	if (!v) return;
 	v->hub = hub;
 	v->xdg = xs;
+	view_deco_create(v);
 	v->node = wlr_scene_xdg_surface_create(&hub->window_tree->node, xs);
 	v->node->data = v;
 	xs->data = v->node;
@@ -434,6 +485,7 @@ static void handle_new_x11_surface(struct wl_listener *l, void *data) {
 	v->y = xs->y;
 	v->w = xs->width;
 	v->h = xs->height;
+	view_deco_create(v);
 	xs->data = v;
 	/* at new_surface time the wl_surface does not exist yet; the scene node is
 	 * created when the window maps and its first buffer is committed */
@@ -465,6 +517,7 @@ int32_t hb_view_set_position(uint64_t view, int32_t x, int32_t y) {
 	v->x = x;
 	v->y = y;
 	if (v->node) wlr_scene_node_set_position(v->node, x, y);
+	view_deco_sync(v);
 	x11_configure(v);
 	return 0;
 }
@@ -474,6 +527,7 @@ int32_t hb_view_set_size(uint64_t view, int32_t w, int32_t h) {
 	if (!v) return -1;
 	v->w = w;
 	v->h = h;
+	view_deco_sync(v);
 	if (v->xdg) wlr_xdg_toplevel_set_size(v->xdg, w, h);
 	else x11_configure(v);
 	return 0;
@@ -484,6 +538,7 @@ int32_t hb_view_set_floating_size(uint64_t view, int32_t w, int32_t h) {
 	if (!v) return -1;
 	v->w = w;
 	v->h = h;
+	view_deco_sync(v);
 	if (v->xdg) wlr_xdg_toplevel_set_size(v->xdg, w, h);
 	else x11_configure(v);
 	return 0;
@@ -492,6 +547,8 @@ int32_t hb_view_set_floating_size(uint64_t view, int32_t w, int32_t h) {
 int32_t hb_view_set_fullscreen(uint64_t view, int32_t on) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
+	v->fullscreen = on != 0;
+	view_deco_sync(v);
 	if (v->xdg) wlr_xdg_toplevel_set_fullscreen(v->xdg, on != 0);
 	else if (v->x11) wlr_xwayland_surface_set_fullscreen(v->x11, on != 0);
 	return 0;
@@ -561,12 +618,15 @@ int32_t hb_focus_view(uint64_t hub_, uint64_t view) {
 	}
 	hub->focused = v;
 	hub->kb_layer = NULL;
+	if (old) view_deco_sync(old);
 	if (!v) {
 		wlr_seat_keyboard_notify_clear_focus(hub->seat);
 		return 0;
 	}
 	struct wlr_surface *surf = view_surface(v);
+	if (v->deco) wlr_scene_node_raise_to_top(&v->deco->node);
 	if (v->node) wlr_scene_node_raise_to_top(v->node);
+	view_deco_sync(v);
 	if (v->xdg) wlr_xdg_toplevel_set_activated(v->xdg, true);
 	else if (v->x11) wlr_xwayland_surface_activate(v->x11, true);
 	if (!surf) {
@@ -739,6 +799,12 @@ static void handle_new_output(struct wl_listener *l, void *data) {
 	wl_signal_add(&wlr_output->events.frame, &o->frame);
 	wl_list_insert(&hub->outputs, &o->link);
 	wlr_output_layout_add_auto(hub->layout, wlr_output);
+	struct wlr_box *obox = wlr_output_layout_get_box(hub->layout, NULL);
+	if (hub->bg && obox && obox->width > 0 && obox->height > 0) {
+		wlr_scene_rect_set_size(hub->bg, obox->width, obox->height);
+		wlr_scene_node_set_position(&hub->bg->node, obox->x, obox->y);
+		wlr_scene_node_set_enabled(&hub->bg->node, true);
+	}
 	if (hub->blood) hb_blood_output(hub->blood, up(o));
 }
 
@@ -1429,6 +1495,43 @@ int32_t hb_popup_dismiss(uint64_t popup) {
 	return 0;
 }
 
+/* ── xdg-decoration ────────────────────────────────────────────────────── */
+
+/* One decoration object per toplevel. Hyprblood answers SERVER_SIDE: it draws
+ * the focus border itself and no title bar, so clients such as foot drop their
+ * own toolkit-coloured client-side title bar. */
+struct hb_deco {
+	struct wl_listener request_mode, destroy;
+	struct wlr_xdg_toplevel_decoration_v1 *deco;
+};
+
+static void deco_request_mode(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_deco *d = wl_container_of(l, d, request_mode);
+	wlr_xdg_toplevel_decoration_v1_set_mode(d->deco, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+}
+
+static void deco_destroy(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_deco *d = wl_container_of(l, d, destroy);
+	wl_list_remove(&d->request_mode.link);
+	wl_list_remove(&d->destroy.link);
+	free(d);
+}
+
+static void on_new_toplevel_decoration(struct wl_listener *l, void *data) {
+	(void)l;
+	struct wlr_xdg_toplevel_decoration_v1 *deco = data;
+	struct hb_deco *d = calloc(1, sizeof(*d));
+	if (!d) return;
+	d->deco = deco;
+	d->request_mode.notify = deco_request_mode;
+	wl_signal_add(&deco->events.request_mode, &d->request_mode);
+	d->destroy.notify = deco_destroy;
+	wl_signal_add(&deco->events.destroy, &d->destroy);
+	wlr_xdg_toplevel_decoration_v1_set_mode(deco, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+}
+
 /* ── registration ──────────────────────────────────────────────────────── */
 
 /* `target` is a wl_signal inside the hub's objects; we only accept the names below */
@@ -1537,7 +1640,9 @@ uint64_t hb_create(void) {
 	wl_signal_add(&hub->backend->events.new_output, &hub->new_output);
 	hub->scene = wlr_scene_create();
 	wlr_scene_attach_output_layout(hub->scene, hub->layout);
-	/* back-to-front stacking: background, bottom, views, top, overlay */
+	/* back-to-front stacking: built-in backdrop, background layer, bottom, views,
+	 * top, overlay. A wallpaper on the background layer covers the backdrop. */
+	hub->bg = wlr_scene_rect_create(&hub->scene->node, 1, 1, HB_BG_COLOR);
 	hub->layer_trees[0] = wlr_scene_tree_create(&hub->scene->node);
 	hub->layer_trees[1] = wlr_scene_tree_create(&hub->scene->node);
 	hub->window_tree = wlr_scene_tree_create(&hub->scene->node);
@@ -1548,6 +1653,8 @@ uint64_t hb_create(void) {
 	wl_signal_add(&hub->xdg_shell->events.new_surface, &hub->new_xdg_surface);
 	hub->layer_shell = wlr_layer_shell_v1_create(hub->display);
 	attach(hub, &hub->layer_shell->events.new_surface, on_new_layer_surface, NULL);
+	struct wlr_xdg_decoration_manager_v1 *deco_mgr = wlr_xdg_decoration_manager_v1_create(hub->display);
+	if (deco_mgr) attach(hub, &deco_mgr->events.new_toplevel_decoration, on_new_toplevel_decoration, NULL);
 	hub->cursor = wlr_cursor_create();
 	wlr_cursor_attach_output_layout(hub->cursor, hub->layout);
 	hub->cursor_mgr = wlr_xcursor_manager_create(NULL, 24);

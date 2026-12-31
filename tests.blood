@@ -67,7 +67,7 @@ test "degenerate layout requests give an empty rect" {
 
 test "default bindings map to actions" {
     let cfg = default_config()
-    assert cfg.gaps == 6 && cfg.repeat_rate == 25 && cfg.repeat_delay == 600 && cfg.n_errors == 0
+    assert cfg.gaps == 10 && cfg.repeat_rate == 25 && cfg.repeat_delay == 600 && cfg.n_errors == 0
     assert key_action(cfg, MOD_LOGO, SYM_RETURN) == ACT_SPAWN
     assert key_action(cfg, MOD_LOGO, SYM_Q) == ACT_CLOSE
     assert key_action(cfg, MOD_LOGO, SYM_C) == ACT_CLOSE

@@ -5,11 +5,15 @@
 A Hyprland-style Wayland desktop environment written in [Blood](https://bloodlang.dev): a
 wlroots compositor whose window-management policy lives in `.blood` files.
 
-![Three foot terminals tiled by hyprblood on a headless output](artifacts/headless-3-terminals.png)
+![HyperBlood's default desktop: three foot terminals tiled with crimson and grey focus borders, a dark red wallpaper and a slim top bar](artifacts/default-desktop.png)
+
+*Captured from the running compositor with `grim` (headless 1280×720): three foot terminals tiled in
+the default look, with waybar, `swaybg` and a themed foot as layer-shell / client add-ons. The bare
+compositor without a bar or wallpaper looks like `artifacts/headless-3-terminals.png`.*
 
 | File | What it does |
 | --- | --- |
-| `layout.blood` | Pure tiling geometry: master-stack split, 6 px gaps, overlap test. No FFI. |
+| `layout.blood` | Pure tiling geometry: master-stack split, 10 px gaps, overlap test. No FFI. |
 | `layers.blood` | Pure layer-shell policy: anchors, margins, exclusive zones, strut maths and where a bar, panel, launcher or wallpaper goes (`layer_box`). No FFI. |
 | `popups.blood` | Pure popup policy: positioner anchor/gravity geometry, flip/slide/resize constraints, the popup table helpers and the inside-popup hit test. No FFI. |
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
@@ -19,6 +23,36 @@ wlroots compositor whose window-management policy lives in `.blood` files.
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
 | `tools/vpointer.c`, `tools/vlayer.c`, `tools/vwin.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag) for grab tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab); `vwin` is a plain application window (xdg toplevel) whose left click opens an xdg popup on the window (presets `menu`, `flip`, `nograb`, `reposition`; `move` and `resize` ask the compositor to start an interactive move/resize, the way a client-side title bar does). |
+
+## Default look
+
+Out of the box hyprblood draws its own window frame, so the first launch already looks finished:
+
+- **Backdrop** — a near-black `#0a0a0d` rectangle sits behind everything. A wallpaper on the
+  background layer (for example `swaybg -i wall.png`) covers it.
+- **Focus borders** — every mapped, non-fullscreen window gets a 2 px border: `#dc2626` crimson
+  around the focused window, `#2f2f35` around the others. Changing focus recolours both borders
+  and raises the focused window together with its frame; dragging, resizing, floating and
+  moving between workspaces keep the border attached; fullscreen, unmapped and parked windows
+  draw none.
+- **Server-side decorations** — hyprblood answers `xdg-decoration` with `SERVER_SIDE` and draws
+  no title bar. Clients such as foot therefore drop their own toolkit-coloured client-side title
+  bar (foot logs `using SSD decorations`). Window closing and moving is done with hyprblood's
+  keybindings or the client's own shortcuts.
+- **Gaps** — 10 px around and between tiled windows by default; `gaps = 0..64` in the config
+  file changes it.
+
+All captures in `artifacts/` were grabbed from the running compositor with `grim` on the headless
+1280×720 output:
+
+| File | Shows |
+| --- | --- |
+| `default-desktop.png` | three foot terminals in the default tiling with waybar, a swaybg wallpaper and a themed foot prompt |
+| `headless-3-terminals.png` | bare defaults: built-in backdrop, 10 px gaps and borders, no bar or wallpaper |
+| `headless-2-terminals.png` | master and one stacked window after the third closes |
+| `floating-terminal.png` | `SUPER+V`: the master terminal floating above the tiled windows, border included |
+| `launcher.png` | wofi on the overlay layer over the desktop |
+| `layers-*.png`, `popup-*.png`, `xwayland-*.png` | layer-shell, popup and XWayland captures from the test suite (taken before the default-look pass, with the then-default 6 px gap) |
 
 ## How the two halves talk
 
@@ -303,6 +337,13 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
 ## What was verified
 
 - `blood test` 43/43, `blood check` ok, `blood lint` 0 findings.
+- Default look, headless 1280×720 with real `foot` clients: foot reports `using SSD decorations`
+  (no client-side title bar), the focused window is outlined in `#dc2626` and unfocused ones in
+  `#2f2f35`; focus changes, float/unfloat, fullscreen (border hidden) and closing all keep the
+  frames correct, and the near-black backdrop `#0a0a0d` shows in the gaps without a wallpaper.
+  Checked by inspecting the `grim` captures (`artifacts/default-desktop.png`,
+  `artifacts/headless-3-terminals.png`, `artifacts/floating-terminal.png`,
+  `artifacts/launcher.png`).
 - Daily-driver additions verified live on a headless output with a config file: custom
   `bind = SUPER, T, spawn ...`, `SUPER+Shift+T`, `SUPER+S/Shift+S` swap, `SUPER+V` float/unfloat,
   `SUPER+Shift+2` move-to-workspace, `gaps = 14`, `kb_layout`/`kb_repeat`, two `exec-once`
@@ -310,13 +351,13 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   `gaps = 24` took effect after `kill -HUP` (and `SIGUSR2`) with a deliberately bad config
   line reported and skipped, and the quit binding exits with status 0.
 - Headless 1280x720 output, real `foot` clients: three terminals tiled master-left
-  (6,6 757×708) with two stacked right (769,6 and 769,363, 505×351 each), see
+  (10,10 750×700) with two stacked right (770,10 and 770,365, 500×345 each), see
   `artifacts/headless-3-terminals.png`.
 - Killing the middle client unmaps/destroys it and the remaining two reflow to master
-  757×708 + stack 505×708 (`artifacts/headless-2-terminals.png`).
+  750×700 + stack 500×700 (`artifacts/headless-2-terminals.png`).
 - Keys injected with the `wlr-virtual-keyboard` protocol: `SUPER+J` cycles focus,
-  `SUPER+2` switches to an empty workspace (`artifacts/headless-workspace-2-empty.png` is
-  all black), `SUPER+Return` spawns `foot` on that workspace and tiles it, `SUPER+Q` closes
+  `SUPER+2` switches to an empty workspace (`artifacts/headless-workspace-2-empty.png`
+  shows only the backdrop), `SUPER+Return` spawns `foot` on that workspace and tiles it, `SUPER+Q` closes
   the focused window and the next one takes focus, `SUPER+Shift+Q` quits the display loop
   cleanly.
 - `SUPER+F` toggles fullscreen live: the focused window covers the full 1280×720 output
@@ -327,9 +368,11 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   (`artifacts/headless-drag-move.png`); `SUPER+right drag` resizes the floating window from
   the nearest corner in 200 px steps down to 957×508 at (406,406) and the tiled window
   stays put on release (`artifacts/headless-drag-resize.png`).
+- The layer-shell, popup and XWayland captures below were taken before the default-look pass,
+  when the built-in gap was still 6 px; the coordinates describe those captures.
 - Layer shell live on headless, with `swaybg` and `tools/gen/vlayer`:
   - `swaybg -c '#1d3557'` maps on the background layer with exclusive zone -1: it fills the
-    whole output and shows through the 6 px gaps and around the windows
+    whole output and shows through the gaps and around the windows
     (`artifacts/layers-bars.png` has the navy wallpaper behind everything).
   - A top bar (top layer, top|left|right, exclusive 30, 1280×30) and a bottom bar
     (exclusive 40, 1280×40) shrink the usable area to y=30, h=650: both `foot` windows

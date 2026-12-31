@@ -63,7 +63,7 @@ pub fn empty_exec() -> ExecSlot {
 
 pub fn empty_config() -> Config {
     Config {
-        gaps: 6,
+        gaps: 10,
         repeat_rate: 25,
         repeat_delay: 600,
         n_binds: 0,
