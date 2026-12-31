@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hyprblood — a Hyprland-style Wayland compositor written in Blood</title>
+  <meta name="description" content="Hyprblood is a Hyprland-style tiling Wayland compositor: wlroots 0.15 plumbing in C, every window-management decision in Blood.">
+  <meta name="theme-color" content="#070b16">
+  <link rel="icon" type="image/webp" href="assets/logo.webp">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar" id="top">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" aria-label="Hyprblood home">
+        <img src="assets/logo.webp" alt="" width="34" height="34">
+        <span>hyprblood</span>
+      </a>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav" aria-label="Toggle navigation">
+        <span></span><span></span><span></span>
+      </button>
+      <nav id="site-nav" class="nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#docs">Docs</a>
+        <a href="#keys">Keys</a>
+        <a href="#download">Download</a>
+        <a class="nav-gh" href="https://github.com/code-smith404/Hyperblood" rel="noopener">GitHub&nbsp;&#8599;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- ── Hero ─────────────────────────────────────────────────────────── -->
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="dot"></span>Wayland compositor &middot; written in Blood &middot; wlroots 0.15</p>
+          <h1>Tiling that thinks in <span class="grad">Blood</span>.<br>Plumbing in C.</h1>
+          <p class="lede">
+            Hyprblood is a Hyprland-style tiling desktop for Wayland. Every policy decision —
+            layout, focus, workspaces, keys, pointer grabs, layer-shell placement, popup
+            constraints and dismissal — lives in <code>.blood</code> files.
+            <code>bridge.c</code> only moves structs.
+          </p>
+          <div class="cta">
+            <a class="btn primary" href="https://github.com/code-smith404/Hyperblood/archive/refs/heads/main.zip" rel="noopener">Download source (ZIP)</a>
+            <a class="btn ghost" href="#docs">Read the docs</a>
+          </div>
+          <ul class="chips" aria-label="Highlights">
+            <li>xdg-shell v3 popups</li>
+            <li>layer-shell</li>
+            <li>XWayland</li>
+            <li>33 blood tests</li>
+            <li>single static binary</li>
+          </ul>
+        </div>
+        <figure class="hero-shot">
+          <div class="shot-frame">
+            <img src="assets/layers-bars.png" alt="Hyprblood on a headless 1280×720 output: a top bar, a bottom bar, a small corner overlay and a navy wallpaper behind an empty tiling area." width="1280" height="720">
+          </div>
+          <figcaption>Captured from the running compositor with <code>grim</code> — headless output, 1280&times;720.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- ── Stats ────────────────────────────────────────────────────────── -->
+    <section class="stats" aria-label="At a glance">
+      <div class="wrap stats-grid">
+        <div class="stat"><strong>33</strong><span><code>blood test</code> cases, all green</span></div>
+        <div class="stat"><strong>0</strong><span>layout decisions inside <code>bridge.c</code></span></div>
+        <div class="stat"><strong>9</strong><span>workspaces, <kbd>SUPER</kbd>+<kbd>1</kbd>&hellip;<kbd>9</kbd></span></div>
+        <div class="stat"><strong>64</strong><span>fixed view slots in <code>State</code></span></div>
+      </div>
+    </section>
+
+    <!-- ── Features ─────────────────────────────────────────────────────── -->
+    <section id="features" class="section">
+      <div class="wrap">
+        <p class="kicker">What it does</p>
+        <h2>A small compositor with the sharp edges filed down</h2>
+        <p class="section-lede">Enough of Hyprland's behaviour to use it as a daily desktop on one output — and every one of these paths was exercised live, not just compiled.</p>
+        <div class="cards">
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16"/></svg></span>
+            <h3>Master-stack tiling</h3>
+            <p>Window 0 takes 3/5 of the usable width at full height; the rest stack beside it with 6&nbsp;px gaps. Struts from layer-shell bars are subtracted before anything is placed.</p>
+          </article>
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><rect x="9" y="11" width="9" height="7" rx="1"/><path d="M12 8l3 3"/></svg></span>
+            <h3>Popups that stay on screen</h3>
+            <p>xdg popups on bars and on windows flip, slide and resize per <code>constraint_adjustment</code>, answer <code>xdg_popup.reposition</code>, follow a dragged parent, and dismiss on an outside click — with or without a grab.</p>
+          </article>
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/><path d="M3 17l9 5 9-5" opacity=".45"/></svg></span>
+            <h3>Layer-shell, policy included</h3>
+            <p>Bars, panels, launchers and wallpapers get anchors, margins, exclusive zones, keyboard focus and popup placement from <code>layers.blood</code> and <code>popups.blood</code>.</p>
+          </article>
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></span>
+            <h3>Keys that feel like Hyprland</h3>
+            <p><kbd>SUPER</kbd>+<kbd>Return</kbd> terminal, <kbd>SUPER</kbd>+<kbd>Q</kbd> close, <kbd>SUPER</kbd>+<kbd>J</kbd>/<kbd>K</kbd> focus, <kbd>SUPER</kbd>+<kbd>F</kbd> fullscreen, <kbd>SUPER</kbd>+<kbd>1</kbd>&hellip;<kbd>9</kbd> workspaces, <kbd>SUPER</kbd>+drag to move, <kbd>SUPER</kbd>+right-drag to resize.</p>
+          </article>
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/><path d="M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></svg></span>
+            <h3>Move and resize, both ways</h3>
+            <p>Drag a window with <kbd>SUPER</kbd>+left to float and move it, or let the client call <code>xdg_toplevel.move</code> / <code>resize</code> from its own title bar — both feed the same Blood grab state machine.</p>
+          </article>
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg></span>
+            <h3>Fullscreen and maximize</h3>
+            <p>Fullscreen covers the whole output and hides the rest of its workspace. Maximize — from a Wayland client or an X11 <code>_NET_WM_STATE</code> request — fills the usable area below bars and leaves the tiling alone.</p>
+          </article>
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 5l7 7 7-7M5 19l7-7 7 7"/></svg></span>
+            <h3>XWayland when you need it</h3>
+            <p>The first X11 client lazily starts Xwayland. X11 windows become ordinary views — tiled, focused, typed into, dragged, maximized and closed — and override-redirect windows land at their own X coordinates.</p>
+          </article>
+          <article class="card">
+            <span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l9 16H3l9-16z"/><path d="M12 10v4M12 17h.01"/></svg></span>
+            <h3>Honest about limits</h3>
+            <p>No animations, window rules, config file or multiple outputs yet. Every gap is listed in the README next to the things that are verified, instead of being left for you to discover.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Screenshots ──────────────────────────────────────────────────── -->
+    <section id="screenshots" class="section alt">
+      <div class="wrap">
+        <p class="kicker">From the running compositor</p>
+        <h2>Real output, not mock-ups</h2>
+        <p class="section-lede">Each image was grabbed with <code>grim</code> during the live checks recorded in the README; the window rectangles in the captions were measured from the pixels.</p>
+        <div class="gallery">
+          <figure class="g-item">
+            <img src="assets/layers-bars.png" alt="Top and bottom layer-shell bars shrinking the tiled area, with a corner overlay and navy wallpaper." width="1280" height="720" loading="lazy">
+            <figcaption><strong>Layer-shell placement.</strong> Top and bottom bars claim exclusive zones before any window is placed; a corner overlay sits on the top layer and the wallpaper on the background layer.</figcaption>
+          </figure>
+          <figure class="g-item">
+            <img src="assets/popup-window-flip.png" alt="A 200×140 orange popup flipped above a click point near the bottom edge of a teal application window." width="1280" height="720" loading="lazy">
+            <figcaption><strong>Window popups flip.</strong> A click at (1100,650) near the bottom edge opens the 200&times;140 popup at (901,511)–(1100,650), fully on screen, and it keeps following the window when dragged.</figcaption>
+          </figure>
+          <figure class="g-item">
+            <img src="assets/xwayland-maximized.png" alt="An X11 test window maximized to fill the area below a 30-pixel top bar." width="1280" height="720" loading="lazy">
+            <figcaption><strong>X11 apps maximize too.</strong> An Xlib client asks for maximize via <code>_NET_WM_STATE</code>; the view fills the usable area at (0,30)–(1279,719) and unmaximizes back to its tile.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Docs ─────────────────────────────────────────────────────────── -->
+    <section id="docs" class="section">
+      <div class="wrap docs-grid">
+        <aside class="toc" aria-label="On this page">
+          <p class="toc-title">Docs</p>
+          <a href="#d-arch">How it is built</a>
+          <a href="#d-build">Build from source</a>
+          <a href="#d-run">Run it</a>
+          <a href="#d-talk">How the halves talk</a>
+          <a href="#d-x11">XWayland</a>
+          <a href="#d-limits">Not done yet</a>
+        </aside>
+
+        <div class="docs-body">
+          <p class="kicker">Documentation</p>
+          <h2>Small enough to read in an afternoon</h2>
+          <p class="section-lede">The whole window manager is a handful of Blood files plus a C shim. The <a href="https://github.com/code-smith404/Hyperblood#readme" rel="noopener">README</a> is the full manual; this is the short version.</p>
+
+          <article id="d-arch" class="doc-block">
+            <h3>How it is built</h3>
+            <div class="table-wrap">
+              <table class="ftable">
+                <thead><tr><th>File</th><th>What it does</th></tr></thead>
+                <tbody>
+                  <tr><td><code>layout.blood</code></td><td>Pure tiling geometry: master-stack split, 6&nbsp;px gaps, overlap test. No FFI.</td></tr>
+                  <tr><td><code>layers.blood</code></td><td>Pure layer-shell policy: anchors, margins, exclusive zones, strut maths, where a bar, panel, launcher or wallpaper goes.</td></tr>
+                  <tr><td><code>popups.blood</code></td><td>Pure popup policy: anchor/gravity geometry, flip/slide/resize constraints, the popup table and inside-popup hit test.</td></tr>
+                  <tr><td><code>compositor.blood</code></td><td>All stateful policy: window table, focus, workspaces 1–9, fullscreen, maximize, keymap, grabs, usable-area struts, popup placement and dismissal, and the <code>@export</code> handlers the bridge calls.</td></tr>
+                  <tr><td><code>main.blood</code></td><td>The <code>Hub</code> extern service (one <code>fn</code> per C helper) and <code>run_session</code>.</td></tr>
+                  <tr><td><code>tests.blood</code></td><td>33 <code>blood test</code> cases covering layout, keys, workspaces, the window table, layer placement and popup constraints.</td></tr>
+                  <tr><td><code>bridge.c</code></td><td>Thin binding over wlroots 0.15: display, backend, renderer, scene graph, xdg-shell, layer-shell, XWayland, seat, cursor, keyboard/xkb, screencopy and the test protocols. No layout, focus, workspace or popup-placement logic.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article id="d-build" class="doc-block">
+            <h3>Build from source</h3>
+            <p>Dependencies on Debian or Ubuntu (wlroots 0.15.1), plus the <a href="https://bloodlang.dev" rel="noopener">Blood</a> toolchain on <code>PATH</code>:</p>
+            <div class="code">
+              <div class="code-head"><span>shell</span><button class="copy" type="button" data-copy>Copy</button></div>
+<pre><code>sudo apt-get install -y clang-16 libwlroots-dev libwayland-dev libxkbcommon-dev \
+    wayland-protocols libdrm-dev libpixman-1-dev
+
+# optional, for the test clients and live checks:
+sudo apt-get install -y foot wayland-utils grim wtype swaybg xwayland x11-apps x11-utils</code></pre>
+            </div>
+            <div class="code">
+              <div class="code-head"><span>build</span><button class="copy" type="button" data-copy>Copy</button></div>
+<pre><code>git clone https://github.com/code-smith404/Hyperblood.git &amp;&amp; cd Hyperblood
+export BLOOD_CC=clang-16
+./proto/gen.sh          # once; needs wayland-scanner + wayland-protocols
+blood test              # 33 passing tests
+blood check &amp;&amp; blood lint
+blood build             # produces ./hyprblood
+sh tools/build.sh       # optional: vpointer, vlayer, vwin test clients</code></pre>
+            </div>
+          </article>
+
+          <article id="d-run" class="doc-block">
+            <h3>Run it</h3>
+            <p>On real hardware (DRM + libinput) just start it from a TTY:</p>
+            <div class="code">
+              <div class="code-head"><span>shell</span><button class="copy" type="button" data-copy>Copy</button></div>
+<pre><code>./hyprblood</code></pre>
+            </div>
+            <p>To try it without a GPU or a seat — how every screenshot here was made — run it on a headless output and point Wayland clients at it:</p>
+            <div class="code">
+              <div class="code-head"><span>headless</span><button class="copy" type="button" data-copy>Copy</button></div>
+<pre><code>mkdir -p /tmp/xdg-hb &amp;&amp; chmod 700 /tmp/xdg-hb
+WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 \
+    XDG_RUNTIME_DIR=/tmp/xdg-hb ./hyprblood &amp;
+
+export XDG_RUNTIME_DIR=/tmp/xdg-hb WAYLAND_DISPLAY=wayland-0
+swaybg -c '#1d3557' &amp;
+foot &amp;                  # or ./tools/gen/vwin menu, ./tools/gen/vlayer bar</code></pre>
+            </div>
+          </article>
+
+          <article id="d-talk" class="doc-block">
+            <h3>How the two halves talk</h3>
+            <p>wlroots delivers signals to listeners in <code>bridge.c</code>, which call Blood <code>@export</code> handlers with the compositor <code>State</code>. Blood decides and calls back into the <code>Hub</code> service, one <code>fn</code> per C helper.</p>
+            <div class="code">
+              <div class="code-head"><span>flow</span><button class="copy" type="button" data-copy>Copy</button></div>
+<pre><code>wlroots signal ──► bridge.c listener ──► hb_blood_* (Blood @export, gets State*)
+                                              │  decides (layout.blood / compositor.blood)
+                                              ▼
+                                        Hub.fn(...) (extern service) ──► wlroots call</code></pre>
+            </div>
+            <p><code>State</code> is a flat <code>@repr(C)</code> struct passed to the bridge once and edited in place, so the policy side needs no globals.</p>
+          </article>
+
+          <article id="d-x11" class="doc-block">
+            <h3>XWayland</h3>
+            <p>A lazy Xwayland server starts when the first X11 client connects; the log prints <code>xwayland ready on DISPLAY=:0</code>. Plain X11 windows are ordinary views: same Blood layout, focus, workspaces, fullscreen, maximize, drag-move and close. Override-redirect X11 windows such as menus and tooltips get their own scene node at their root coordinates.</p>
+            <ul class="ticks">
+              <li>Tiling, focus, typing and clicks verified with <code>xeyes</code>, <code>xmessage</code> and <code>xev</code>.</li>
+              <li>X11 maximize works through <code>_NET_WM_STATE_MAXIMIZED_VERT</code> + <code>HORZ</code>.</li>
+              <li>Not yet: keyboard-grabbing override-redirect windows, workspace-tied override-redirect windows, X11 popups in the Blood popup policy.</li>
+            </ul>
+          </article>
+
+          <article id="d-limits" class="doc-block">
+            <h3>Not done yet</h3>
+            <p>Hyprblood is honest about being early. Still open:</p>
+            <ul class="ticks warn">
+              <li>Animations, per-window rules, multiple outputs and config reload.</li>
+              <li>Input configuration and a config file — the keymap is a fixed table in <code>compositor.blood</code>.</li>
+              <li>Idle and session-lock handling.</li>
+              <li>Up to 32 tracked popups; repositioning moves the popup immediately and waits for the client's next configure for the final size.</li>
+              <li>The bridge assumes a single output at (0,0) and a 25/600 key repeat.</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Keys ─────────────────────────────────────────────────────────── -->
+    <section id="keys" class="section alt">
+      <div class="wrap">
+        <p class="kicker">Default keymap</p>
+        <h2>SUPER is <kbd>LOGO</kbd></h2>
+        <p class="section-lede">Matched by XKB keysym, in the spirit of Hyprland's <code>bind = SUPER, KEY, action</code>.</p>
+        <div class="table-wrap">
+          <table class="ktable">
+            <thead><tr><th>Binding</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td><kbd>SUPER</kbd> + <kbd>Return</kbd></td><td>Spawn a terminal (<code>foot</code>)</td></tr>
+              <tr><td><kbd>SUPER</kbd> + <kbd>Q</kbd> / <kbd>C</kbd></td><td>Close the focused window; if a layer surface holds the keyboard, ask that layer to close</td></tr>
+              <tr><td><kbd>SUPER</kbd> + <kbd>J</kbd> / <kbd>K</kbd></td><td>Focus the next / previous window on this workspace</td></tr>
+              <tr><td><kbd>SUPER</kbd> + <kbd>F</kbd></td><td>Toggle fullscreen for the focused window</td></tr>
+              <tr><td><kbd>SUPER</kbd> + <kbd>1</kbd>&hellip;<kbd>9</kbd></td><td>Switch to workspace 1&hellip;9</td></tr>
+              <tr><td><kbd>SUPER</kbd> + <kbd>Shift</kbd> + <kbd>1</kbd>&hellip;<kbd>9</kbd></td><td>Move the focused window to workspace 1&hellip;9 and follow it</td></tr>
+              <tr><td><kbd>SUPER</kbd> + left drag</td><td>Move a window — it leaves the tiling and floats</td></tr>
+              <tr><td><kbd>SUPER</kbd> + right drag</td><td>Resize from the corner nearest the cursor</td></tr>
+              <tr><td><kbd>SUPER</kbd> + <kbd>Shift</kbd> + <kbd>Q</kbd> / <kbd>SUPER</kbd> + <kbd>Escape</kbd></td><td>Close every layer surface and exit</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Download ─────────────────────────────────────────────────────── -->
+    <section id="download" class="section">
+      <div class="wrap">
+        <p class="kicker">Get it</p>
+        <h2>Download and build</h2>
+        <p class="section-lede">There are no prebuilt binaries yet — grab the source and build it with the Blood toolchain (0.0.28 is what the tests and screenshots used). The repository ships the generated protocol headers, so a build only needs the packages listed above.</p>
+        <div class="dl-grid">
+          <a class="dl-card primary-card" href="https://github.com/code-smith404/Hyperblood/archive/refs/heads/main.zip" rel="noopener">
+            <span class="dl-tag">Source archive</span>
+            <strong>Download main.zip</strong>
+            <span class="dl-meta">Latest <code>main</code> branch as a ZIP &middot; GitHub</span>
+            <span class="dl-arrow" aria-hidden="true">&#8595;</span>
+          </a>
+          <div class="dl-card">
+            <span class="dl-tag">Clone</span>
+            <div class="code compact">
+              <div class="code-head"><span>git</span><button class="copy" type="button" data-copy>Copy</button></div>
+<pre><code>git clone https://github.com/code-smith404/Hyperblood.git</code></pre>
+            </div>
+            <span class="dl-meta">Then <code>blood test</code>, <code>blood build</code>, <code>./hyprblood</code>.</span>
+          </div>
+          <a class="dl-card" href="https://github.com/code-smith404/Hyperblood" rel="noopener">
+            <span class="dl-tag">Repository</span>
+            <strong>github.com/code-smith404/Hyperblood</strong>
+            <span class="dl-meta">Source, README with the full verified checklist, and issues.</span>
+            <span class="dl-arrow" aria-hidden="true">&#8599;</span>
+          </a>
+        </div>
+        <div class="req">
+          <h3>Requirements</h3>
+          <ul class="req-list">
+            <li><span>wlroots 0.15</span> + <code>libwlroots-dev</code></li>
+            <li><span>Compiler</span> <code>clang-16</code></li>
+            <li><span>Protocols</span> <code>wayland-protocols</code>, <code>wayland-scanner</code></li>
+            <li><span>Language</span> Blood 0.0.28 on <code>PATH</code></li>
+            <li><span>Runtime</span> DRM + libinput, or the headless backend for a test drive</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <a class="brand small" href="#top">
+        <img src="assets/logo.webp" alt="" width="26" height="26">
+        <span>hyprblood</span>
+      </a>
+      <p>Built with <a href="https://bloodlang.dev" rel="noopener">Blood</a> on <a href="https://gitlab.freedesktop.org/wlroots/wlroots" rel="noopener">wlroots 0.15</a>. Screenshots captured from the running compositor.</p>
+      <p class="foot-links">
+        <a href="https://github.com/code-smith404/Hyperblood" rel="noopener">GitHub</a>
+        <a href="#docs">Docs</a>
+        <a href="#download">Download</a>
+      </p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

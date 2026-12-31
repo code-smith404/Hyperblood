@@ -172,6 +172,18 @@ by the popup placement policy in `popups.blood` (they are separate override-redi
 windows positioned by Xwayland). A system without `/tmp/.X11-unix` makes Xwayland create
 that directory itself (as root-owned `1777` would normally be) on first use.
 
+## Project page
+
+The static site in `site/` is the project page: features, real screenshots, a short
+version of these docs, the default keymap and a download link (the GitHub `main` ZIP,
+since there are no prebuilt binaries yet). It is plain HTML/CSS/JS with no external
+fonts, CDNs or build step.
+
+    python3 -m http.server -d site        # then open http://localhost:8000/
+
+When served by the workspace preview or published as a static site, use `site/` as the
+publish directory. Copy the logo and any new screenshot into `site/assets/` if they change.
+
 ## Build and run
 
 Dependencies (Debian/Ubuntu):
