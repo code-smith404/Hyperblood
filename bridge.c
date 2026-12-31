@@ -151,7 +151,7 @@ struct hb_view {
 	struct hb_hub *hub;
 	struct wlr_xdg_surface *xdg;
 	struct wlr_xwayland_surface *x11;   /* set for X11 windows, NULL for xdg */
-	struct wl_surface *x11_surface;     /* wl_surface our scene node was made for */
+	struct wlr_surface *x11_surface;    /* surface our scene node was made for */
 	struct wlr_scene_node *node;
 	struct wlr_scene_tree *deco;        /* focus border, drawn just under the surface */
 	struct wlr_scene_rect *border;
@@ -170,7 +170,7 @@ struct hb_x11_or {
 	struct hb_hub *hub;
 	struct wlr_xwayland_surface *xs;
 	struct wlr_scene_node *node;
-	struct wl_surface *surf;
+	struct wlr_surface *surf;
 	struct wl_listener map, set_geometry, destroy;
 };
 
@@ -242,8 +242,8 @@ static const float HB_BORDER_IDLE[4] = { 0.184f, 0.184f, 0.208f, 1.0f };    /* #
 
 /* ── views ─────────────────────────────────────────────────────────────── */
 
-/* the wl_surface a view is drawn through, whichever protocol created it */
-static struct wl_surface *view_surface(struct hb_view *v) {
+/* the wlr_surface a view is drawn through, whichever protocol created it */
+static struct wlr_surface *view_surface(struct hb_view *v) {
 	if (v->xdg) return v->xdg->surface;
 	if (v->x11) return v->x11->surface;
 	return NULL;
@@ -695,14 +695,14 @@ uint64_t hb_pointer_motion(uint64_t hub_, uint32_t time) {
 
 void hb_pointer_button_forward(uint64_t hub_, uint32_t time, uint32_t button, uint32_t state) {
 	struct hb_hub *hub = as(hub_);
-	wlr_seat_pointer_notify_button(hub->seat, time, button, (enum wl_pointer_button_state)state);
+	wlr_seat_pointer_notify_button(hub->seat, time, button, (enum wlr_button_state)state);
 }
 
 void hb_pointer_axis(uint64_t hub_, uint32_t time, uint32_t orientation, double delta,
                      int32_t delta_discrete, uint32_t source) {
 	struct hb_hub *hub = as(hub_);
-	wlr_seat_pointer_notify_axis(hub->seat, time, (enum wl_pointer_axis)orientation, delta,
-		delta_discrete, (enum wl_pointer_axis_source)source);
+	wlr_seat_pointer_notify_axis(hub->seat, time, (enum wlr_axis_orientation)orientation, delta,
+		delta_discrete, (enum wlr_axis_source)source);
 }
 
 static void on_cursor_motion(struct wl_listener *l, void *data) {
@@ -735,7 +735,7 @@ static void on_cursor_button(struct wl_listener *l, void *data) {
 	if (kb) mods = wlr_keyboard_get_modifiers(kb);
 	if (hub->blood) hb_blood_button(hub->blood, ev->time_msec, ev->button, ev->state, view, layer, mods);
 	else wlr_seat_pointer_notify_button(hub->seat, ev->time_msec, ev->button,
-		(enum wl_pointer_button_state)ev->state);
+		(enum wlr_button_state)ev->state);
 }
 
 static void on_cursor_axis(struct wl_listener *l, void *data) {
