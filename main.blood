@@ -27,6 +27,10 @@ extern service Hub {
     fn iround(v: f64) -> i32 = "hb_round"
     fn pointer_motion(hub: u64, time: u32) -> u64 = "hb_pointer_motion"
     fn pointer_button_forward(hub: u64, time: u32, button: u32, state: u32) = "hb_pointer_button_forward"
+
+    fn layer_read(layer: u64, mut info: LayerInfo) -> i32 = "hb_layer_read"
+    fn layer_configure(layer: u64, x: i32, y: i32, w: i32, h: i32) -> i32 = "hb_layer_configure"
+    fn layer_focus(layer: u64, on: i32) -> i32 = "hb_layer_focus"
 }
 
 /// Start the compositor and run until it is terminated.
@@ -44,7 +48,7 @@ pub fn run_session() needs { Hub, std.sys.Stdio } fails { std.sys.IoError, std.M
             let sock = provide { Hub } { Hub.socket(hub) }
             let _ = std.sys.Stdio.write_err_bytes("hyprblood: listening on WAYLAND_DISPLAY=")?
             let _ = std.sys.Stdio.write_err_bytes(sock.to_str()?)?
-            let _ = std.sys.Stdio.write_err_bytes("\nhyprblood: SUPER+Return terminal, SUPER+Q close, SUPER+J/K focus, SUPER+F fullscreen, SUPER+1..9 workspaces, SUPER+Esc quit\n")?
+            let _ = std.sys.Stdio.write_err_bytes("\nhyprblood: SUPER+Return terminal, SUPER+Q close, SUPER+J/K focus, SUPER+F fullscreen, SUPER+1..9 workspaces, layer-shell ready, SUPER+Esc quit\n")?
             Hub.log(c"ready")
             provide { Hub } { Hub.run(hub, mut s) }
             Hub.log(c"display loop ended")

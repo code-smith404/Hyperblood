@@ -23,6 +23,7 @@
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_pointer.h>
@@ -49,12 +50,27 @@ extern int32_t hb_blood_key(void *s, uint64_t device, uint32_t keycode, uint32_t
                             uint32_t time, uint32_t mods);
 extern void hb_blood_motion(void *s, uint32_t time);
 extern void hb_blood_button(void *s, uint32_t time, uint32_t button, uint32_t state,
-                            uint64_t view, uint32_t mods);
+                            uint64_t view, uint64_t layer, uint32_t mods);
+extern void hb_blood_layer_new(void *s, uint64_t layer);
+extern void hb_blood_layer_commit(void *s, uint64_t layer);
+extern void hb_blood_layer_map(void *s, uint64_t layer);
+extern void hb_blood_layer_unmap(void *s, uint64_t layer);
+extern void hb_blood_layer_destroy(void *s, uint64_t layer);
+
+uint64_t hb_layer_at(uint64_t hub, double x, double y);
 
 struct hb_hub;
 struct hb_view;
 struct hb_output;
 struct hb_kb;
+struct hb_layer;
+
+/* must match LayerInfo in hyprblood/layers.blood (hb_layer_read fills this) */
+struct hb_layer_info {
+	uint32_t mapped, layer, anchor, kb;
+	int32_t exclusive, margin_top, margin_right, margin_bottom, margin_left;
+	int32_t desired_w, desired_h, x, y, w, h;
+};
 
 struct hb_listener {
 	struct wl_list link;
@@ -69,14 +85,18 @@ struct hb_hub {
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
+	struct wlr_scene_tree *layer_trees[4]; /* background, bottom, top, overlay */
+	struct wlr_scene_tree *window_tree;    /* views sit between bottom and top layers */
 	struct wlr_output_layout *layout;
 	struct wlr_xdg_shell *xdg_shell;
+	struct wlr_layer_shell_v1 *layer_shell;
 	struct wlr_cursor *cursor;
 	struct wlr_xcursor_manager *cursor_mgr;
 	struct wlr_seat *seat;
 	char socket[64];
-	struct wl_list views, outputs, keyboards, listeners;
+	struct wl_list views, outputs, keyboards, layers, listeners;
 	struct hb_view *focused;
+	struct hb_layer *kb_layer; /* layer surface holding the keyboard, if any */
 	struct wl_listener new_output, new_xdg_surface, new_input;
 	void *blood;
 };
@@ -101,6 +121,17 @@ struct hb_kb {
 	struct hb_hub *hub;
 	struct wlr_input_device *device;
 	struct wl_listener modifiers, key;
+};
+
+struct hb_layer {
+	struct wl_list link;
+	struct hb_hub *hub;
+	struct wlr_layer_surface_v1 *wlr;
+	struct wlr_scene_node *node;
+	int32_t x, y, w, h;     /* last box Blood asked for */
+	uint32_t cfg_w, cfg_h;  /* last size sent in a configure event */
+	int configured_once;
+	struct wl_listener commit, map, unmap, destroy;
 };
 
 static inline uint64_t up(void *p) { return (uint64_t)(uintptr_t)p; }
@@ -153,8 +184,16 @@ static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
 	struct hb_hub *hub = wl_container_of(l, hub, new_xdg_surface);
 	struct wlr_xdg_surface *xs = data;
 	if (xs->role == WLR_XDG_SURFACE_ROLE_POPUP) {
-		struct wlr_xdg_surface *parent = wlr_xdg_surface_from_wlr_surface(xs->popup->parent);
-		if (parent && parent->data) xs->data = wlr_scene_xdg_surface_create(parent->data, xs);
+		/* a popup belongs to a view (menus, tooltips) or to a layer surface (bar menus) */
+		struct wlr_surface *ps = xs->popup->parent;
+		struct wlr_xdg_surface *parent = ps ? wlr_xdg_surface_from_wlr_surface(ps) : NULL;
+		if (parent && parent->data) {
+			xs->data = wlr_scene_xdg_surface_create(parent->data, xs);
+		} else if (ps && wlr_surface_is_layer_surface(ps)) {
+			struct wlr_layer_surface_v1 *plr = wlr_layer_surface_v1_from_wlr_surface(ps);
+			struct hb_layer *pl = plr ? plr->data : NULL;
+			if (pl) xs->data = wlr_scene_xdg_surface_create(pl->node, xs);
+		}
 		return;
 	}
 	if (xs->role != WLR_XDG_SURFACE_ROLE_TOPLEVEL) return;
@@ -162,7 +201,7 @@ static void handle_new_xdg_surface(struct wl_listener *l, void *data) {
 	if (!v) return;
 	v->hub = hub;
 	v->xdg = xs;
-	v->node = wlr_scene_xdg_surface_create(&hub->scene->node, xs);
+	v->node = wlr_scene_xdg_surface_create(&hub->window_tree->node, xs);
 	v->node->data = v;
 	xs->data = v->node;
 	v->map.notify = view_map; wl_signal_add(&xs->events.map, &v->map);
@@ -243,9 +282,11 @@ int32_t hb_view_title(uint64_t view, char *buf, size_t len) {
 int32_t hb_focus_view(uint64_t hub_, uint64_t view) {
 	struct hb_hub *hub = as(hub_);
 	struct hb_view *v = as(view);
-	if (hub->focused == v) return 0;
+	/* if a layer surface holds the keyboard, a view must still be re-entered */
+	if (hub->focused == v && !hub->kb_layer) return 0;
 	if (hub->focused) wlr_xdg_toplevel_set_activated(hub->focused->xdg, false);
 	hub->focused = v;
+	hub->kb_layer = NULL;
 	if (!v) {
 		wlr_seat_keyboard_notify_clear_focus(hub->seat);
 		return 0;
@@ -340,14 +381,15 @@ static void on_cursor_button(struct wl_listener *l, void *data) {
 	struct hb_listener *b = wl_container_of(l, b, l);
 	struct hb_hub *hub = b->ctx;
 	struct wlr_event_pointer_button *ev = data;
-	uint64_t view = 0;
+	uint64_t view = 0, layer = 0;
 	if (ev->state == WLR_BUTTON_PRESSED) {
 		view = hb_view_at(up(hub), hub->cursor->x, hub->cursor->y);
+		if (!view) layer = hb_layer_at(up(hub), hub->cursor->x, hub->cursor->y);
 	}
 	uint32_t mods = 0;
 	struct wlr_keyboard *kb = wlr_seat_get_keyboard(hub->seat);
 	if (kb) mods = wlr_keyboard_get_modifiers(kb);
-	if (hub->blood) hb_blood_button(hub->blood, ev->time_msec, ev->button, ev->state, view, mods);
+	if (hub->blood) hb_blood_button(hub->blood, ev->time_msec, ev->button, ev->state, view, layer, mods);
 	else wlr_seat_pointer_notify_button(hub->seat, ev->time_msec, ev->button,
 		(enum wl_pointer_button_state)ev->state);
 }
@@ -516,6 +558,164 @@ static void on_new_virtual_pointer(struct wl_listener *l, void *data) {
 	wlr_seat_set_capabilities(hub->seat, caps);
 }
 
+/* ── layer shell: bars, launchers, wallpapers ──────────────────────────── */
+
+static void layer_commit(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_layer *hl = wl_container_of(l, hl, commit);
+	struct wlr_layer_surface_v1 *lr = hl->wlr;
+	unsigned li = lr->current.layer <= ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ?
+		lr->current.layer : ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+	struct wlr_scene_tree *want = hl->hub->layer_trees[li];
+	if (hl->node->parent != &want->node) {
+		wlr_scene_node_reparent(hl->node, &want->node);
+	}
+	if (hl->hub->blood) hb_blood_layer_commit(hl->hub->blood, up(hl));
+}
+
+static void layer_map(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_layer *hl = wl_container_of(l, hl, map);
+	if (hl->hub->blood) hb_blood_layer_map(hl->hub->blood, up(hl));
+}
+
+static void layer_unmap(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_layer *hl = wl_container_of(l, hl, unmap);
+	/* wlroots forgets the configure when a surface unmaps; we must send a new one */
+	hl->configured_once = 0;
+	if (hl->hub->kb_layer == hl) hl->hub->kb_layer = NULL;
+	if (hl->hub->blood) hb_blood_layer_unmap(hl->hub->blood, up(hl));
+}
+
+static void layer_destroy(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_layer *hl = wl_container_of(l, hl, destroy);
+	struct hb_hub *hub = hl->hub;
+	wl_list_remove(&hl->commit.link);
+	wl_list_remove(&hl->map.link);
+	wl_list_remove(&hl->unmap.link);
+	wl_list_remove(&hl->destroy.link);
+	wl_list_remove(&hl->link);
+	if (hub->kb_layer == hl) hub->kb_layer = NULL;
+	uint64_t id = up(hl);
+	free(hl);
+	if (hub->blood) hb_blood_layer_destroy(hub->blood, id);
+}
+
+static void on_new_layer_surface(struct wl_listener *l, void *data) {
+	struct hb_listener *b = wl_container_of(l, b, l);
+	struct hb_hub *hub = b->ctx;
+	struct wlr_layer_surface_v1 *lr = data;
+	if (!lr->output) {
+		if (wl_list_empty(&hub->outputs)) return;
+		struct hb_output *o = wl_container_of(hub->outputs.next, o, link);
+		lr->output = o->wlr;
+	}
+	struct hb_layer *hl = calloc(1, sizeof(*hl));
+	if (!hl) return;
+	hl->hub = hub;
+	hl->wlr = lr;
+	lr->data = hl;
+	unsigned li = lr->current.layer <= ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ?
+		lr->current.layer : ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+	hl->node = wlr_scene_subsurface_tree_create(&hub->layer_trees[li]->node, lr->surface);
+	hl->commit.notify = layer_commit;
+	wl_signal_add(&lr->surface->events.commit, &hl->commit);
+	hl->map.notify = layer_map;
+	wl_signal_add(&lr->events.map, &hl->map);
+	hl->unmap.notify = layer_unmap;
+	wl_signal_add(&lr->events.unmap, &hl->unmap);
+	hl->destroy.notify = layer_destroy;
+	wl_signal_add(&lr->events.destroy, &hl->destroy);
+	wl_list_insert(&hub->layers, &hl->link);
+	if (hub->blood) hb_blood_layer_new(hub->blood, up(hl));
+}
+
+/* Blood reads the current protocol state of a layer surface into out */
+int32_t hb_layer_read(uint64_t layer, struct hb_layer_info *out) {
+	struct hb_layer *hl = as(layer);
+	if (!hl || !out) return -1;
+	struct wlr_layer_surface_v1 *lr = hl->wlr;
+	out->mapped = lr->mapped ? 1 : 0;
+	out->layer = lr->current.layer;
+	out->anchor = lr->current.anchor;
+	out->kb = lr->current.keyboard_interactive;
+	out->exclusive = lr->current.exclusive_zone;
+	out->margin_top = (int32_t)lr->current.margin.top;
+	out->margin_right = (int32_t)lr->current.margin.right;
+	out->margin_bottom = (int32_t)lr->current.margin.bottom;
+	out->margin_left = (int32_t)lr->current.margin.left;
+	out->desired_w = (int32_t)lr->current.desired_width;
+	out->desired_h = (int32_t)lr->current.desired_height;
+	out->x = hl->x;
+	out->y = hl->y;
+	out->w = hl->w;
+	out->h = hl->h;
+	return 0;
+}
+
+/* Blood decided the box: move the scene node and send a configure when the size changed */
+int32_t hb_layer_configure(uint64_t layer, int32_t x, int32_t y, int32_t w, int32_t h) {
+	struct hb_layer *hl = as(layer);
+	if (!hl) return -1;
+	hl->x = x; hl->y = y; hl->w = w; hl->h = h;
+	wlr_scene_node_set_position(hl->node, x, y);
+	if (w <= 0 || h <= 0) return 0;
+	if (!hl->configured_once || hl->cfg_w != (uint32_t)w || hl->cfg_h != (uint32_t)h) {
+		wlr_layer_surface_v1_configure(hl->wlr, (uint32_t)w, (uint32_t)h);
+		hl->cfg_w = (uint32_t)w;
+		hl->cfg_h = (uint32_t)h;
+		hl->configured_once = 1;
+	}
+	return 0;
+}
+
+/* Blood gives the keyboard to a layer surface (on) or takes it away (off) */
+int32_t hb_layer_focus(uint64_t layer, int32_t on) {
+	struct hb_layer *hl = as(layer);
+	if (!hl) return -1;
+	struct hb_hub *hub = hl->hub;
+	if (on) {
+		struct wlr_keyboard *kb = wlr_seat_get_keyboard(hub->seat);
+		if (kb) {
+			wlr_seat_keyboard_notify_enter(hub->seat, hl->wlr->surface,
+				kb->keycodes, kb->num_keycodes, &kb->modifiers);
+		} else {
+			wlr_seat_keyboard_notify_enter(hub->seat, hl->wlr->surface, NULL, 0, NULL);
+		}
+		hub->kb_layer = hl;
+	} else if (hub->kb_layer == hl) {
+		hub->kb_layer = NULL;
+		wlr_seat_keyboard_notify_clear_focus(hub->seat);
+	}
+	return 0;
+}
+
+/* layer surface (or one of its popups) under layout coordinates x, y; 0 when none */
+uint64_t hb_layer_at(uint64_t hub_, double x, double y) {
+	struct hb_hub *hub = as(hub_);
+	double sx = 0, sy = 0;
+	struct wlr_scene_node *node = wlr_scene_node_at(&hub->scene->node, x, y, &sx, &sy);
+	if (!node || node->type != WLR_SCENE_NODE_SURFACE) return 0;
+	struct wlr_surface *surface = wlr_scene_surface_from_node(node)->surface;
+	int depth = 0;
+	while (surface && depth < 8) {
+		if (wlr_surface_is_layer_surface(surface)) {
+			struct wlr_layer_surface_v1 *lr = wlr_layer_surface_v1_from_wlr_surface(surface);
+			return (lr && lr->data) ? up(lr->data) : 0;
+		}
+		struct wlr_xdg_surface *xs = wlr_xdg_surface_from_wlr_surface(surface);
+		if (xs && xs->role == WLR_XDG_SURFACE_ROLE_POPUP && xs->popup && xs->popup->parent) {
+			surface = xs->popup->parent;
+			depth++;
+		} else {
+			break;
+		}
+	}
+	return 0;
+}
+
 /* ── registration ──────────────────────────────────────────────────────── */
 
 /* `target` is a wl_signal inside the hub's objects; we only accept the names below */
@@ -555,6 +755,7 @@ uint64_t hb_create(void) {
 	wl_list_init(&hub->views);
 	wl_list_init(&hub->outputs);
 	wl_list_init(&hub->keyboards);
+	wl_list_init(&hub->layers);
 	wl_list_init(&hub->listeners);
 
 	hub->display = wl_display_create();
@@ -575,9 +776,17 @@ uint64_t hb_create(void) {
 	wl_signal_add(&hub->backend->events.new_output, &hub->new_output);
 	hub->scene = wlr_scene_create();
 	wlr_scene_attach_output_layout(hub->scene, hub->layout);
+	/* back-to-front stacking: background, bottom, views, top, overlay */
+	hub->layer_trees[0] = wlr_scene_tree_create(&hub->scene->node);
+	hub->layer_trees[1] = wlr_scene_tree_create(&hub->scene->node);
+	hub->window_tree = wlr_scene_tree_create(&hub->scene->node);
+	hub->layer_trees[2] = wlr_scene_tree_create(&hub->scene->node);
+	hub->layer_trees[3] = wlr_scene_tree_create(&hub->scene->node);
 	hub->xdg_shell = wlr_xdg_shell_create(hub->display);
 	hub->new_xdg_surface.notify = handle_new_xdg_surface;
 	wl_signal_add(&hub->xdg_shell->events.new_surface, &hub->new_xdg_surface);
+	hub->layer_shell = wlr_layer_shell_v1_create(hub->display);
+	attach(hub, &hub->layer_shell->events.new_surface, on_new_layer_surface, NULL);
 	hub->cursor = wlr_cursor_create();
 	wlr_cursor_attach_output_layout(hub->cursor, hub->layout);
 	hub->cursor_mgr = wlr_xcursor_manager_create(NULL, 24);

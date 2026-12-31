@@ -27,3 +27,5 @@ gen "$P/staging/content-type/content-type-v1.xml" content-type-v1-protocol.h
 # wlroots' own test protocols (vendored as XML from wlroots 0.15.1), used by tools/vpointer.c
 gen "$(pwd)/wlr-virtual-pointer-unstable-v1.xml" wlr-virtual-pointer-unstable-v1-protocol.h
 gen "$(pwd)/wlr-virtual-keyboard-unstable-v1.xml" wlr-virtual-keyboard-unstable-v1-protocol.h
+# layer shell: bundled with wlroots (bars, launchers, wallpapers)
+gen "$(pwd)/wlr-layer-shell-unstable-v1.xml" wlr-layer-shell-unstable-v1-protocol.h

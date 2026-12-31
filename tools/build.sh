@@ -1,5 +1,5 @@
 #!/bin/sh
-# build.sh — build the virtual pointer/keyboard test client (tools/gen/vpointer).
+# build.sh — build the test clients: vpointer (virtual pointer/keyboard) and vlayer (layer shell).
 # Needs wayland-scanner, wayland-client and xkbcommon (dev packages). Run ./proto/gen.sh first.
 set -eu
 cd "$(dirname "$0")/.."
@@ -13,3 +13,13 @@ cc -O1 -Wall -Wextra tools/vpointer.c \
 	"$G/wlr-virtual-pointer-unstable-v1.c" "$G/virtual-keyboard-unstable-v1.c" \
 	-I"$G" $(pkg-config --cflags --libs wayland-client xkbcommon) -o "$G/vpointer"
 echo "built $G/vpointer"
+# vlayer — layer-shell test client (bars, launchers, prompts)
+wayland-scanner client-header proto/wlr-layer-shell-unstable-v1.xml "$G/wlr-layer-shell-unstable-v1-client-protocol.h"
+wayland-scanner private-code proto/wlr-layer-shell-unstable-v1.xml "$G/wlr-layer-shell-unstable-v1.c"
+# the layer-shell protocol header mentions xdg_popup, so its code is needed to link
+wayland-scanner client-header /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "$G/xdg-shell-client-protocol.h"
+wayland-scanner private-code /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "$G/xdg-shell-protocol.c"
+cc -O1 -Wall -Wextra tools/vlayer.c \
+	"$G/wlr-layer-shell-unstable-v1.c" "$G/xdg-shell-protocol.c" \
+	-I"$G" $(pkg-config --cflags --libs wayland-client) -o "$G/vlayer"
+echo "built $G/vlayer"

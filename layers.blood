@@ -1,0 +1,189 @@
+// Layer-shell policy: where bars, launchers and wallpapers go, and how much of
+// the output they may reserve. Pure geometry and protocol constants only; the
+// C bridge reads wlroots' layer-surface state into a LayerInfo for us.
+//
+// Mirrors wlr-layer-shell-unstable-v1 (wlroots 0.15):
+//   anchors  top=1 bottom=2 left=4 right=8
+//   layers   background=0 bottom=1 top=2 overlay=3
+//   keyboard none=0 exclusive=1 on_demand=2
+
+namespace hyprblood
+
+pub const MAX_LAYERS: u64 = 32
+
+pub const ANCHOR_TOP: u32 = 1
+pub const ANCHOR_BOTTOM: u32 = 2
+pub const ANCHOR_LEFT: u32 = 4
+pub const ANCHOR_RIGHT: u32 = 8
+
+pub const LAYER_BACKGROUND: u32 = 0
+pub const LAYER_BOTTOM: u32 = 1
+pub const LAYER_TOP: u32 = 2
+pub const LAYER_OVERLAY: u32 = 3
+
+pub const KB_NONE: u32 = 0
+pub const KB_EXCLUSIVE: u32 = 1
+pub const KB_ON_DEMAND: u32 = 2
+
+/// Snapshot of one layer surface as the bridge sees it (`hb_layer_read` fills a
+/// `LayerInfo *`; the field order must match the C struct in bridge.c).
+@repr(C) @derive(Copy)
+pub struct LayerInfo {
+    mapped: u32,
+    layer: u32,
+    anchor: u32,
+    kb: u32,
+    exclusive: i32,
+    margin_top: i32,
+    margin_right: i32,
+    margin_bottom: i32,
+    margin_left: i32,
+    desired_w: i32,
+    desired_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// One layer surface tracked by the compositor. `handle` is the bridge's id.
+@repr(C) @derive(Copy)
+pub struct LayerSlot {
+    present: u32,
+    handle: u64,
+    info: LayerInfo,
+}
+
+pub fn empty_info() -> LayerInfo {
+    LayerInfo {
+        mapped: 0, layer: 0, anchor: 0, kb: 0, exclusive: 0,
+        margin_top: 0, margin_right: 0, margin_bottom: 0, margin_left: 0,
+        desired_w: 0, desired_h: 0, x: 0, y: 0, w: 0, h: 0,
+    }
+}
+
+pub fn empty_layer() -> LayerSlot {
+    LayerSlot { present: 0, handle: 0, info: empty_info() }
+}
+
+/// Which edge a surface's exclusive zone applies to, or 0 when it applies to none.
+/// The protocol only honours a positive zone when the surface is anchored to one
+/// edge, or to that edge plus both perpendicular edges (a full-width bar).
+pub fn exclusive_edge(anchor: u32) -> u32 {
+    let v = anchor & (ANCHOR_TOP | ANCHOR_BOTTOM)
+    let h = anchor & (ANCHOR_LEFT | ANCHOR_RIGHT)
+    let both_h = ANCHOR_LEFT | ANCHOR_RIGHT
+    let both_v = ANCHOR_TOP | ANCHOR_BOTTOM
+    if v == ANCHOR_TOP && (h == 0 || h == both_h) {
+        ANCHOR_TOP
+    } else if v == ANCHOR_BOTTOM && (h == 0 || h == both_h) {
+        ANCHOR_BOTTOM
+    } else if h == ANCHOR_LEFT && (v == 0 || v == both_v) {
+        ANCHOR_LEFT
+    } else if h == ANCHOR_RIGHT && (v == 0 || v == both_v) {
+        ANCHOR_RIGHT
+    } else {
+        0
+    }
+}
+
+/// Pixels a surface reserves on its exclusive edge: the zone plus the margin on
+/// that edge (the protocol counts the margin as part of the exclusive zone).
+/// Zero when the surface reserves nothing.
+pub fn exclusive_reserve(info: LayerInfo) -> i32 {
+    if info.exclusive <= 0 {
+        0
+    } else {
+        let e = exclusive_edge(info.anchor)
+        if e == ANCHOR_TOP {
+            info.exclusive + info.margin_top
+        } else if e == ANCHOR_BOTTOM {
+            info.exclusive + info.margin_bottom
+        } else if e == ANCHOR_LEFT {
+            info.exclusive + info.margin_left
+        } else if e == ANCHOR_RIGHT {
+            info.exclusive + info.margin_right
+        } else {
+            0
+        }
+    }
+}
+
+/// Subtract a surface's exclusive zone from `usable`. A zone that would leave no
+/// room at all is ignored, so tiling can never collapse to a zero rectangle.
+pub fn apply_exclusive(usable: Geo, info: LayerInfo) -> Geo {
+    let r = exclusive_reserve(info)
+    let e = exclusive_edge(info.anchor)
+    if r <= 0 {
+        usable
+    } else if e == ANCHOR_TOP && r < usable.h {
+        Geo { x: usable.x, y: usable.y + r, w: usable.w, h: usable.h - r }
+    } else if e == ANCHOR_BOTTOM && r < usable.h {
+        Geo { x: usable.x, y: usable.y, w: usable.w, h: usable.h - r }
+    } else if e == ANCHOR_LEFT && r < usable.w {
+        Geo { x: usable.x + r, y: usable.y, w: usable.w - r, h: usable.h }
+    } else if e == ANCHOR_RIGHT && r < usable.w {
+        Geo { x: usable.x, y: usable.y, w: usable.w - r, h: usable.h }
+    } else {
+        usable
+    }
+}
+
+/// Where a layer surface goes. `usable` is the output minus everything reserved
+/// so far; `full` is the whole output box. A surface with exclusive zone -1
+/// (wallpapers) ignores the bars and is laid out against `full`. Margins only
+/// apply on edges the surface is anchored to. A dimension is the client's
+/// desired size unless the surface is anchored to both opposite edges, in which
+/// case it stretches and the margins are subtracted. Returns a zero-size rect
+/// when there is nothing to show.
+pub fn layer_box(info: LayerInfo, usable: Geo, full: Geo) -> Geo {
+    let area = if info.exclusive < 0 { full } else { usable }
+    let horiz = ANCHOR_LEFT | ANCHOR_RIGHT
+    let vert = ANCHOR_TOP | ANCHOR_BOTTOM
+    let left = (info.anchor & ANCHOR_LEFT) != 0
+    let right = (info.anchor & ANCHOR_RIGHT) != 0
+    let top = (info.anchor & ANCHOR_TOP) != 0
+    let bottom = (info.anchor & ANCHOR_BOTTOM) != 0
+    if area.w <= 0 || area.h <= 0 {
+        Geo { x: area.x, y: area.y, w: 0, h: 0 }
+    } else {
+        let w = if (info.anchor & horiz) == horiz {
+            area.w - info.margin_left - info.margin_right
+        } else if info.desired_w > 0 {
+            info.desired_w
+        } else {
+            0
+        }
+        let h = if (info.anchor & vert) == vert {
+            area.h - info.margin_top - info.margin_bottom
+        } else if info.desired_h > 0 {
+            info.desired_h
+        } else {
+            0
+        }
+        // a fixed size never grows past the room left between the margins
+        let cap_w = area.w - (if left { info.margin_left } else { 0 }) - (if right { info.margin_right } else { 0 })
+        let cap_h = area.h - (if top { info.margin_top } else { 0 }) - (if bottom { info.margin_bottom } else { 0 })
+        let cw = if w > cap_w { cap_w } else { w }
+        let ch = if h > cap_h { cap_h } else { h }
+        if cw <= 0 || ch <= 0 {
+            Geo { x: area.x, y: area.y, w: 0, h: 0 }
+        } else {
+            let x = if left {
+                area.x + info.margin_left
+            } else if right {
+                area.x + area.w - info.margin_right - cw
+            } else {
+                area.x + (area.w - cw) / 2
+            }
+            let y = if top {
+                area.y + info.margin_top
+            } else if bottom {
+                area.y + area.h - info.margin_bottom - ch
+            } else {
+                area.y + (area.h - ch) / 2
+            }
+            Geo { x: x, y: y, w: cw, h: ch }
+        }
+    }
+}

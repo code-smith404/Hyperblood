@@ -1,6 +1,7 @@
-// hyprblood compositor policy: windows, focus, workspaces, keybindings and
-// pointer grabs. All the decisions a window manager makes live here; the C
-// bridge only reports events and performs the wlroots calls this file asks for.
+// hyprblood compositor policy: windows, focus, workspaces, keybindings, pointer
+// grabs and layer-shell surfaces (bars, launchers, wallpapers). All the
+// decisions a window manager makes live here; the C bridge only reports events
+// and performs the wlroots calls this file asks for.
 //
 // Keybindings (SUPER = LOGO). Keys are matched by XKB keysym, like Hyprland's
 // bind = SUPER, KEY, action, so they work with any keymap, Shift and virtual keyboards:
@@ -102,6 +103,12 @@ pub struct State {
     out_y: i32,
     out_w: i32,
     out_h: i32,
+    usable_x: i32,
+    usable_y: i32,
+    usable_w: i32,
+    usable_h: i32,
+    layers: [LayerSlot; 32],
+    kb_layer: u64,
     grab_mode: u32,
     resize_edges: u32,
     grab_view: u64,
@@ -130,6 +137,12 @@ pub fn new_state(hub: u64) -> State {
         out_y: 0,
         out_w: 0,
         out_h: 0,
+        usable_x: 0,
+        usable_y: 0,
+        usable_w: 0,
+        usable_h: 0,
+        layers: [empty_layer(); 32],
+        kb_layer: 0,
         grab_mode: GRAB_NONE,
         resize_edges: 0,
         grab_view: 0,
@@ -307,6 +320,12 @@ pub fn apply_layout(mut s: State, ws: u32) needs { Hub } {
     } else {
         let fs = fullscreen_on(s, ws)
         let n = ws_tiled_count(s, ws)
+        // tiled windows live in the usable area: the output minus bar struts
+        let has_usable = s.usable_w > 0 && s.usable_h > 0
+        let ux = if has_usable { s.usable_x } else { s.out_x }
+        let uy = if has_usable { s.usable_y } else { s.out_y }
+        let uw = if has_usable { s.usable_w } else { s.out_w }
+        let uh = if has_usable { s.usable_h } else { s.out_h }
         let rank: u64 = 0
         let parked: i32 = 0
         let i: u64 = 0
@@ -327,7 +346,7 @@ pub fn apply_layout(mut s: State, ws: u32) needs { Hub } {
                     }
                 } else if s.views[i].ws == ws {
                     if s.views[i].floating == 0 {
-                        let g = tile_rect(rank, n, s.out_x, s.out_y, s.out_w, s.out_h)
+                        let g = tile_rect(rank, n, ux, uy, uw, uh)
                         s.views[i].x = g.x
                         s.views[i].y = g.y
                         s.views[i].w = g.w
@@ -351,8 +370,9 @@ pub fn apply_layout(mut s: State, ws: u32) needs { Hub } {
 // ── focus & workspaces ──────────────────────────────────────────────────────
 
 pub fn focus_view(mut s: State, handle: u64) needs { Hub } {
-    if s.focused != handle {
+    if s.focused != handle || s.kb_layer != 0 {
         s.focused = handle
+        s.kb_layer = 0
         let _ = Hub.focus_view(s.hub, handle)
     }
 }
@@ -533,7 +553,7 @@ pub fn handle_motion(mut s: State, time: u32) needs { Hub } {
     }
 }
 
-pub fn handle_button(mut s: State, time: u32, button: u32, state: u32, view: u64, mods: u32) needs { Hub } {
+pub fn handle_button(mut s: State, time: u32, button: u32, state: u32, view: u64, layer: u64, mods: u32) needs { Hub } {
     if state == BTN_STATE_PRESSED {
         if (mods & MOD_LOGO) != 0 && view != 0 && button == BTN_LEFT {
             begin_move(mut s, view)
@@ -553,9 +573,12 @@ pub fn handle_button(mut s: State, time: u32, button: u32, state: u32, view: u64
             }
             begin_resize(mut s, view, edges)
         } else {
-            // ordinary click: focus the window under the cursor, then the client gets the press
+            // ordinary click: focus the window under the cursor (or give the keyboard to a
+            // layer surface that asked for it), then the client gets the press
             if view != 0 {
                 focus_view(mut s, view)
+            } else if layer != 0 {
+                layer_click(mut s, layer)
             }
             Hub.pointer_button_forward(s.hub, time, button, state)
         }
@@ -577,6 +600,192 @@ pub fn handle_button(mut s: State, time: u32, button: u32, state: u32, view: u64
     }
 }
 
+// ── layer shell: bars, launchers, wallpapers ────────────────────────────────
+
+/// Slot index of layer `handle`, or -1 when it is not tracked.
+pub fn find_layer(s: State, handle: u64) -> i64 {
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < MAX_LAYERS && found < 0 {
+        if s.layers[i].present != 0 && s.layers[i].handle == handle {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// First free layer slot index, or -1 when all 32 are taken.
+pub fn free_layer(s: State) -> i64 {
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < MAX_LAYERS && found < 0 {
+        if s.layers[i].present == 0 {
+            found = i.to_i64()
+        }
+        i += 1
+    }
+    found
+}
+
+/// Slot for layer `handle`: its existing slot, else the first free one.
+pub fn layer_slot_for(mut s: State, handle: u64) -> i64 {
+    let existing = find_layer(s, handle)
+    if existing >= 0 {
+        existing
+    } else {
+        let free = free_layer(s)
+        if free >= 0 {
+            s.layers[free.to_u64()] = empty_layer()
+            s.layers[free.to_u64()].present = 1
+            s.layers[free.to_u64()].handle = handle
+        }
+        free
+    }
+}
+
+/// Pull the bridge's current protocol state for layer `i` into the table.
+fn read_layer(mut s: State, i: u64) needs { Hub } {
+    let h = s.layers[i].handle
+    let info = empty_info()
+    let rc = Hub.layer_read(h, mut info)
+    if rc == 0 {
+        s.layers[i] = LayerSlot { present: 1, handle: h, info: info }
+    }
+}
+
+/// Lay out every tracked layer surface on the output and recompute the usable
+/// area: the output minus the exclusive zones of mapped layer surfaces (a bar
+/// reserves its edge, a wallpaper with exclusive zone -1 reserves nothing and
+/// is laid out against the whole output). Layers are arranged back to front so
+/// a bar on the top layer shrinks the space for the tiling below it, never the
+/// wallpaper underneath. Re-tiles the workspace when the usable area changes.
+pub fn arrange_layers(mut s: State) needs { Hub } {
+    if s.out_w > 0 && s.out_h > 0 {
+        let full = Geo { x: s.out_x, y: s.out_y, w: s.out_w, h: s.out_h }
+        let usable = full
+        let lid: u32 = LAYER_BACKGROUND
+        while lid <= LAYER_OVERLAY {
+            let i: u64 = 0
+            while i < MAX_LAYERS {
+                if s.layers[i].present != 0 && s.layers[i].info.layer == lid {
+                    let g = layer_box(s.layers[i].info, usable, full)
+                    let _ = Hub.layer_configure(s.layers[i].handle, g.x, g.y, g.w, g.h)
+                    s.layers[i].info.x = g.x
+                    s.layers[i].info.y = g.y
+                    s.layers[i].info.w = g.w
+                    s.layers[i].info.h = g.h
+                }
+                i += 1
+            }
+            // once a layer is placed, its exclusive zones shrink the room for the layers above
+            let j: u64 = 0
+            while j < MAX_LAYERS {
+                if s.layers[j].present != 0 && s.layers[j].info.mapped != 0 && s.layers[j].info.layer == lid {
+                    usable = apply_exclusive(usable, s.layers[j].info)
+                }
+                j += 1
+            }
+            lid += 1
+        }
+        // bars that would swallow the whole output are ignored rather than leaving no room
+        let final = if usable.w < 1 || usable.h < 1 { full } else { usable }
+        if final.x != s.usable_x || final.y != s.usable_y || final.w != s.usable_w || final.h != s.usable_h {
+            s.usable_x = final.x
+            s.usable_y = final.y
+            s.usable_w = final.w
+            s.usable_h = final.h
+            apply_layout(mut s, s.ws)
+        }
+    }
+}
+
+/// Give the keyboard to a layer surface (a launcher or a prompt that asked for
+/// keyboard interactivity). The focused window stays "focused" for keybindings
+/// such as SUPER+Q and gets the keyboard back once the layer goes away.
+pub fn focus_layer(mut s: State, layer: u64) needs { Hub } {
+    s.kb_layer = layer
+    let _ = Hub.layer_focus(layer, 1)
+}
+
+/// A plain click on a layer surface: if the surface asked for keyboard input,
+/// it takes the keyboard.
+pub fn layer_click(mut s: State, layer: u64) needs { Hub } {
+    let idx = find_layer(s, layer)
+    if idx >= 0 && s.layers[idx.to_u64()].info.kb != KB_NONE {
+        focus_layer(mut s, layer)
+    }
+}
+
+/// Take the keyboard back from layer `layer` when it unmaps or is destroyed and
+/// hand it to the focused window again.
+fn release_layer_kb(mut s: State, layer: u64) needs { Hub } {
+    if s.kb_layer == layer {
+        s.kb_layer = 0
+        let _ = Hub.layer_focus(layer, 0)
+        if s.focused != 0 {
+            let _ = Hub.focus_view(s.hub, s.focused)
+        }
+    }
+}
+
+pub fn handle_layer_new(mut s: State, layer: u64) needs { Hub } {
+    let idx = layer_slot_for(mut s, layer)
+    if idx < 0 {
+        Hub.log(c"layer table is full, ignoring the new layer surface")
+    } else {
+        let i = idx.to_u64()
+        read_layer(mut s, i)
+        arrange_layers(mut s)
+    }
+}
+
+pub fn handle_layer_commit(mut s: State, layer: u64) needs { Hub } {
+    let idx = find_layer(s, layer)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        read_layer(mut s, i)
+        arrange_layers(mut s)
+    }
+}
+
+pub fn handle_layer_map(mut s: State, layer: u64) needs { Hub } {
+    let idx = find_layer(s, layer)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        read_layer(mut s, i)
+        arrange_layers(mut s)
+        // an exclusive-keyboard layer (a launcher on the overlay layer, say) takes the keyboard
+        if s.layers[i].info.kb == KB_EXCLUSIVE {
+            focus_layer(mut s, layer)
+        }
+        Hub.log(c"layer surface mapped")
+    }
+}
+
+pub fn handle_layer_unmap(mut s: State, layer: u64) needs { Hub } {
+    let idx = find_layer(s, layer)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        read_layer(mut s, i)
+        s.layers[i].info.mapped = 0
+        release_layer_kb(mut s, layer)
+        arrange_layers(mut s)
+        Hub.log(c"layer surface unmapped")
+    }
+}
+
+pub fn handle_layer_destroy(mut s: State, layer: u64) needs { Hub } {
+    let idx = find_layer(s, layer)
+    if idx >= 0 {
+        let i = idx.to_u64()
+        release_layer_kb(mut s, layer)
+        s.layers[i] = empty_layer()
+        arrange_layers(mut s)
+        Hub.log(c"layer surface destroyed")
+    }
+}
+
 // ── window events ───────────────────────────────────────────────────────────
 
 pub fn handle_output(mut s: State, output: u64) needs { Hub } {
@@ -587,6 +796,7 @@ pub fn handle_output(mut s: State, output: u64) needs { Hub } {
         s.out_y = 0
         s.out_w = w
         s.out_h = h
+        arrange_layers(mut s)
         apply_layout(mut s, s.ws)
         Hub.log(c"output added")
     }
@@ -754,8 +964,33 @@ pub fn on_motion(mut s: State, time: u32) {
 }
 
 @export("hb_blood_button")
-pub fn on_button(mut s: State, time: u32, button: u32, state: u32, view: u64, mods: u32) {
-    provide { Hub } { handle_button(mut s, time, button, state, view, mods) }
+pub fn on_button(mut s: State, time: u32, button: u32, state: u32, view: u64, layer: u64, mods: u32) {
+    provide { Hub } { handle_button(mut s, time, button, state, view, layer, mods) }
+}
+
+@export("hb_blood_layer_new")
+pub fn on_layer_new(mut s: State, layer: u64) {
+    provide { Hub } { handle_layer_new(mut s, layer) }
+}
+
+@export("hb_blood_layer_commit")
+pub fn on_layer_commit(mut s: State, layer: u64) {
+    provide { Hub } { handle_layer_commit(mut s, layer) }
+}
+
+@export("hb_blood_layer_map")
+pub fn on_layer_map(mut s: State, layer: u64) {
+    provide { Hub } { handle_layer_map(mut s, layer) }
+}
+
+@export("hb_blood_layer_unmap")
+pub fn on_layer_unmap(mut s: State, layer: u64) {
+    provide { Hub } { handle_layer_unmap(mut s, layer) }
+}
+
+@export("hb_blood_layer_destroy")
+pub fn on_layer_destroy(mut s: State, layer: u64) {
+    provide { Hub } { handle_layer_destroy(mut s, layer) }
 }
 
 @export("hb_blood_key")

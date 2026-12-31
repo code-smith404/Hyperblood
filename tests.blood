@@ -160,3 +160,165 @@ test "workspace counts include only mapped tiled windows on that workspace" {
     assert first_on_ws(s, 2) == 0x30
     assert first_on_ws(s, 3) == 0
 }
+
+// A layer surface with the defaults every layer test starts from: unmapped,
+// no anchors, no margins, no exclusive zone, no desired size.
+fn layer_with(layer: u32, anchor: u32, exclusive: i32, desired_w: i32, desired_h: i32) -> LayerInfo {
+    let i = empty_info()
+    i.mapped = 1
+    i.layer = layer
+    i.anchor = anchor
+    i.exclusive = exclusive
+    i.desired_w = desired_w
+    i.desired_h = desired_h
+    i
+}
+
+test "exclusive zones count only on one edge or edge plus both perpendicular ones" {
+    assert exclusive_edge(ANCHOR_TOP) == ANCHOR_TOP
+    assert exclusive_edge(ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT) == ANCHOR_TOP
+    assert exclusive_edge(ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT) == ANCHOR_BOTTOM
+    assert exclusive_edge(ANCHOR_LEFT) == ANCHOR_LEFT
+    assert exclusive_edge(ANCHOR_LEFT | ANCHOR_TOP | ANCHOR_BOTTOM) == ANCHOR_LEFT
+    assert exclusive_edge(ANCHOR_RIGHT | ANCHOR_TOP | ANCHOR_BOTTOM) == ANCHOR_RIGHT
+    // corner or opposite-edge anchors reserve nothing
+    assert exclusive_edge(ANCHOR_TOP | ANCHOR_LEFT) == 0
+    assert exclusive_edge(ANCHOR_TOP | ANCHOR_BOTTOM) == 0
+    assert exclusive_edge(0) == 0
+}
+
+test "exclusive reserve adds the margin on the reserved edge only" {
+    let bar = layer_with(LAYER_TOP, ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT, 30, 0, 30)
+    bar.margin_top = 4
+    bar.margin_bottom = 9
+    assert exclusive_reserve(bar) == 34
+    let left = layer_with(LAYER_BOTTOM, ANCHOR_LEFT, 50, 50, 0)
+    left.margin_left = 6
+    assert exclusive_reserve(left) == 56
+    // zone -1 means "ignore my struts" (wallpapers), zero reserves nothing
+    let wallpaper = layer_with(LAYER_BACKGROUND, ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT, -1, 0, 0)
+    assert exclusive_reserve(wallpaper) == 0
+    let plain = layer_with(LAYER_TOP, ANCHOR_TOP, 0, 0, 30)
+    assert exclusive_reserve(plain) == 0
+    // a positive zone on a corner anchor is not honoured
+    let corner = layer_with(LAYER_OVERLAY, ANCHOR_TOP | ANCHOR_LEFT, 40, 100, 100)
+    assert exclusive_reserve(corner) == 0
+}
+
+test "apply_exclusive shrinks the usable area from the right edge" {
+    let screen = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let top = layer_with(LAYER_TOP, ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT, 30, 0, 30)
+    top.margin_top = 4
+    let a = apply_exclusive(screen, top)
+    assert a.x == 0 && a.y == 34 && a.w == 1280 && a.h == 686
+
+    let bottom = layer_with(LAYER_TOP, ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT, 40, 0, 40)
+    let b = apply_exclusive(a, bottom)
+    assert b.x == 0 && b.y == 34 && b.w == 1280 && b.h == 646
+
+    let left = layer_with(LAYER_TOP, ANCHOR_LEFT, 50, 50, 0)
+    let c = apply_exclusive(b, left)
+    assert c.x == 50 && c.y == 34 && c.w == 1230 && c.h == 646
+
+    let right = layer_with(LAYER_TOP, ANCHOR_RIGHT, 20, 20, 0)
+    let d = apply_exclusive(c, right)
+    assert d.x == 50 && d.y == 34 && d.w == 1210 && d.h == 646
+
+    // a wallpaper (zone -1) and a no-zone overlay leave the area alone
+    let wallpaper = layer_with(LAYER_BACKGROUND, ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT, -1, 0, 0)
+    let e = apply_exclusive(d, wallpaper)
+    assert e.x == d.x && e.y == d.y && e.w == d.w && e.h == d.h
+}
+
+test "apply_exclusive ignores a zone that would swallow the whole output" {
+    let screen = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let huge_top = layer_with(LAYER_TOP, ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT, 720, 0, 720)
+    let a = apply_exclusive(screen, huge_top)
+    assert a.x == 0 && a.y == 0 && a.w == 1280 && a.h == 720
+    let huge_left = layer_with(LAYER_TOP, ANCHOR_LEFT, 2000, 2000, 0)
+    let b = apply_exclusive(screen, huge_left)
+    assert b.x == 0 && b.y == 0 && b.w == 1280 && b.h == 720
+}
+
+test "a wallpaper covers the whole output even under a bar" {
+    let full = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let usable = Geo { x: 0, y: 34, w: 1280, h: 686 }
+    let wallpaper = layer_with(LAYER_BACKGROUND, ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT, -1, 0, 0)
+    let g = layer_box(wallpaper, usable, full)
+    assert g.x == 0 && g.y == 0 && g.w == 1280 && g.h == 720
+}
+
+test "a bar stretches across the top and margins inset it" {
+    let full = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let bar = layer_with(LAYER_TOP, ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT, 30, 0, 30)
+    let g = layer_box(bar, full, full)
+    assert g.x == 0 && g.y == 0 && g.w == 1280 && g.h == 30
+    bar.margin_top = 4
+    bar.margin_left = 8
+    bar.margin_right = 8
+    let h2 = layer_box(bar, full, full)
+    assert h2.x == 8 && h2.y == 4 && h2.w == 1264 && h2.h == 30
+}
+
+test "a bottom bar sits against the usable area, not under the top bar" {
+    let full = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let usable = Geo { x: 0, y: 30, w: 1280, h: 690 }
+    let bar = layer_with(LAYER_TOP, ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT, 40, 0, 40)
+    let g = layer_box(bar, usable, full)
+    assert g.x == 0 && g.y == 680 && g.w == 1280 && g.h == 40
+}
+
+test "a launcher is centred or pinned by its anchors and margins" {
+    let full = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let launcher = layer_with(LAYER_OVERLAY, 0, 0, 400, 300)
+    let c = layer_box(launcher, full, full)
+    assert c.x == 440 && c.y == 210 && c.w == 400 && c.h == 300
+
+    let menu = layer_with(LAYER_OVERLAY, ANCHOR_BOTTOM | ANCHOR_RIGHT, 0, 200, 100)
+    menu.margin_right = 10
+    menu.margin_bottom = 20
+    let m = layer_box(menu, full, full)
+    assert m.x == 1070 && m.y == 600 && m.w == 200 && m.h == 100
+}
+
+test "a fixed layer size is clamped to the room left and zero means nothing to show" {
+    let full = Geo { x: 0, y: 0, w: 1280, h: 720 }
+    let big = layer_with(LAYER_OVERLAY, ANCHOR_TOP | ANCHOR_LEFT, 0, 2000, 2000)
+    let g = layer_box(big, full, full)
+    assert g.x == 0 && g.y == 0 && g.w == 1280 && g.h == 720
+
+    let unsized = layer_with(LAYER_TOP, ANCHOR_TOP, 0, 0, 0)
+    let z = layer_box(unsized, full, full)
+    assert z.w == 0 && z.h == 0
+
+    let empty = Geo { x: 0, y: 0, w: 0, h: 0 }
+    let none = layer_box(big, empty, empty)
+    assert none.w == 0 && none.h == 0
+}
+
+test "the layer table finds, reuses and frees slots" {
+    let s = new_state(0)
+    assert find_layer(s, 0x900) == -1
+    assert free_layer(s) == 0
+    let a = layer_slot_for(mut s, 0x900)
+    let b = layer_slot_for(mut s, 0xa00)
+    assert a == 0 && b == 1
+    assert find_layer(s, 0x900) == 0
+    assert find_layer(s, 0xa00) == 1
+    assert layer_slot_for(mut s, 0x900) == 0
+    assert s.layers[0].present == 1 && s.layers[0].handle == 0x900
+    assert s.layers[2].present == 0
+    s.layers[0] = empty_layer()
+    assert find_layer(s, 0x900) == -1
+    assert layer_slot_for(mut s, 0xb00) == 0
+
+    // fill the table: the 33rd layer has nowhere to go
+    let t = new_state(0)
+    let i: u64 = 0
+    while i < MAX_LAYERS {
+        assert layer_slot_for(mut t, i + 1) == i.to_i64()
+        i += 1
+    }
+    assert free_layer(t) == -1
+    assert layer_slot_for(mut t, 0xffff) == -1
+}
