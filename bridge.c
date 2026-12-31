@@ -252,6 +252,8 @@ static void view_map(struct wl_listener *l, void *data) {
 	/* a client that asked to start maximized did so before it had a slot */
 	if (v->xdg && v->xdg->toplevel && v->xdg->toplevel->requested.maximized &&
 			v->hub->blood) hb_blood_request_maximize(v->hub->blood, up(v), 1);
+	if (v->x11 && v->x11->maximized_vert && v->x11->maximized_horz &&
+			v->hub->blood) hb_blood_request_maximize(v->hub->blood, up(v), 1);
 }
 
 static void view_unmap(struct wl_listener *l, void *data) {
@@ -270,8 +272,8 @@ static void view_destroy(struct wl_listener *l, void *data) {
 	wl_list_remove(&v->destroy.link);
 	wl_list_remove(&v->request_move.link);
 	wl_list_remove(&v->request_resize.link);
+	wl_list_remove(&v->request_maximize.link);
 	if (v->x11) wl_list_remove(&v->request_configure.link);
-	else wl_list_remove(&v->request_maximize.link);
 	wl_list_remove(&v->link);
 	if (hub->focused == v) hub->focused = NULL;
 	uint64_t id = up(v);
@@ -298,7 +300,10 @@ static void view_request_resize(struct wl_listener *l, void *data) {
 static void view_request_maximize(struct wl_listener *l, void *data) {
 	(void)data;
 	struct hb_view *v = wl_container_of(l, v, request_maximize);
-	int on = (v->xdg && v->xdg->toplevel && v->xdg->toplevel->requested.maximized) ? 1 : 0;
+	int on = 0;
+	if (v->xdg) on = (v->xdg->toplevel && v->xdg->toplevel->requested.maximized) ? 1 : 0;
+	else if (v->x11) on = (v->x11->maximized_vert && v->x11->maximized_horz) ? 1 : 0;
+	else return;
 	if (v->hub->blood) hb_blood_request_maximize(v->hub->blood, up(v), (uint32_t)on);
 }
 
@@ -434,6 +439,8 @@ static void handle_new_x11_surface(struct wl_listener *l, void *data) {
 	wl_signal_add(&xs->events.request_resize, &v->request_resize);
 	v->request_configure.notify = view_request_configure;
 	wl_signal_add(&xs->events.request_configure, &v->request_configure);
+	v->request_maximize.notify = view_request_maximize;
+	wl_signal_add(&xs->events.request_maximize, &v->request_maximize);
 	wl_list_insert(&hub->views, &v->link);
 }
 
@@ -495,6 +502,7 @@ int32_t hb_view_set_maximized(uint64_t view, int32_t on) {
 	struct hb_view *v = as(view);
 	if (!v) return -1;
 	if (v->xdg) wlr_xdg_toplevel_set_maximized(v->xdg, on != 0);
+	else if (v->x11) wlr_xwayland_surface_set_maximized(v->x11, on != 0);
 	return 0;
 }
 

@@ -357,6 +357,18 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
     usable area below the 30px bar) and `grim` shows it at (0,30)–(1279,719); the second
     click logs `requested unmaximize` and `client unmaximized a window`, the client is
     configured back to 1268x678 and `grim` shows it tiled again at (6,36)–(1273,713).
+  - X11 client-requested maximize, with a small Xlib test client (`/tmp/vmax.c` in the
+    test run, not committed) that sends a `_NET_WM_STATE` client message (add/remove
+    `_NET_WM_STATE_MAXIMIZED_VERT` + `_NET_WM_STATE_MAXIMIZED_HORZ`) on a left click, like
+    a titlebar maximize button. With the 30px bar and the window tiled at (6,36)–(1273,713),
+    the first click logs `requested maximize`, the compositor logs `client maximized a
+    window`, the client is configured to 1280x690 at (0,30) and `grim` shows it at
+    (0,30)–(1279,719) (artifact `artifacts/xwayland-maximized.png`); `xprop` on the X window
+    while maximized reports `_NET_WM_STATE(ATOM) = _NET_WM_STATE_MAXIMIZED_VERT,
+    _NET_WM_STATE_MAXIMIZED_HORZ, _NET_WM_STATE_FOCUSED`. The second click logs `requested
+    unmaximize` and `client unmaximized a window`, the client is configured back to
+    1268x678 at (6,36), and `grim` shows it tiled again at (6,36)–(1273,713). `SUPER+Q`
+    then closes it (`close requested`, unmapped, destroyed) with the compositor still alive.
   - Regression after the XWayland change (xdg path): `vwin flip` popup still flips to
     (895,505)–(1094,644), an item click closes it from the client side, and a SUPER-drag
     still moves the window from x=6 to x=306; `blood test` 33/33, `blood lint` clean.
@@ -388,8 +400,9 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   policy, drag-and-drop / clipboard between X11 and Wayland not checked).
 - Maximize: a client-maximized view fills the usable area (below bars, like tiling) and
   stays out of the tiling; it is not a separate "maximized" state on top of fullscreen, a
-  maximized view is not restored to a pre-maximize size when the output resizes, and only
-  xdg toplevels request it (X11 maximize requests via `_NET_WM_STATE` are not handled).
+  maximized view is not restored to a pre-maximize size when the output resizes, and an
+  X11 maximize request only counts when both maximize atoms are set (half-vertical or
+  half-horizontal maximize through `_NET_WM_STATE` is treated as not maximized).
 - Everything that makes Hyprland Hyprland beyond tiling is still open: animations,
   per-window rules, multiple outputs, config reload, input configuration,
   idle/session-lock.
