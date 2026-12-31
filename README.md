@@ -174,15 +174,23 @@ that directory itself (as root-owned `1777` would normally be) on first use.
 
 ## Project page
 
-The static site in `site/` is the project page: features, real screenshots, a short
-version of these docs, the default keymap and a download link (the GitHub `main` ZIP,
-since there are no prebuilt binaries yet). It is plain HTML/CSS/JS with no external
-fonts, CDNs or build step.
+The project page lives at `site/` (static: `index.html`, `assets/` with the bundled JS,
+CSS, fonts and the screenshots in `hyprblood/`). It is built from the Figma Make source
+in `web/` — React 19, Vite 8 and Tailwind CSS v4 — and the built output is committed so
+the page can be served as-is with no toolchain:
 
     python3 -m http.server -d site        # then open http://localhost:8000/
 
-When served by the workspace preview or published as a static site, use `site/` as the
-publish directory. Copy the logo and any new screenshot into `site/assets/` if they change.
+To change the page, edit `web/src/App.tsx` (content, links, keymap) or
+`web/src/index.css` (theme) and rebuild:
+
+    cd web && pnpm install && pnpm build
+    rm -rf ../site && cp -r dist ../site
+
+The build uses a relative base (`./`) so it works from any path, including the preview
+panel and static hosting; publish directory is `site/`. Fonts (Inter, Space Grotesk,
+IBM Plex Mono) are bundled in `web/src/fonts/`, so the page loads no external resources.
+Site copy (title, description, favicon, Open Graph) is in `web/.figma/make/site.json`.
 
 ## Build and run
 

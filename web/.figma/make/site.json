@@ -1,0 +1,18 @@
+{
+  "title": "Hyprblood — A Wayland compositor built in Blood",
+  "description": "Hyprblood is a Hyprland-inspired Wayland compositor with window-management policy written in Blood.",
+  "language": "en",
+  "robots": {
+    "index": true
+  },
+  "icons": {
+    "icon": "./hyprblood/logo.webp"
+  },
+  "openGraph": {
+    "image": "./hyprblood/layers-bars.png"
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
