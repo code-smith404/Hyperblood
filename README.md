@@ -19,6 +19,7 @@ config file that starts no bar or wallpaper the compositor looks like
 | `layers.blood` | Pure layer-shell policy: anchors, margins, exclusive zones, strut maths and where a bar, panel, launcher or wallpaper goes (`layer_box`). No FFI. |
 | `popups.blood` | Pure popup policy: positioner anchor/gravity geometry, flip/slide/resize constraints, the popup table helpers and the inside-popup hit test. No FFI. |
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
+| `install.sh` | Quick installer for the online one-liner: system dependencies, Blood toolchain if missing, clone, protocol headers, `blood build`, then `~/.local/opt/hyperblood/` (binary + `defaults/`) and a `bin/hyprblood` symlink. POSIX `sh`, flags `--prefix`, `--ref`, `--no-deps`, `--no-optional`. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`, which loads the config, starts `exec-once`, and launches the default look (`defaults/start.sh` next to the binary) when no config file exists. |
 | `tests.blood` | 43 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
 | `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), `wofi.sh` + `wofi/config` + `wofi/style.css` (the launcher in the same theme, used by the default `SUPER+D` unless you have your own `~/.config/wofi`), a complete commented `config.lua`, and optional terminal themes — `foot/foot.ini`, `fastfetch/config.jsonc` — to copy into `~/.config`. |
@@ -347,9 +348,29 @@ panel and static hosting; publish directory is `site/`. Fonts (Inter, Space Grot
 IBM Plex Mono) are bundled in `web/src/fonts/`, so the page loads no external resources.
 Site copy (title, description, favicon, Open Graph) is in `web/.figma/make/site.json`.
 
+## Quick install
+
+One command installs the dependencies, the Blood toolchain (when `blood` is not already on
+`PATH`), builds the compositor and installs it with its `defaults/` look:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/code-smith404/Hyperblood/main/install.sh | sh
+```
+
+- Installs to `~/.local/opt/hyperblood` with a `~/.local/bin/hyprblood` symlink (`/usr/local`
+  when run as root; `--prefix DIR` changes it). Run `hyprblood` from a TTY on real hardware.
+- Uses `apt-get` on Debian/Ubuntu (tested on Debian 12 with wlroots 0.15) and tries `dnf`
+  (Fedora) or `pacman` (Arch) elsewhere. Those need wlroots 0.15 too — newer distro wlroots
+  releases may not compile until the bridge is updated.
+- Flags: `--prefix DIR`, `--ref REF` (branch or tag, default `main`), `--no-deps` (skip system
+  packages), `--no-optional` (skip `swaybg`, `waybar`, `wofi`, `foot`). After `| sh` pass them
+  as `| sh -s -- --no-deps`.
+- `install.sh` is plain POSIX `sh` at the repository root — read it before piping. Running
+  `./install.sh` inside a checkout builds that checkout instead of cloning.
+
 ## Build and run
 
-Dependencies (Debian/Ubuntu):
+Prefer to do it by hand? Dependencies (Debian/Ubuntu):
 
 ```sh
 sudo apt-get install -y clang-16 libwlroots-dev libwayland-dev libxkbcommon-dev \
