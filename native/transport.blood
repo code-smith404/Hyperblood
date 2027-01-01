@@ -47,11 +47,16 @@ extern service Socket {
     fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
 }
 
-/// Anonymous mappings for the transport buffers and, later, shm pools.
+/// Anonymous mappings for the transport buffers and shm pools, and the
+/// in-memory file that carries the keyboard keymap.
 extern service Memory {
     fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
     fn munmap(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
 }
+
+/// MFD_CLOEXEC: the keymap descriptor is not inherited by children.
+const MFD_CLOEXEC: u32 = 1
 
 @repr(C)
 @derive(Copy)
@@ -272,6 +277,30 @@ priv fn send(
         pad1: 0,
     }
     Socket.sendmsg(raw, msg, MSG_NOSIGNAL)?
+}
+
+/// Create an in-memory file holding `bytes` and return its raw descriptor,
+/// owned by the caller (`std.os.close_quiet(std.os.from_raw(raw))`), or -1
+/// when the kernel refuses. The wl_keyboard.keymap text travels this way.
+pub fn memfd_bytes(name: std.ffi.CStr, bytes: [u8]) -> i32 needs { Memory, std.os.Libc } {
+    let raw = Memory.memfd_create(name, MFD_CLOEXEC)
+    if raw < 0 { return -1 }
+    let ok = try { std.os.write_raw_all(raw, bytes)?; true } catch { std.os.Errno { code: _ } => false }
+    if !ok {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return -1
+    }
+    raw
+}
+
+/// Send one already-encoded Wayland message with a single descriptor attached
+/// (the keymap event and its memfd). One short-lived transport buffer is
+/// enough: keymaps are sent once per keyboard object.
+pub fn send_with_fd(raw: i32, bytes: [u8], fd: i32) -> bool needs { Socket, Memory, std.os.Libc, std.Unsafe } {
+    let b = try { buffer()? } catch { std.os.Errno { code: _ } => return false }
+    defer close_buffer(move b)
+    let n = try { send(mut b, raw, bytes, [fd])? } catch { std.os.Errno { code: _ } => return false }
+    n == bytes.len().to_i64()
 }
 
 /// Close a raw descriptor that never became a `std.os.Fd`.

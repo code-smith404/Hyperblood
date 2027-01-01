@@ -51,10 +51,47 @@ def read_exact(sock, n):
     return b"".join(chunks)
 
 
+# Bytes a recv returned past the end of the message being decoded, per socket.
+_STREAM = {}
+
+
+def read_msg_fd(sock):
+    """Read one message and the descriptors that arrived with it.
+
+    recvmsg is needed because wl_keyboard.keymap passes its memfd as
+    SCM_RIGHTS ancillary data alongside the event body."""
+    key = sock.fileno()
+    buf, fds = _STREAM.get(key, (b"", []))
+    while True:
+        if len(buf) >= 8:
+            obj, opcode, size = HEADER.unpack(buf[:8])
+            if len(buf) >= size:
+                body = buf[8:size]
+                _STREAM[key] = (buf[size:], [])
+                return obj, opcode, body, fds
+        data, ancdata, _flags, _addr = sock.recvmsg(65536, socket.CMSG_SPACE(16 * 4))
+        if not data:
+            raise EOFError("server closed the connection")
+        for level, kind, cdata in ancdata:
+            if level == SOL_SOCKET and kind == SCM_RIGHTS:
+                fds.extend(array.array("i", cdata))
+        buf += data
+
+
 def read_msg(sock):
-    obj, opcode, size = HEADER.unpack(read_exact(sock, 8))
-    body = read_exact(sock, size - 8) if size > 8 else b""
-    return obj, opcode, body
+    key = sock.fileno()
+    buf = _STREAM.get(key, (b"", []))[0]
+    while True:
+        if len(buf) >= 8:
+            obj, opcode, size = HEADER.unpack(buf[:8])
+            if len(buf) >= size:
+                body = buf[8:size]
+                _STREAM[key] = (buf[size:], [])
+                return obj, opcode, body
+        data = sock.recv(65536)
+        if not data:
+            raise EOFError("server closed the connection")
+        buf += data
 
 
 def parse_global(body):
@@ -491,15 +528,16 @@ def run_shell(path, snapshot, failures):
             sock.sendall(pack_msg(xdg_id, 4, struct.pack("<I", serial)))
             return True
 
-        # Second toplevel: column 1 of 2, 640 wide at x=640. The first window
-        # is re-configured to column 0 of 2 right after it, so four events
-        # arrive: 52 configure, 51 configure, 42 configure, 41 configure.
+        # Second toplevel: both windows become 640 wide. The tiler walks the
+        # strip in creation order, so the first window is re-configured to
+        # column 0 of 2 and the new one follows in column 1: four events
+        # arrive: 42 configure, 41 configure, 52 configure, 51 configure.
         sock.sendall(pack_msg(3, 0, struct.pack("<I", 50)))
         sock.sendall(pack_msg(22, 2, struct.pack("<II", 51, 50)))
         sock.sendall(pack_msg(51, 1, struct.pack("<I", 52)))
-        if not read_configure(52, 51, (640, 720), "second toplevel"):
-            return
         if not read_configure(42, 41, (640, 720), "first toplevel re-tiled"):
+            return
+        if not read_configure(52, 51, (640, 720), "second toplevel"):
             return
         sock.sendall(pack_msg(50, 1, struct.pack("<Iii", 29, 0, 0)))
         sock.sendall(pack_msg(50, 6))
@@ -595,6 +633,181 @@ def run_shell(path, snapshot, failures):
         sock.close()
 
 
+def run_global(path, failures):
+    """Two clients on one server: wl_keyboard.keymap via memfd, focus
+    enter/leave between clients and one tiling strip across both."""
+    a = connect(path)
+    b = None
+    try:
+        # --- client A: seat, keymap, one toplevel that fills the output ---
+        bind_registry(a, failures, "global A")
+        bind(a, 1, "wl_compositor", 4, 3)
+        bind_shm(a, 2, 5, failures, "global A")
+        bind(a, 5, "xdg_wm_base", 6, 22)
+        bind(a, 3, "wl_seat", 7, 20)
+        obj, opcode, body = read_msg(a)
+        if (obj, opcode) != (20, 0) or struct.unpack_from("<I", body, 0)[0] != 3:
+            failures.append(f"global: A seat capabilities {obj}.{opcode}")
+        read_msg(a)  # seat name
+
+        # get_pointer(21) then get_keyboard(23): the keyboard answers at once
+        # with keymap(format, fd, size), the memfd attached to the message.
+        a.sendall(pack_msg(20, 0, struct.pack("<I", 21)))
+        a.sendall(pack_msg(20, 1, struct.pack("<I", 23)))
+        obj, opcode, body, fds = read_msg_fd(a)
+        if (obj, opcode) != (23, 0):
+            failures.append(f"global: expected wl_keyboard.keymap on 23, got {obj}.{opcode}")
+            for fd in fds:
+                os.close(fd)
+        else:
+            fmt, _fd_placeholder, size = struct.unpack_from("<III", body, 0)
+            if fmt != 1:
+                failures.append(f"global: keymap format {fmt} != 1 (xkb_v1)")
+            if len(fds) != 1:
+                failures.append(f"global: keymap carried {len(fds)} descriptors, expected 1")
+                for fd in fds:
+                    os.close(fd)
+            else:
+                text = os.pread(fds[0], size, 0)
+                os.close(fds[0])
+                if len(text) != size:
+                    failures.append(f"global: keymap fd holds {len(text)} bytes, event says {size}")
+                for needle in (b"xkb_keymap", b"xkb_symbols", b"pc+us"):
+                    if needle not in text:
+                        failures.append(f"global: keymap text lacks {needle!r}")
+
+        fd = make_pool(1024)
+        try:
+            os.pwrite(fd, bytes([0, 0, 255, 0xFF]) * 256, 0)
+            pool = struct.pack("<I", 6) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+            send_with_fd(a, pack_msg(5, 0, pool), fd)
+        finally:
+            os.close(fd)
+        a.sendall(pack_msg(6, 0, struct.pack("<IiiiiI", 7, 0, 16, 16, 64, 0)))
+
+        def read_configure(sock, toplevel_id, xdg_id, want, label):
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (toplevel_id, 0):
+                failures.append(f"global: {label}: expected toplevel configure on {toplevel_id}, got {obj}.{opcode}")
+                return False
+            w, h, n = struct.unpack_from("<III", body, 0)
+            states = struct.unpack_from(f"<{n}I", body, 12)
+            if (w, h) != want or states != (5, 6, 7, 8):
+                failures.append(f"global: {label}: configure {(w, h, states)} != {want}")
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (xdg_id, 0):
+                failures.append(f"global: {label}: expected xdg_surface configure on {xdg_id}, got {obj}.{opcode}")
+                return False
+            serial = struct.unpack_from("<I", body, 0)[0]
+            sock.sendall(pack_msg(xdg_id, 4, struct.pack("<I", serial)))
+            return True
+
+        a.sendall(pack_msg(3, 0, struct.pack("<I", 40)))
+        a.sendall(pack_msg(22, 2, struct.pack("<II", 41, 40)))
+        a.sendall(pack_msg(41, 1, struct.pack("<I", 42)))
+        if not read_configure(a, 42, 41, (1280, 720), "A alone"):
+            return
+
+        # Mapping A's toplevel gives it focus: buffer release, pointer enter,
+        # keyboard enter, keyboard modifiers (opcode 4).
+        a.sendall(pack_msg(40, 1, struct.pack("<Iii", 7, 0, 0)))
+        a.sendall(pack_msg(40, 6))
+        for want, label in [((7, 0), "A release"), ((21, 0), "A pointer enter"),
+                            ((23, 1), "A keyboard enter"), ((23, 4), "A modifiers")]:
+            obj, opcode, body = read_msg(a)
+            if (obj, opcode) != want:
+                failures.append(f"global: expected {want} ({label}), got {obj}.{opcode}")
+                return
+            if want == (21, 0):
+                serial, surface, fx, fy = struct.unpack_from("<IIii", body, 0)
+                if surface != 40 or (fx, fy) != (0, 0):
+                    failures.append(f"global: A pointer enter surface {surface} at {(fx, fy)}")
+            if want == (23, 1):
+                serial, surface, keys = struct.unpack_from("<III", body, 0)
+                if surface != 40 or keys != 0:
+                    failures.append(f"global: A keyboard enter surface {surface} keys {keys}")
+            if want == (23, 4):
+                depressed = struct.unpack_from("<I", body, 4)[0]
+                if depressed != 0:
+                    failures.append(f"global: A modifiers depressed {depressed} != 0")
+
+        # --- client B: a second toplevel splits the strip in two ---
+        b = connect(path)
+        bind_registry(b, failures, "global B")
+        bind(b, 1, "wl_compositor", 4, 3)
+        bind_shm(b, 2, 5, failures, "global B")
+        bind(b, 5, "xdg_wm_base", 6, 22)
+        # B also has a pointer and a keyboard, so focus can move to it.
+        bind(b, 3, "wl_seat", 7, 20)
+        obj, opcode, body = read_msg(b)
+        if (obj, opcode) != (20, 0) or struct.unpack_from("<I", body, 0)[0] != 3:
+            failures.append(f"global: B seat capabilities {obj}.{opcode}")
+        read_msg(b)  # seat name
+        b.sendall(pack_msg(20, 0, struct.pack("<I", 21)))
+        b.sendall(pack_msg(20, 1, struct.pack("<I", 23)))
+        obj, opcode, body, fds = read_msg_fd(b)
+        for keymap_fd in fds:
+            os.close(keymap_fd)
+        if (obj, opcode) != (23, 0):
+            failures.append(f"global: B keymap event {obj}.{opcode}")
+        fd = make_pool(1024)
+        try:
+            os.pwrite(fd, bytes([0, 255, 0, 0xFF]) * 256, 0)
+            pool = struct.pack("<I", 6) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+            send_with_fd(b, pack_msg(5, 0, pool), fd)
+        finally:
+            os.close(fd)
+        b.sendall(pack_msg(6, 0, struct.pack("<IiiiiI", 7, 0, 16, 16, 64, 0)))
+        b.sendall(pack_msg(3, 0, struct.pack("<I", 40)))
+        b.sendall(pack_msg(22, 2, struct.pack("<II", 41, 40)))
+        b.sendall(pack_msg(41, 1, struct.pack("<I", 42)))
+        # Creation order is A then B, so B's configure comes after A's.
+        if not read_configure(b, 42, 41, (640, 720), "B column 1 of 2"):
+            return
+        if not read_configure(a, 42, 41, (640, 720), "A re-tiled to column 0 of 2"):
+            return
+
+        # B maps: focus leaves A and moves to B.
+        b.sendall(pack_msg(40, 1, struct.pack("<Iii", 7, 0, 0)))
+        b.sendall(pack_msg(40, 6))
+        for want, label in [((7, 0), "B release"), ((21, 0), "B pointer enter"),
+                            ((23, 1), "B keyboard enter"), ((23, 4), "B modifiers")]:
+            obj, opcode, body = read_msg(b)
+            if (obj, opcode) != want:
+                failures.append(f"global: expected {want} ({label}), got {obj}.{opcode}")
+                return
+            if want == (21, 0):
+                serial, surface, fx, fy = struct.unpack_from("<IIii", body, 0)
+                # B's toplevel sits at x=640; the pointer is at (0,0), so the
+                # surface-local position is -640 fixed-point.
+                if surface != 40 or (fx, fy) != (-640 << 8, 0):
+                    failures.append(f"global: B pointer enter surface {surface} at {(fx, fy)}, expected -(640<<8)")
+        for want, label in [((21, 1), "A pointer leave"), ((23, 2), "A keyboard leave")]:
+            obj, opcode, body = read_msg(a)
+            if (obj, opcode) != want:
+                failures.append(f"global: expected {want} ({label}), got {obj}.{opcode}")
+                return
+            serial, surface = struct.unpack_from("<II", body, 0)
+            if surface != 40:
+                failures.append(f"global: {label} names surface {surface}, expected 40")
+
+        # B disconnects: A gets the whole width back and focus again.
+        b.close()
+        b = None
+        if not read_configure(a, 42, 41, (1280, 720), "A after B left"):
+            return
+        for want, label in [((21, 0), "A pointer re-enter"), ((23, 1), "A keyboard re-enter"),
+                            ((23, 4), "A modifiers after B left")]:
+            obj, opcode, body = read_msg(a)
+            if (obj, opcode) != want:
+                failures.append(f"global: expected {want} ({label}), got {obj}.{opcode}")
+                return
+    finally:
+        a.close()
+        if b is not None:
+            b.close()
+
+
 def input_event(type_, code, value):
     """One 24-byte struct input_event: zeroed timeval, type, code, value."""
     return struct.pack("<qqHHi", 0, 0, type_, code, value)
@@ -637,10 +850,15 @@ def run_input(binary, failures):
             if (obj, opcode) != (20, 0) or struct.unpack_from("<I", body, 0)[0] != 3:
                 failures.append(f"input: seat capabilities {obj}.{opcode}")
             read_msg(sock)  # seat name
-            sock.sendall(pack_msg(20, 0, struct.pack("<I", 21)))  # get_pointer
-            sock.sendall(pack_msg(20, 1, struct.pack("<I", 22)))  # get_keyboard
             sock.sendall(pack_msg(3, 0, struct.pack("<I", 4)))
             bind_shm(sock, 2, 5, failures, "client I")
+            sock.sendall(pack_msg(20, 0, struct.pack("<I", 21)))  # get_pointer
+            sock.sendall(pack_msg(20, 1, struct.pack("<I", 22)))  # get_keyboard
+            # get_keyboard answers with wl_keyboard.keymap (22.0) at once;
+            # the memfd it carries is not needed here, so plain recv drops it.
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (22, 0) or struct.unpack_from("<I", body, 0)[0] != 1:
+                failures.append(f"input: expected wl_keyboard.keymap on 22, got {obj}.{opcode}")
             fd = make_pool(1024)
             try:
                 os.pwrite(fd, bytes([0, 0, 255, 0xFF]) * 256, 0)
@@ -653,13 +871,21 @@ def run_input(binary, failures):
             sock.sendall(pack_msg(4, 2, struct.pack("<iiii", 0, 0, 16, 16)))
             sock.sendall(pack_msg(4, 6))
             sock.sendall(pack_msg(1, 0, struct.pack("<I", 8)))
-            # Focus, the buffer release and the sync answer all arrive here.
+            # The buffer release and the sync answer arrive inside the
+            # batch; the pointer and keyboard enter events follow when the
+            # batch settles, so keep reading until all of them are seen.
             seen = {}
-            for _ in range(8):
-                obj, opcode, body = read_msg(sock)
-                seen[(obj, opcode)] = body
-                if (obj, opcode) == (8, 0):
+            sock.settimeout(1.5)
+            for _ in range(12):
+                try:
+                    obj, opcode, body = read_msg(sock)
+                except (TimeoutError, socket.timeout):
+                    failures.append(f"input: timed out waiting for focus, saw {sorted(seen)}")
                     break
+                seen[(obj, opcode)] = body
+                if (8, 0) in seen and (21, 0) in seen and (22, 1) in seen and (22, 4) in seen:
+                    break
+            sock.settimeout(5.0)
             if (7, 0) not in seen:
                 failures.append("input: no buffer release on 7")
             if (8, 0) not in seen:
@@ -674,10 +900,10 @@ def run_input(binary, failures):
                     failures.append(f"input: pointer entered at {(fx, fy)}, expected {(500 << 8, 400 << 8)}")
             if (22, 1) not in seen:
                 failures.append("input: no wl_keyboard.enter on 22")
-            if (22, 3) not in seen:
+            if (22, 4) not in seen:
                 failures.append("input: no wl_keyboard.modifiers on 22")
             else:
-                depressed = struct.unpack_from("<I", seen[(22, 3)], 4)[0]
+                depressed = struct.unpack_from("<I", seen[(22, 4)], 4)[0]
                 if depressed != 0:
                     failures.append(f"input: modifiers {depressed}, expected 0 after Super release")
         finally:
@@ -957,6 +1183,7 @@ def main():
         run_concurrent(path, failures)
         run_render(path, snapshot, failures)
         run_shell(path, snapshot, failures)
+        run_global(path, failures)
         time.sleep(0.05)
         run_desktop(binary, failures)
         run_input(binary, failures)
@@ -980,7 +1207,8 @@ def main():
         return 1
     print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients,"
           " shm render + snapshot, xdg_shell toplevels, layer_shell bar,"
-          " exclusive zones + toplevel re-tiling,"
+          " exclusive zones + toplevel re-tiling, keymap fd, focus enter/leave,"
+          " cross-client tiling,"
           " desktop bar/launcher/notifications, screenshot region,"
           " scripted input replay")
     return 0

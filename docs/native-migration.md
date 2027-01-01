@@ -13,11 +13,11 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 59 tests in `native/` |
+| 3. Wire codec + object table | done, 60 tests in `native/` |
 | 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
 | 5. Core protocols | done: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done`, `wl_output` info, `wl_seat` capabilities/name, `xdg_wm_base` + `xdg_surface`/`xdg_toplevel`/`xdg_popup`/`xdg_positioner`, `zwlr_layer_shell_v1` + `zwlr_layer_surface_v1` |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; DRM/KMS, GBM/EGL and hardware damage blocked (no DRM node here) |
-| 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); the seat advertises pointer and keyboard, `get_pointer`/`get_keyboard` create the child objects, and focusing a committed surface sends `wl_pointer.enter` at the pointer position plus `wl_keyboard.enter` and `modifiers`. `wl_keyboard.keymap` is not sent: it needs an xkb keymap file, so a client that requires one cannot type yet. Device loop blocked (no `/dev/input` here) |
+| 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); the seat advertises pointer and keyboard, `get_pointer`/`get_keyboard` create the child objects, and focusing a committed surface sends `wl_pointer.enter` at the pointer position plus `wl_keyboard.enter` and `modifiers`. `get_keyboard` now sends `wl_keyboard.keymap` (format `xkb_v1`, the us pc105 keymap text in a memfd passed by `SCM_RIGHTS`); focus is managed at the server with `wl_pointer.enter`/`leave` and `wl_keyboard.enter`/`leave`/`modifiers` (opcode 4), surface-local pointer coordinates, fallback to the last mapped toplevel, and one tiling strip shared by all clients in acceptance order. Device loop blocked (no `/dev/input` here): key, motion and button events are still not routed from a real device |
 | 8. Desktop components: bar, launcher, notifications, screenshots | bar, launcher, notifications and screenshot regions drawn into the output and pixel-checked (`native/font.blood`, `native/desktop.blood`); interaction lives in `native/session.blood`: Super toggles the launcher, Super+1..9 switches workspace, typing filters, arrows move the selection, Enter activates, and clicks hit-test the pills and rows. The device loop that would feed it is still blocked (phase 7), so it is driven by a replayed evdev stream instead |
 | 9. Remove wlroots, Lua and `bridge.c` | Lua 5.4 removed: bridge Lua pass, `hb_lua_config`/`hb_str_free`, Blood Lua config path, build/install link and `defaults/config.lua` (now plain `defaults/config`); wlroots and `bridge.c` stay until phases 6-7 replace them |
 | 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); hardware paths and tuning pending |
@@ -159,7 +159,7 @@ Implemented so far:
   `wl_display.sync`, `wl_shm.create_pool` (pops the passed descriptor and maps it
   read-only), `wl_shm_pool.create_buffer`/`resize`/`destroy`,
   `wl_buffer.destroy`, `wl_output` geometry/mode/scale/done on bind, `wl_seat`
-  capabilities (0 until phase 7) and name on bind, `xdg_wm_base` (destroy,
+  capabilities (pointer + keyboard) and name on bind, `xdg_wm_base` (destroy,
   create_positioner, get_xdg_surface, pong), `xdg_surface` (destroy,
   get_toplevel, get_popup, set_window_geometry, ack_configure), `xdg_toplevel`
   (destroy; parent/title/app-id/move/resize/size-hints/maximize/fullscreen/
@@ -187,7 +187,9 @@ Implemented so far:
   wlr-layer-shell anchoring: anchors on both sides fill between margins, one side
   pins to that edge, neither centers, and top/left/right/top+left/right
   combinations are honoured. Not yet done: there are no floating, focus or popup
-  placement rules, and tiling is per client (not yet global across clients).
+  placement rules. Toplevels of all clients share one tiling strip ordered by
+  client acceptance sequence and creation order; re-tile and focus run in
+  `settle` after each client request batch.
 - `native/render.blood`: the software compositing path, pure functions over byte
   buffers: clear a 1280x720 RGB canvas to the backdrop (#0a0a0d), blit an
   ARGB8888/XRGB8888 shm buffer at an integer offset with edge clipping, and
@@ -207,6 +209,10 @@ Implemented so far:
   clamps relative pointer motion to the output and converts wheel steps to
   Wayland 24.8 fixed point. The functions stay module-private until the device
   loop in `display.blood` calls them.
+
+- `native/keymap.blood`: the us pc105 keymap in RMLVO include form, written
+  into a memfd for `wl_keyboard.keymap`; clients resolve the includes from
+  xkb-data, so the server needs no xkbcommon binding.
 
 - `native/font.blood`: a 5x7 bitmap font (digits, uppercase letters, a few
   punctuation marks; lowercase folds to uppercase) with `text_width`,
@@ -249,7 +255,7 @@ lint findings, and confirming `ldd hyprblood` has no `liblua` entry. wlroots,
 `libwayland-server` and `bridge.c` are still linked; the rest of phase 9 stays
 gated on phases 6-7.
 
-Tests: 59 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
+Tests: 60 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
 over a socket pair, the software renderer's blit/clip/PPM rules, the exclusive
 zone/tiling/column and layer placement geometry, evdev record decoding, key/modifier state, button
 mapping and pointer motion, font glyph rows and text fitting, and the bar,
@@ -314,11 +320,12 @@ target once real outputs and damage tracking exist.
   libinput/libudev/libseat acquisition and real keymaps (libxkbcommon) cannot
   be exercised here. The decoding and state logic in `native/input.blood` is
   tested against synthetic records instead.
-- **No input means the desktop layer is driven by flags, not gestures.** The
-  launcher cannot be opened from a keyboard yet, workspaces cannot be
-  switched, notifications come only from toplevel mapping rather than a
-  notification bus, and the screenshot region is a command-line argument
-  rather than an interactive selection.
+- **The desktop layer is driven by a replayed evdev stream, not a live
+  device.** Launcher opening, workspace switching and pointer motion come from
+  a recorded input script replayed at startup, notifications come from toplevel
+  mapping rather than a notification bus, and the screenshot region is a
+  command-line argument rather than an interactive selection. Key/motion/button
+  routing from a device to the focused client is part of the blocked step.
 - **XWayland** stays an external integration. It is an X server, not part of the
   compositor.
 - **`libxkbcommon`** stays, for the reason given above.
@@ -328,7 +335,7 @@ target once real outputs and damage tracking exist.
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-sh test/run.sh          # check, 59 unit tests, lint, build, then the socket client
+sh test/run.sh          # check, 60 unit tests, lint, build, then the socket client
 python3 test/benchmark.py   # headless memory, idle CPU and commit throughput
 ```
 

@@ -1,0 +1,64 @@
+// The default keyboard keymap sent to clients over wl_keyboard.keymap.
+//
+// The text is the standard RMLVO include form for a pc105 keyboard with the
+// us layout. Clients compile it with their libxkbcommon, which depends on
+// xkb-data for the included components; the native server itself needs no
+// xkbcommon binding and no keymap file on disk: it creates an anonymous
+// memfd, writes this text and passes the descriptor in the event.
+//
+// The plain include form is deliberate: it is short, readable, and libxkbcommon
+// resolves the components on the client side. Sending the fully expanded
+// form (what wlroots sends) is a size optimisation, not a protocol
+// requirement.
+
+namespace keymap
+
+/// wl_keyboard.keymap format: 1 = xkb_v1 (a text keymap).
+pub const FORMAT_XKB_V1: u32 = 1
+
+pub const US: str = "xkb_keymap {\n xkb_keycodes  { include \"evdev+aliases(qwerty)\" };\n xkb_types     { include \"complete\" };\n xkb_compat    { include \"complete\" };\n xkb_symbols   { include \"pc+us+inet(evdev)\" };\n xkb_geometry  { include \"pc(pc105)\" };\n};\n"
+
+/// The keymap the seat offers today: us layout on a pc105 keyboard.
+pub fn us() -> str {
+    US
+}
+
+test "the us keymap is a complete xkb_keymap document" {
+    let text = us()
+    assert text.len() > 100
+    assert text.byte(0) == 120 // 'x'
+    assert text.byte(text.len() - 1) == 10 // ends with a newline
+    // The include form names every component section.
+    let has = has_word(text, "xkb_symbols")
+    assert has
+    let has_codes = has_word(text, "xkb_keycodes")
+    assert has_codes
+    let has_types = has_word(text, "xkb_types")
+    assert has_types
+    let has_compat = has_word(text, "xkb_compat")
+    assert has_compat
+    let has_geometry = has_word(text, "xkb_geometry")
+    assert has_geometry
+    let has_us = has_word(text, "us")
+    assert has_us
+}
+
+/// Does `text` contain `word` as a whole run of bytes?
+priv fn has_word(text: str, word: str) -> bool {
+    let n = text.len()
+    let m = word.len()
+    if m == 0 || m > n { return false }
+    let i: u64 = 0
+    loop {
+        if i + m > n { break }
+        let mut_ok: bool = true
+        for j in 0..m {
+            if text.byte(i + j) != word.byte(j) {
+                mut_ok = false
+            }
+        }
+        if mut_ok { return true }
+        i = i + 1
+    }
+    false
+}
