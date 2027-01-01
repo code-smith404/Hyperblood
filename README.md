@@ -22,8 +22,8 @@ config file that starts no bar or wallpaper the compositor looks like
 | `install.sh` | Quick installer for the online one-liner: system dependencies, Blood toolchain if missing, wlroots 0.15.1 built into the bundle when the system has none (Arch, Fedora, rolling distros), clone, protocol headers, `blood build`, then `~/.local/opt/hyperblood/` (binary + `defaults/`, plus `wlroots/` with a `cc` compiler wrapper when bundled) and a `bin/hyprblood` symlink or loader wrapper. POSIX `sh`, flags `--prefix`, `--ref`, `--no-deps`, `--no-optional`, `--build-wlroots`. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`, which loads the config, starts `exec-once`, and launches the default look (`defaults/start.sh` next to the binary) when no config file exists. |
 | `tests.blood` | 44 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, per-workspace focus memory, layer-shell placement and popup placement/constraints. |
-| `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), `wofi.sh` + `wofi/config` + `wofi/style.css` (the launcher in the same theme, used by the default `SUPER+D` unless you have your own `~/.config/wofi`), a complete commented `config.lua`, and optional terminal themes — `foot/foot.ini`, `fastfetch/config.jsonc` — to copy into `~/.config`. |
-| `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols, the Lua 5.4 pass that turns `config.lua` into plain config text (`hb_lua_config`), and small helpers like `hb_exe_dir`, `hb_status_ws` and `hb_spawn_bytes`. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
+| `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), `wofi.sh` + `wofi/config` + `wofi/style.css` (the launcher in the same theme, used by the default `SUPER+D` unless you have your own `~/.config/wofi`), a complete commented `config`, and optional terminal themes — `foot/foot.ini`, `fastfetch/config.jsonc` — to copy into `~/.config`. |
+| `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols, and small helpers like `hb_exe_dir`, `hb_status_ws` and `hb_spawn_bytes`. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
 | `tools/vpointer.c`, `tools/vlayer.c`, `tools/vwin.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag, key taps with or without SUPER) for grab and keybinding tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab); `vwin` is a plain application window (xdg toplevel) whose left click opens an xdg popup on the window (presets `menu`, `flip`, `nograb`, `reposition`; `move` and `resize` ask the compositor to start an interactive move/resize, the way a client-side title bar does). |
@@ -40,7 +40,7 @@ looks finished on the first launch:
   `defaults/waybar/`. Both programs are optional — when one is missing the compositor keeps its
   backdrop or no bar. The workspace number is published by hyprblood itself
   (`$XDG_RUNTIME_DIR/hyprblood-ws`, rewritten on every switch), so the bar follows `SUPER+1..9`.
-  A config file (`config` or `config.lua`) replaces this: start the bar and wallpaper with
+  A config file (`config`) replaces this: start the bar and wallpaper with
   `exec_once` if you want them with your own keymap.
 - **Launcher** — the default `SUPER+D` runs `sh "$HYPRBLOOD_DEFAULTS/wofi.sh"`. hyprblood exports
   `HYPRBLOOD_DEFAULTS` (the `defaults/` folder next to the binary) to every child it starts, so
@@ -66,7 +66,7 @@ looks finished on the first launch:
 All captures are real `grim` grabs from the running compositor on a headless 1280×720 output. The
 desktop shots are a plain first session: no config file, so hyprblood starts the bar and wallpaper
 from `defaults/` itself, three plain `foot` shells were opened with `SUPER+Return` and the commands
-were typed with `wtype`. The bare shots use a `config.lua` without `exec_once`, which leaves the
+were typed with `wtype`. The bare shots use a minimal `config` without `exec-once`, which leaves the
 compositor on its own.
 
 | | |
@@ -121,15 +121,17 @@ gaps and keyboard settings, and run startup commands — see Configuration below
 
 The config is read at startup and on reload from, in order:
 
-1. `$HYPRBLOOD_CONFIG` — a path to any file; a name ending in `.lua` is read as Lua, anything
-   else as the plain format
-2. `$XDG_CONFIG_HOME/hyprblood/config.lua`, then `$XDG_CONFIG_HOME/hyprblood/config`
-3. `$HOME/.config/hyprblood/config.lua`, then `$HOME/.config/hyprblood/config`
+1. `$HYPRBLOOD_CONFIG` — a path to any file
+2. `$XDG_CONFIG_HOME/hyprblood/config`
+3. `$HOME/.config/hyprblood/config`
 
 If none exists the built-in keymap and the default look (bar + wallpaper) are used. A config file
-— plain or Lua — replaces the whole default keymap and takes over the session (no default bar or
-wallpaper; add `exec_once` lines for them if you want them), so list every binding you want.
-`config.lua` wins when both files exist.
+replaces the whole default keymap and takes over the session (no default bar or
+wallpaper; add `exec-once` lines for them if you want them), so list every binding you want.
+
+`config.lua` is no longer read: Lua 5.4 was removed from HyperBlood (native migration phase 9)
+and the Blood parser in `config.blood` is the only config reader. Rename a `config.lua` to
+`config` and write it in the plain format below.
 
 ### Plain config (`config`)
 
@@ -175,45 +177,13 @@ bind = ALT, Tab, focus next
   file is re-read, bindings, gaps and keyboard settings are re-applied, and the current
   workspace is re-tiled. A missing/unreadable file keeps the current settings on reload.
 - Spawned commands and `exec-once` children are reaped (SIGCHLD), so they leave no zombies.
-
-### Lua config (`config.lua`)
-
-`config.lua` is run by Lua 5.4 at startup and on every reload. The script sets a few globals and
-calls `bind` / `exec_once`; hyprblood turns the result into the same `key = value` lines the
-plain file uses, so every key name, modifier and action below works unchanged — with real Lua
-around them (variables, loops, conditionals, helper functions, `os.getenv`, `string`, `table`):
-
-```lua
-gaps = 12
-kb_layout = "us"
-kb_variant = ""
-kb_options = "ctrl:nocaps"
-kb_repeat = { 40, 300 }                    -- rate (keys/s), delay (ms)
-
-exec_once("swaybg -i " .. os.getenv("HOME") .. "/wall.png")
-bind("SUPER", "Return", "spawn", "foot")
-bind("SUPER", "D", "spawn", 'sh "$HYPRBLOOD_DEFAULTS/wofi.sh"')   -- themed launcher
-bind("SUPER", "Q", "close")
-bind("SUPER, Shift+J, swap next")          -- one-string Hyprland-style line
-
-for n = 1, 9 do                             -- workspaces without 18 hand-written lines
-    bind("SUPER", tostring(n), "workspace " .. n)
-    bind("SUPER SHIFT", tostring(n), "movetoworkspace " .. n)
-end
-```
-
-- Globals: `gaps` (0..64), `kb_layout`, `kb_variant`, `kb_options`, `kb_repeat = { rate, delay }`.
-- `bind(line)` or `bind(mods, key, action[, argument])`; `exec_once(command)` (max 8).
-- A Lua error is logged with its message and line (`hyprblood: config.lua: ...: ')' expected
-  ...`); the session then falls back to the built-in defaults and the default look instead of
-  failing.
-- `defaults/config.lua` is the complete default keymap written as Lua — copy it to
-  `~/.config/hyprblood/config.lua` and edit.
+- `defaults/config` is the complete default keymap — copy it to `~/.config/hyprblood/config`
+  and edit.
 - hyprblood exports `HYPRBLOOD_DEFAULTS` (the absolute path of `defaults/` next to the binary) to
-  everything it spawns, so default bindings and `exec_once` commands can reach `wallpaper.png`,
+  everything it spawns, so default bindings and `exec-once` commands can reach `wallpaper.png`,
   `waybar/`, `wofi/` and `wofi.sh` without hardcoding the install path.
 
-### Common rules (both formats)
+### Tiling rules
 
 Tiled windows use a master-stack: window 0 is the master on the left (3/5 of the usable
 width, full height), the rest stack in a column on the right. Floating windows keep their own
@@ -372,12 +342,11 @@ curl -fsSL https://raw.githubusercontent.com/code-smith404/Hyperblood/main/insta
   minute and needs `meson`, `ninja`, Xwayland and the wlroots build headers (listed below for
   manual builds). `--build-wlroots` forces it.
 - Package managers: `apt-get` on Debian/Ubuntu (tested on Debian 12) and `pacman` on Arch
-  (`clang gcc make wayland wayland-protocols libxkbcommon libdrm pixman lua54 pkgconf git curl
+  (`clang gcc make wayland wayland-protocols libxkbcommon libdrm pixman pkgconf git curl
   tar meson ninja mesa libglvnd libinput seatd systemd-libs hwdata libxcb xcb-util-wm
   xcb-util-renderutil xcb-util-image xcb-util-keysyms libx11 xorg-xwayland`; Arch calls the
   libseat package `seatd`),
-  plus `dnf` on Fedora (best-effort; Fedora's Lua is `lua-devel`, check that `lua5.4.pc` exists
-  if the Blood link step fails). Only the Debian and bundled-wlroots paths were run when this
+  plus `dnf` on Fedora (best-effort). Only the Debian and bundled-wlroots paths were run when this
   was written; the Arch/Fedora package lists come from their package indexes, not a live run.
 - Flags: `--prefix DIR`, `--ref REF` (branch or tag, default `main`), `--no-deps` (skip system
   packages), `--no-optional` (skip `swaybg`, `waybar`, `wofi`, `foot`), `--build-wlroots`.
@@ -392,7 +361,7 @@ Prefer to do it by hand? Dependencies (Debian/Ubuntu):
 ```sh
 # any clang works; clang-16 is only the name the toolchain used to assume
 sudo apt-get install -y clang libwayland-dev libxkbcommon-dev \
-    wayland-protocols libdrm-dev libpixman-1-dev liblua5.4-dev meson ninja-build
+    wayland-protocols libdrm-dev libpixman-1-dev meson ninja-build
 # only Debian 12 / Ubuntu 22.04 still package a 0.15 wlroots; elsewhere the
 # installer builds 0.15.1 for you and needs these too
 sudo apt-get install -y libwlroots-dev
@@ -409,7 +378,7 @@ Then, with the Blood toolchain on `PATH`:
 ```sh
 export BLOOD_CC=clang
 ./proto/gen.sh          # once; needs wayland-scanner + wayland-protocols
-blood test              # 43/43
+blood test              # 44/44
 blood check && blood lint
 blood build             # produces ./hyprblood
 ```
@@ -433,7 +402,7 @@ On Arch (and other distros with wlroots newer than 0.15) the packages are:
 
 ```sh
 sudo pacman -S --needed clang gcc make wayland wayland-protocols libxkbcommon libdrm \
-    pixman lua54 pkgconf git curl tar meson ninja mesa libglvnd libinput seatd \
+    pixman pkgconf git curl tar meson ninja mesa libglvnd libinput seatd \
     systemd-libs libxcb xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
     libx11 xorg-xwayland hwdata
 # optional default-look tools: swaybg waybar wofi foot
@@ -538,7 +507,7 @@ wlroots 0.15's virtual keyboard does not update xkb state from key events.
   window content. Not verified: windowed mode on a real Wayland desktop's XWayland (no DRM, no
   host shortcut interaction here) or real hardware.
 
-- `blood test` 43/43, `blood check` ok, `blood lint` 0 findings.
+- `blood test` 44/44, `blood check` ok, `blood lint` 0 findings.
 - Default look, headless 1280×720 with real `foot` clients: foot reports `using SSD decorations`
   (no client-side title bar), the focused window is outlined in `#dc2626` and unfocused ones in
   `#2f2f35`; focus changes, float/unfloat, fullscreen (border hidden) and closing all keep the

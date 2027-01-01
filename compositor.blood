@@ -1394,58 +1394,21 @@ fn config_dir() -> str needs { std.sys.Env } {
 }
 
 /// Where the plain `key = value` config lives: $HYPRBLOOD_CONFIG, else
-/// <config dir>/config. Empty when it does not apply (nothing set, or
-/// $HYPRBLOOD_CONFIG names a `.lua` file, which lua_config_path() handles).
+/// <config dir>/config. Empty when nothing is set or there is no config dir.
 pub fn config_path() -> str needs { std.sys.Env } {
     let p = std.sys.Env.var("HYPRBLOOD_CONFIG") ?? ""
     if p.len() > 0 {
-        if std.text.ends_with(p, ".lua") { "" } else { p }
+        p
     } else {
         let dir = config_dir()
         if dir.len() > 0 { "${dir}/config" } else { "" }
     }
 }
 
-/// Where the Lua config lives: $HYPRBLOOD_CONFIG when it ends in `.lua`,
-/// else <config dir>/config.lua. The Lua script is turned into the same
-/// `key = value` lines the plain config uses (see hb_lua_config).
-pub fn lua_config_path() -> str needs { std.sys.Env } {
-    let p = std.sys.Env.var("HYPRBLOOD_CONFIG") ?? ""
-    if p.len() > 0 {
-        if std.text.ends_with(p, ".lua") { p } else { "" }
-    } else {
-        let dir = config_dir()
-        if dir.len() > 0 { "${dir}/config.lua" } else { "" }
-    }
-}
-
-/// Run the Lua config at `path` through the bridge and return the config
-/// text it produced, or None when the file is missing or failed (the bridge
-/// logs Lua errors).
-fn read_lua_config(path: str) -> Option<str> needs { Hub } {
-    if path.len() == 0 {
-        .None
-    } else {
-        let raw = Hub.lua_config(path)
-        let text = raw.to_str() ?? ""
-        let ok = text.len() > 0
-        let copy = if ok { text } else { "" }
-        // to_str borrows the C buffer, so copy before freeing it
-        let owned = "${copy}"
-        Hub.str_free(raw)
-        if ok { .Some(owned) } else { .None }
-    }
-}
-
-/// Read the user config: `config.lua` (when present and valid) wins over the
-/// plain `config` file. None when neither exists or the Lua script failed.
-fn read_user_config() -> Option<Config> needs { Hub, std.sys.Fs, std.sys.Env } {
-    let lua = read_lua_config(lua_config_path())
-    if lua is .Some(text) {
-        .Some(parse_config(text))
-    } else {
-        read_config(config_path())
-    }
+/// Read the user config from `config_path()`. None when the file does not
+/// exist or cannot be read.
+fn read_user_config() -> Option<Config> needs { std.sys.Fs, std.sys.Env } {
+    read_config(config_path())
 }
 
 /// Read `path` and parse it, or None when it cannot be read.
@@ -1463,8 +1426,8 @@ fn read_config(path: str) -> Option<Config> needs { std.sys.Fs } {
 }
 
 /// Load the config file at startup: a missing file keeps the built-in defaults.
-/// Load the user config (plain `config` or `config.lua`). Returns true when
-/// a config file was loaded, false when the built-in defaults are kept.
+/// Returns true when a config file was loaded, false when the built-in
+/// defaults are kept.
 pub fn load_config(mut s: State) -> bool needs { Hub, std.sys.Fs, std.sys.Env } {
     let loaded = read_user_config()
     if loaded is .Some(c) {

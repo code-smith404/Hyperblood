@@ -15,8 +15,6 @@ extern service Hub {
     fn exe_dir() -> std.ffi.CStr = "hb_exe_dir"
     fn export_defaults() -> i32 = "hb_export_defaults"
     fn status_workspace(ws: u32) = "hb_status_ws"
-    fn lua_config(path: [u8]) -> std.ffi.CStr = "hb_lua_config"
-    fn str_free(s: std.ffi.CStr) = "hb_str_free"
     fn keyboard_config(hub: u64, layout: [u8], variant: [u8], options: [u8], rate: i32, delay: i32) -> i32 = "hb_keyboard_config"
 
     fn output_width(output: u64) -> i32 = "hb_output_width"
@@ -59,8 +57,8 @@ fn readable(path: str) -> bool needs { std.sys.Fs } {
 
 /// Start the default look shipped next to the binary: `defaults/start.sh`
 /// launches the bar and the wallpaper when those programs are installed.
-/// Only used when no user config file exists, so a config file (`config` or
-/// `config.lua`) takes full control of the session.
+/// Only used when no user config file exists, so a config file
+/// (`config`) takes full control of the session.
 fn start_defaults() needs { Hub, std.sys.Fs } {
     let dir = Hub.exe_dir().to_str() ?? ""
     if dir.len() > 0 {

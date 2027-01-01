@@ -134,7 +134,7 @@ install_deps() {
         as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
         as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             libwayland-dev libwayland-bin libxkbcommon-dev wayland-protocols \
-            libdrm-dev libpixman-1-dev liblua5.4-dev pkg-config git curl \
+            libdrm-dev libpixman-1-dev pkg-config git curl \
             ca-certificates meson ninja-build ||
             die "could not install the build dependencies with apt-get"
         # Debian 13 and Ubuntu 24.04+ no longer ship clang-16; any clang will do.
@@ -154,7 +154,7 @@ install_deps() {
     elif command -v dnf >/dev/null 2>&1; then
         say "installing build dependencies with dnf (Fedora)"
         as_root dnf install -y clang gcc wayland-devel wayland-protocols-devel \
-            libxkbcommon-devel libdrm-devel pixman-devel lua-devel pkgconf-pkg-config \
+            libxkbcommon-devel libdrm-devel pixman-devel pkgconf-pkg-config \
             git curl tar meson ninja-build
         # tools and extra headers needed only when wlroots 0.15.1 is built here
         as_root dnf install -y mesa-libgbm-devel mesa-libEGL-devel mesa-libGLES-devel \
@@ -170,13 +170,13 @@ install_deps() {
         say "installing build dependencies with pacman (Arch)"
         # Arch's official repos have no wlroots 0.15 (and no package called just
         # "wlroots" on every mirror), so wlroots 0.15.1 is built into the bundle;
-        # these are the packages that build needs. lua54 provides lua5.4.
+        # these are the packages that build needs.
         # Everything here is needed to build wlroots 0.15.1 with XWayland and the
         # X11 (windowed) backend: libxcb carries the xcb-* headers/.pc files,
         # xcb-util-* the extra ones, xorg-xwayland provides Xwayland.
         # (Arch calls the libseat package "seatd"; systemd-libs carries libudev.)
         as_root pacman -Sy --needed --noconfirm clang gcc make \
-            wayland wayland-protocols libxkbcommon libdrm pixman lua54 \
+            wayland wayland-protocols libxkbcommon libdrm pixman \
             pkgconf git curl tar meson ninja \
             mesa libglvnd libinput seatd systemd-libs hwdata \
             libxcb xcb-util-wm xcb-util-renderutil xcb-util-image xcb-util-keysyms \
@@ -392,7 +392,7 @@ cat >&2 <<EOF
 HyperBlood is installed.
 
   binary    $PREFIX/bin/hyprblood -> $DEST/hyprblood
-  defaults  $DEST/defaults (bar, wallpaper, launcher theme, example config.lua)
+  defaults  $DEST/defaults (bar, wallpaper, launcher theme, example config)
 $wlr_note
 
 Run it from a TTY on real hardware (DRM + libinput):
@@ -403,5 +403,5 @@ With no config file it starts its own bar and wallpaper. $PREFIX/bin should be
 on your PATH (add: export PATH="$PREFIX/bin:\$PATH"). The bar, wallpaper and
 launcher need swaybg, waybar, wofi and a terminal such as foot; without them
 the compositor still runs on its backdrop. Configure it with
-~/.config/hyprblood/config.lua or config — see the README.
+~/.config/hyprblood/config — see the README.
 EOF

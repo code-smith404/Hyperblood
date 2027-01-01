@@ -1,0 +1,64 @@
+# HyperBlood's default configuration.
+#
+# Copy this file to ~/.config/hyprblood/config (or point HYPRBLOOD_CONFIG at
+# it) and edit. A config file replaces the whole default keymap and takes over
+# the session: start the bar and wallpaper yourself with exec-once if you want
+# them. Lines that are not understood are skipped and counted, never fatal.
+#
+# gaps        0..64 px around and between tiled windows
+# kb_layout   xkb layout ("us", "de", ...)
+# kb_variant  xkb variant ("" for none)
+# kb_options  xkb options ("ctrl:nocaps", ...)
+# kb_repeat   rate (keys/s) and delay (ms) before repeat starts
+
+gaps = 10
+kb_layout = us
+kb_variant =
+kb_options =
+kb_repeat = 25 600
+
+# ── session ───────────────────────────────────────────────────────────────
+exec-once = swaybg -i ~/.config/hyprblood/wallpaper.png
+exec-once = waybar -c ~/.config/hyprblood/waybar/config.jsonc -s ~/.config/hyprblood/waybar/style.css
+
+# ── windows and session ───────────────────────────────────────────────────
+bind = SUPER, Return, spawn foot
+# the launcher opens wofi with the shipped HyperBlood theme; hyprblood exports
+# HYPRBLOOD_DEFAULTS (the defaults/ folder next to the binary) to its children
+bind = SUPER, D, spawn sh "$HYPRBLOOD_DEFAULTS/wofi.sh"
+bind = SUPER, Q, close
+bind = SUPER, C, close
+bind = SUPER SHIFT, Q, quit
+bind = SUPER, Escape, quit
+bind = SUPER SHIFT, Escape, quit
+bind = SUPER SHIFT, R, reload
+
+# ── focus and stacking ────────────────────────────────────────────────────
+bind = SUPER, J, focus next
+bind = SUPER, K, focus prev
+bind = SUPER SHIFT, J, swap next
+bind = SUPER SHIFT, K, swap prev
+
+# ── window state ──────────────────────────────────────────────────────────
+bind = SUPER, F, fullscreen
+bind = SUPER, V, float
+
+# ── workspaces 1..9 ───────────────────────────────────────────────────────
+bind = SUPER, 1, workspace 1
+bind = SUPER SHIFT, 1, movetoworkspace 1
+bind = SUPER, 2, workspace 2
+bind = SUPER SHIFT, 2, movetoworkspace 2
+bind = SUPER, 3, workspace 3
+bind = SUPER SHIFT, 3, movetoworkspace 3
+bind = SUPER, 4, workspace 4
+bind = SUPER SHIFT, 4, movetoworkspace 4
+bind = SUPER, 5, workspace 5
+bind = SUPER SHIFT, 5, movetoworkspace 5
+bind = SUPER, 6, workspace 6
+bind = SUPER SHIFT, 6, movetoworkspace 6
+bind = SUPER, 7, workspace 7
+bind = SUPER SHIFT, 7, movetoworkspace 7
+bind = SUPER, 8, workspace 8
+bind = SUPER SHIFT, 8, movetoworkspace 8
+bind = SUPER, 9, workspace 9
+bind = SUPER SHIFT, 9, movetoworkspace 9

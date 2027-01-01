@@ -9,14 +9,15 @@ How to build, verify and change HyperBlood, plus the state of the work queue. Re
 | --- | --- |
 | Blood compiler | `~/.blood/bin/blood` (0.0.30; add `~/.blood/bin` to `PATH`). Reinstall with `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`. |
 | clang 16 (Blood's native backend needs clang, not gcc) | `~/bin/clang` wrapper over `~/llvm16/usr/lib/llvm-16/bin/clang-16`, extracted from the Debian `libllvm16`/`libclang-cpp16`/`clang-16` packages |
-| wlroots 0.15.1 runtime libraries | `~/wlr015` (extracted from Debian debs; runtime only, **no headers**, so `bridge.c` will not compile) |
+| wlroots 0.15.1 | system `libwlroots-dev` 0.15.1 via `sudo apt-get install -y libwlroots-dev` (Debian 12) — the legacy `bridge.c` builds and its 44 tests run here |
 | Chromium for site checks | `/usr/bin/chromium`, puppeteer-core in `/tmp/pptr` |
 
 Put `~/bin` before `~/.blood/bin` on `PATH`: `export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"`.
 
-The compositor itself cannot be rebuilt in a sandbox that only has the wlroots
-runtime libraries. The native Blood core in `native/` has no such dependency and
-does build: `cd native && blood test`.
+If `libwlroots-dev` is missing, install it first (`apt-get install -y
+libwlroots-dev` on Debian 12); then the legacy compositor builds with `blood
+build` and `blood test` runs 44/44. The native Blood core in `native/` has no
+wlroots dependency at all: `sh native/test/run.sh`.
 
 `proto/gen.sh` regenerates the checked-in `*-protocol.h` files with whatever
 `wayland-protocols` the machine has, so a build dirties `proto/`. Always
@@ -27,15 +28,15 @@ any change.
 
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"
-BLOOD_CC=$HOME/wlr-cc LIBRARY_PATH=$HOME/wlr015/usr/lib/x86_64-linux-gnu blood build
-LD_LIBRARY_PATH=$HOME/wlr015/usr/lib/x86_64-linux-gnu blood test   # expect 44/44
+blood build                                                        # -> ./hyprblood
+blood test                                                         # expect 44/44
 blood lint                                                         # expect 0 findings
 git checkout -- proto/
 ```
 
-That build needs the wlroots **development headers**, which a sandbox with only
-the runtime libraries does not have; `blood build` then stops in `bridge.c`. The
-native core below has no such dependency.
+That build needs the wlroots **development headers** (`libwlroots-dev`); without
+them `blood build` stops in `bridge.c`. The native core below has no such
+dependency.
 
 ```sh
 sh native/test/run.sh   # check, 50 unit tests, lint, build, socket client
@@ -50,8 +51,8 @@ Stricter C check (what clang 20+ and gcc 14+ enforce by default, and what
 
 ```sh
 clang -fsyntax-only -Wall -Wextra -Werror=incompatible-pointer-types \
-  -Werror=compare-distinct-pointer-types -I/opt/wlr015/include -I/usr/include/libdrm \
-  -I/usr/include/pixman-1 -I/usr/include/lua5.4 -Iproto bridge.c
+  -Werror=compare-distinct-pointer-types -I/usr/include/libdrm \
+  -I/usr/include/pixman-1 -Iproto bridge.c
 ```
 
 ## Running it headless
@@ -132,10 +133,16 @@ argued from wlroots 0.15 source rather than exercised).
   `Toplevel.title` ([u8; 40], so the struct is 88 bytes and hits the allowed
   `large_copy_struct` advice); notifications raise on toplevel map and expire
   after 24 commits; the region arg writes a cropped screenshot snapshot.
+- Phase 9 partial: Lua 5.4 is removed from the legacy compositor — `bridge.c` Lua
+  pass + `hb_lua_config`/`hb_str_free`, `main.blood` externs, `compositor.blood`
+  Lua config path, `package.blood` libs, `install.sh` packages, and
+  `defaults/config.lua` is now plain `defaults/config`. `config.lua` is no longer
+  read. Verified: legacy `blood build`, 44/44 tests, 0 lint, `ldd` has no liblua.
+  Still linked: wlroots, libwayland-server, `bridge.c`.
 - Not started / blocked: DRM/KMS+GBM/EGL backend (no DRM node here), evdev
-  device loop (no /dev/input), input-driven launcher/workspaces/notify bus,
-  wlroots/Lua/bridge.c removal (wlroots headers absent, so the legacy build
-  cannot be verified here). Details: `docs/native-migration.md`.
+  device loop (no /dev/input), input-driven launcher/workspaces/notify bus, the
+  rest of phase 9 (removing wlroots and `bridge.c`, gated on phases 6-7).
+  Details: `docs/native-migration.md`.
 
 ## Next candidates
 

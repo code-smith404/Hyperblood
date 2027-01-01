@@ -19,12 +19,17 @@ has not been compiled and tested.
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; DRM/KMS, GBM/EGL and hardware damage blocked (no DRM node here) |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); device loop blocked (no `/dev/input` here) |
 | 8. Desktop components: bar, launcher, notifications, screenshots | bar, launcher, notifications and screenshot regions drawn into the output and pixel-checked (`native/font.blood`, `native/desktop.blood`); no input to open the launcher or switch workspaces yet |
-| 9. Remove wlroots, Lua and `bridge.c` | pending, gated on 4-7 |
+| 9. Remove wlroots, Lua and `bridge.c` | Lua 5.4 removed: bridge Lua pass, `hb_lua_config`/`hb_str_free`, Blood Lua config path, build/install link and `defaults/config.lua` (now plain `defaults/config`); wlroots and `bridge.c` stay until phases 6-7 replace them |
 | 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); hardware paths and tuning pending |
 
-The current `main` branch still builds the wlroots compositor; nothing has been
-removed yet. The native core grows beside it in `native/` until it can replace a
-subsystem, so the project stays buildable the whole way.
+The current `main` branch still builds the wlroots compositor; the native core
+grows beside it in `native/` until it can replace a subsystem, so the project
+stays buildable the whole way. Lua 5.4 is already gone from that build (phase 9,
+first part): the compositor, bridge, build manifest, installer and defaults no
+longer reference it, and the plain Blood parser in `config.blood` is the only
+config reader. `config.lua` is no longer read. wlroots and `bridge.c` remain
+until the native backend and input loop can take over, which the next two
+blockers defer.
 
 ## Measured baseline
 
@@ -83,7 +88,7 @@ ones are `libwlroots.so.10`, `libwayland-server.so.0`, `libwayland-client.so.0`,
 | wlroots | forbidden | replaced by native scene, output, seat and backend modules |
 | libwayland-server | forbidden | replaced by `native/wire.blood` plus generated Blood protocol code; it is the implementation, not an interface |
 | libinput | replaceable | replaced by evdev + `libudev` device discovery |
-| Lua 5.4 | replaceable | replaced by the Blood config parser already in `config.blood` |
+| Lua 5.4 | removed | removed in phase 9: the bridge Lua pass, build link, installer packages and `hb_lua_config` are gone; config is plain `key = value` parsed by `config.blood` |
 | `bridge.c` and `tools/*.c` | forbidden | replaced by Blood modules; deleted with wlroots |
 | libdrm, libgbm, libEGL, libGLESv2 | system interface | kept: kernel DRM ioctls and Mesa's driver interface |
 | libxkbcommon | system interface | kept: compiles XKB keymaps from the system data files |
@@ -226,6 +231,18 @@ or evdev input yet (see the blockers below). A client can walk the registry,
 create a surface, attach a shm buffer, commit and see its pixels in the
 snapshot, but nothing is presented on real hardware.
 
+Phase 9 removal, first part (Lua 5.4): `bridge.c` no longer includes or calls
+Lua (`hb_lua_config`, `hb_str_free` and the `config.lua` conversion pass are
+deleted), `package.blood` links `wlroots wayland-server xkbcommon dl` only,
+`main.blood` drops the `lua_config`/`str_free` externs, `compositor.blood`
+resolves `$HYPRBLOOD_CONFIG` or `<config dir>/config` and nothing else,
+`defaults/config.lua` became the plain `defaults/config`, and `install.sh` plus
+the README no longer install or mention a Lua package. Verified in this sandbox
+by rebuilding the legacy compositor (`blood build`), running its 44 tests, 0
+lint findings, and confirming `ldd hyprblood` has no `liblua` entry. wlroots,
+`libwayland-server` and `bridge.c` are still linked; the rest of phase 9 stays
+gated on phases 6-7.
+
 Tests: 50 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
 over a socket pair, the software renderer's blit/clip/PPM rules, the column and
 layer placement geometry, evdev record decoding, key/modifier state, button
@@ -281,10 +298,12 @@ target once real outputs and damage tracking exist.
 - **No DRM device or GPU in this container.** The KMS backend, atomic modesetting
   and EGL rendering cannot be verified here. They need hardware or a CI runner
   with a DRM node; the headless backend can be exercised anywhere.
-- **The wlroots build cannot be rebuilt in this sandbox.** Only the runtime
-  libraries are installed, not the development headers, so `bridge.c` does not
-  compile here and the 44 existing tests cannot be re-run in place. The native
-  package in `native/` is independent of that and runs fine.
+- **wlroots and `bridge.c` are not removed yet.** They are gated on phases 6-7:
+  the native server still has no DRM/KMS backend or evdev input loop, so
+  deleting the legacy compositor would leave no compositor for real sessions.
+  When `libwlroots-dev` is installed (it is available on Debian 12 and was
+  installed in this sandbox), the legacy build and its 44 tests run here; only
+  the hardware paths remain unverifiable.
 - **No `/dev/input` or seat device in this container.** The evdev device loop,
   libinput/libudev/libseat acquisition and real keymaps (libxkbcommon) cannot
   be exercised here. The decoding and state logic in `native/input.blood` is
@@ -307,4 +326,5 @@ sh test/run.sh          # check, 50 unit tests, lint, build, then the socket cli
 python3 test/benchmark.py   # headless memory, idle CPU and commit throughput
 ```
 
-The legacy compositor keeps its own recipe in `AGENTS.md`.
+The legacy compositor keeps its own recipe in `AGENTS.md`; with `libwlroots-dev`
+installed here, `blood build` and its 44 tests run in this sandbox.

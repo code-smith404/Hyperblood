@@ -9,9 +9,9 @@ Package {
             include_dirs: ["proto"]
             // clang 20+ and gcc 14+ reject these by default; older compilers
             // should not let a wrong pointer type through as a mere warning
-            c_flags: ["-I/usr/include/libdrm", "-I/usr/include/pixman-1", "-I/usr/include/lua5.4",
+            c_flags: ["-I/usr/include/libdrm", "-I/usr/include/pixman-1",
                       "-Werror=incompatible-pointer-types", "-Werror=compare-distinct-pointer-types"]
-            libs: ["wlroots", "wayland-server", "xkbcommon", "lua5.4", "dl"]
+            libs: ["wlroots", "wayland-server", "xkbcommon", "dl"]
         }
     }
 }
