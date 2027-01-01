@@ -545,6 +545,102 @@ def run_shell(path, snapshot, failures):
         sock.close()
 
 
+def input_event(type_, code, value):
+    """One 24-byte struct input_event: zeroed timeval, type, code, value."""
+    return struct.pack("<qqHHi", 0, 0, type_, code, value)
+
+
+def run_input(binary, failures):
+    """Replay a recorded key stream and check the desktop acted on it."""
+    runtime = tempfile.mkdtemp(prefix="hyperblood-input-")
+    path = os.path.join(runtime, "wayland-7")
+    snapshot = os.path.join(runtime, "input.ppm")
+    script = os.path.join(runtime, "keys.bin")
+    # Super down opens the launcher, Super+3 switches workspace, then "edit"
+    # types into the query while Super is still held.
+    records = [
+        input_event(1, 125, 1),   # KEY_LEFTMETA press
+        input_event(1, 4, 1),     # KEY_3 with Super held
+        input_event(1, 18, 1),    # e
+        input_event(1, 32, 1),    # d
+        input_event(1, 23, 1),    # i
+        input_event(1, 20, 1),    # t
+        input_event(1, 125, 0),   # KEY_LEFTMETA release
+    ]
+    with open(script, "wb") as fh:
+        fh.write(b"".join(records))
+
+    server = subprocess.Popen([binary, path, snapshot, "bar", "0,0,0,0", script],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        if not wait_for_socket(path):
+            failures.append("input: server never created its socket")
+            return
+        sock = connect(path)
+        try:
+            bind_registry(sock, failures, "client I")
+            bind(sock, 1, "wl_compositor", 4, 3)
+            sock.sendall(pack_msg(3, 0, struct.pack("<I", 4)))
+            bind_shm(sock, 2, 5, failures, "client I")
+            fd = make_pool(1024)
+            try:
+                os.pwrite(fd, bytes([0, 0, 255, 0xFF]) * 256, 0)
+                pool = struct.pack("<I", 6) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+                send_with_fd(sock, pack_msg(5, 0, pool), fd)
+            finally:
+                os.close(fd)
+            sock.sendall(pack_msg(6, 0, struct.pack("<IiiiiI", 7, 0, 16, 16, 64, 0)))
+            sock.sendall(pack_msg(4, 1, struct.pack("<Iii", 7, 0, 0)))
+            sock.sendall(pack_msg(4, 2, struct.pack("<iiii", 0, 0, 16, 16)))
+            sock.sendall(pack_msg(4, 6))
+            # The commit releases the buffer first, then the sync answers.
+            obj, opcode, _ = read_msg(sock)
+            if (obj, opcode) != (7, 0):
+                failures.append(f"input: first event {obj}.{opcode}, expected buffer release on 7")
+            sync(sock, 8, failures, "input after commit")
+        finally:
+            sock.close()
+
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+        except (OSError, ValueError) as err:
+            failures.append(f"input: cannot read snapshot: {err}")
+            return
+
+        def expect(x, y, want, label):
+            got = pixel_at(pixels, width, x, y)
+            if got != want:
+                failures.append(f"input: {label} at ({x},{y}) is {got}, expected {want}")
+
+        # Super+3 moved the highlight from pill 1 to pill 3.
+        expect(14, 8, (69, 71, 90), "workspace 1 pill after Super+3")
+        expect(12 + 2 * 28 + 11, 8, (137, 180, 250), "workspace 3 pill after Super+3")
+
+        # The launcher is drawn even though the mask only asked for the bar,
+        # because Super opened it, and it shows the typed query.
+        # No toplevel was created, so the launcher has a header and no rows.
+        px = (1280 - 420) // 2
+        ph = 30 + 0 + 12
+        py = (720 - ph) // 2
+        expect(px, py + 4, (137, 180, 250), "launcher accent stripe")
+        expect(px + 10, py + 10, (32, 32, 44), "launcher panel body")
+        header = 0
+        for yy in range(py + 11, py + 18):
+            for xx in range(px + 14, px + 120):
+                if pixel_at(pixels, width, xx, yy) == (166, 173, 200):
+                    header += 1
+        if header == 0:
+            failures.append("input: launcher header shows no query text")
+    finally:
+        time.sleep(0.05)
+        server.terminate()
+        try:
+            server.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.communicate()
+
+
 def run_desktop(binary, failures):
     """The built-in desktop layer: bar, launcher and notifications."""
     runtime = tempfile.mkdtemp(prefix="hyperblood-desktop-")
@@ -781,6 +877,7 @@ def main():
         run_shell(path, snapshot, failures)
         time.sleep(0.05)
         run_desktop(binary, failures)
+        run_input(binary, failures)
         time.sleep(0.05)
         run_screenshot(binary, failures)
     finally:
@@ -801,7 +898,8 @@ def main():
         return 1
     print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients,"
           " shm render + snapshot, xdg_shell toplevels, layer_shell bar,"
-          " desktop bar/launcher/notifications, screenshot region")
+          " desktop bar/launcher/notifications, screenshot region,"
+          " scripted input replay")
     return 0
 
 

@@ -243,7 +243,7 @@ pub struct Output {
     snapshot: str,
     commits: u64,
     desktop: u32,
-    active: u64,
+    sess: session.State,
     notice_ttl: u64,
     notice_title: [u8; 40],
     notice_title_len: u32,
@@ -271,7 +271,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Pol
     fails { std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm] [bar,launcher,notices] [x,y,w,h]\n")?
+        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm] [bar,launcher,notices] [x,y,w,h] [input-script]\n")?
         return 2
     }
     let snapshot = if args.len() >= 2 { args[1] } else { "" }
@@ -280,8 +280,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Pol
     // Optional fourth argument: screenshot region x,y,w,h written instead of
     // the whole output (empty or zero size writes the full frame).
     let shot = if args.len() >= 4 { parse_region(args[3]) } else { desktop.Rect { x: 0, y: 0, w: 0, h: 0 } }
+    // Optional fifth argument: a file of 24-byte input_event records replayed
+    // into the desktop state at startup, so a headless run can be scripted.
+    let keys = if args.len() >= 5 { args[4].clone() } else { "" }
     provide { transport.Socket, transport.Memory, std.Unsafe } {
-        serve(args[0], snapshot, desktop_mask, shot)?
+        serve(args[0], snapshot, desktop_mask, shot, keys)?
     }
     0
 }
@@ -298,14 +301,14 @@ fn watch(mut poll: std.sys.Poller, raw: i32, token: u64) -> bool needs { std.sys
 /// Listen on `path` and serve every client at once. A readiness queue carries
 /// the listener and each client socket; accepted sockets are non-blocking and
 /// read with MSG_DONTWAIT, so one slow client never stalls the others.
-pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe }
+pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe }
     fails { std.sys.IoError, std.os.Errno } {
     let listener = std.os.unix_listen(path, 16)?
     defer std.os.close_quiet(move listener)
     let poll = std.sys.Poll.open()?
     let buffer = transport.buffer()?
     defer transport.close_buffer(move buffer)
-    let stopped = run(listener, mut poll, mut buffer, snapshot, desktop_mask, shot)
+    let stopped = run(listener, mut poll, mut buffer, snapshot, desktop_mask, shot, keys)
     let _ = std.sys.Poll.close(mut poll) ?? ()
     match stopped {
         .None => (),
@@ -313,7 +316,7 @@ pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect) ne
     }
 }
 
-fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect) -> Option<std.sys.IoError>
+fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str) -> Option<std.sys.IoError>
     needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } {
     let s = Server { clients: Vec.new_linear<Client>() }
     defer close_server(move s)
@@ -324,12 +327,14 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         snapshot: snapshot.clone(),
         commits: 0,
         desktop: desktop_mask,
-        active: 0,
+        sess: session.state(),
         notice_ttl: 0,
         notice_title: [0; 40],
         notice_title_len: 0,
         shot: shot,
     }
+    session.set_output(mut out.sess, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    apply_input(mut out, keys)
     let listener_raw = listener.borrow().raw_fd()
     if !watch(mut poll, listener_raw, LISTENER_TOKEN) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
@@ -860,20 +865,41 @@ priv fn desktop_paint(mut out: Output, sh: Shell) needs { std.sys.Clock } {
     if out.desktop & DESKTOP_BAR != 0 {
         let now = std.time.utc(std.sys.Clock.wall())
         let clock = std.time.format_time(now.time)
-        desktop.draw_bar(mut out.pixels, out.width, out.height, out.active, bar_title(sh), clock)
+        desktop.draw_bar(mut out.pixels, out.width, out.height, session.active(out.sess), bar_title(sh), clock)
     }
-    if out.desktop & DESKTOP_LAUNCHER != 0 {
+    // The launcher shows when the desktop mask asks for it or when Super
+    // opened it, and always reflects the session's query and selection.
+    if out.desktop & DESKTOP_LAUNCHER != 0 || session.launcher_open(out.sess) {
         let items: Vec<str> = []
         for i in 0..sh.toplevels.len() {
             let t = sh.toplevels[i]
             if t.title_len > 0 { items.push(title_str(t.title, t.title_len.to_u64())) }
         }
-        let _ = desktop.draw_launcher(mut out.pixels, out.width, out.height, items, 0, "")
+        let rows = desktop.draw_launcher(mut out.pixels, out.width, out.height, items, session.selected(out.sess), session.query(out.sess))
+        session.set_rows(mut out.sess, rows)
     }
     if out.desktop & DESKTOP_NOTICES != 0 && out.notice_ttl > 0 {
         let t = title_str(out.notice_title, out.notice_title_len.to_u64())
         desktop.draw_notice(mut out.pixels, out.width, out.height, 0, t, "NEW WINDOW")
         out.notice_ttl = out.notice_ttl - 1
+    }
+}
+
+/// Replay a recorded evdev stream into the desktop state. Headless runs have no
+/// input devices, so a script is the only way to drive the bar and launcher.
+priv fn apply_input(mut out: Output, path: str) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    let data = std.sys.Fs.read_regular_bounded(path, 1 << 20) catch {
+        std.sys.IoError { kind: _, path: _ } => return,
+    }
+    let off: u64 = 0
+    loop {
+        if off + input.RECORD_LEN > data.len() { break }
+        let record: Vec<u8> = []
+        for i in 0..input.RECORD_LEN { record.push_byte(data.byte(off + i)) }
+        let .Some(e) = input.decode_event(record, 0) else { break }
+        let _ = session.feed(mut out.sess, e)
+        off = off + input.RECORD_LEN
     }
 }
 

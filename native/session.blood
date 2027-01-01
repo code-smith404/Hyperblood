@@ -1,0 +1,348 @@
+// Desktop interaction.
+//
+// The compositor has a bar, a launcher and notifications drawn by `desktop`;
+// this module decides what they mean when a key or a pointer arrives. It holds
+// the workspace, the launcher query and selection, and the pointer position,
+// and it returns an `Action` for the caller to carry out.
+//
+// Nothing here touches a device or a socket: feed it decoded input events and
+// it moves the same state the desktop draws from.
+
+namespace session
+
+pub const WORKSPACES: u64 = desktop.WORKSPACES
+pub const QUERY_MAX: u64 = 64
+
+// evdev codes used here; the modifiers and pointer codes come from `input`.
+const KEY_ESC: u16 = 1
+const KEY_1: u16 = 2
+const KEY_9: u16 = 10
+const KEY_BACKSPACE: u16 = 14
+const KEY_ENTER: u16 = 28
+const KEY_SPACE: u16 = 57
+const KEY_UP: u16 = 103
+const KEY_DOWN: u16 = 108
+
+@derive(Copy)
+pub enum Action {
+    None,
+    LauncherOpened,
+    LauncherClosed,
+    Activated(u64),
+    WorkspaceChanged(u64),
+}
+
+pub struct State {
+    active: u64,
+    open: bool,
+    query: Vec<u8>,
+    selected: u64,
+    rows: u64,
+    px: i64,
+    py: i64,
+    mods: u32,
+    keys: Vec<u16>,
+    width: i64,
+    height: i64,
+}
+
+pub fn state() -> State {
+    State {
+        active: 0,
+        open: false,
+        query: Vec.new(),
+        selected: 0,
+        rows: 0,
+        px: 0,
+        py: 0,
+        mods: 0,
+        keys: Vec.new(),
+        width: 1280,
+        height: 720,
+    }
+}
+
+pub fn active(s: State) -> u64 { s.active }
+pub fn launcher_open(s: State) -> bool { s.open }
+pub fn selected(s: State) -> u64 { s.selected }
+pub fn query(s: State) -> str { s.query.clone().into_str_lossy() }
+priv fn pointer(s: State) -> (i64, i64) { (s.px, s.py) }
+priv fn modifiers(s: State) -> u32 { s.mods }
+
+/// Output size, so pointer motion clamps to the real frame.
+pub fn set_output(mut s: State, width: u32, height: u32) {
+    s.width = width.to_i64()
+    s.height = height.to_i64()
+}
+
+/// How many entries the launcher currently offers. Selection stays inside it.
+pub fn set_rows(mut s: State, rows: u64) {
+    s.rows = rows
+    if s.rows == 0 {
+        s.selected = 0
+        return
+    }
+    if s.selected >= s.rows { s.selected = s.rows - 1 }
+}
+
+/// The printable character a key produces, honouring Shift for letters and the
+/// few punctuation keys the launcher needs. Non-printing keys give `.None`.
+fn character(code: u16, shift: bool) -> Option<u8> {
+    // evdev orders the rows by position, not alphabet, so each row is a table.
+    if code >= 16 && code <= 25 {
+        let lower = "qwertyuiop".byte((code - 16).to_u64())
+        return .Some(if shift { lower - 32 } else { lower })
+    }
+    if code >= 30 && code <= 38 {
+        let lower = "asdfghjkl".byte((code - 30).to_u64())
+        return .Some(if shift { lower - 32 } else { lower })
+    }
+    if code >= 44 && code <= 50 {
+        let lower = "zxcvbnm".byte((code - 44).to_u64())
+        return .Some(if shift { lower - 32 } else { lower })
+    }
+    if code >= KEY_1 && code <= KEY_9 { return .Some(49 + (code - KEY_1).to_u8()) }
+    if code == 11 { return .Some(48) }
+    if code == KEY_SPACE { return .Some(32) }
+    if code == 12 { return .Some(45) }
+    if code == 51 { return .Some(44) }
+    if code == 52 { return .Some(46) }
+    if code == 53 { return .Some(47) }
+    .None
+}
+
+fn inside(r: desktop.Rect, x: i64, y: i64) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Apply a decoded input event. Returns the action it triggered, if any.
+pub fn feed(mut s: State, e: input.Event) -> Action {
+    let kind = input.kind(e)
+    if kind == input.EV_KEY {
+        let code = input.code(e)
+        if input.pointer_button(code) is .Some(_) { return button(mut s, e) }
+        let what = input.key_action(e)
+        if what is .Press { input.key_down(mut s.keys, code) }
+        if what is .Release {
+            let was_down = input.key_up(mut s.keys, code)
+            if !was_down { }
+        }
+        s.mods = input.depressed(s.keys)
+        if what is .Press { return press(mut s, code, s.mods) }
+        return .None
+    }
+    if kind == input.EV_REL {
+        let code = input.code(e)
+        let delta = input.value(e)
+        if code == input.REL_X { s.px = input.move_axis(s.px, delta, s.width - 1) }
+        if code == input.REL_Y { s.py = input.move_axis(s.py, delta, s.height - 1) }
+        return .None
+    }
+    .None
+}
+
+fn press(mut s: State, code: u16, mods: u32) -> Action {
+    if code == KEY_ESC && s.open {
+        s.open = false
+        return .LauncherClosed
+    }
+    // Super+1..9 jumps straight to a workspace.
+    if (mods & input.MOD_LOGO) != 0 && code >= KEY_1 && code <= KEY_9 {
+        let target = (code - KEY_1).to_u64()
+        if target != s.active {
+            s.active = target
+            return .WorkspaceChanged(target)
+        }
+        return .None
+    }
+    if code == input.KEY_LEFTMETA || code == input.KEY_RIGHTMETA {
+        s.open = !s.open
+        if s.open {
+            s.selected = 0
+            return .LauncherOpened
+        }
+        return .LauncherClosed
+    }
+    if !s.open { return .None }
+    if code == KEY_BACKSPACE {
+        if s.query.len() > 0 {
+            let trimmed: Vec<u8> = []
+            for i in 0..(s.query.len() - 1) {
+                trimmed.push_byte(s.query[i])
+            }
+            s.query = trimmed
+        }
+        return .None
+    }
+    if code == KEY_ENTER {
+        let row = s.selected
+        s.open = false
+        return .Activated(row)
+    }
+    if code == KEY_UP {
+        if s.selected > 0 { s.selected = s.selected - 1 }
+        return .None
+    }
+    if code == KEY_DOWN {
+        if s.selected + 1 < s.rows { s.selected = s.selected + 1 }
+        return .None
+    }
+    let .Some(ch) = character(code, (mods & input.MOD_SHIFT) != 0) else { return .None }
+    if s.query.len() < QUERY_MAX { s.query.push_byte(ch) }
+    .None
+}
+
+/// A left click at the pointer position: workspace pills in the bar, then
+/// launcher rows while the launcher is open.
+pub fn click(mut s: State) -> Action {
+    let i: u64 = 0
+    loop {
+        if i >= WORKSPACES { break }
+        if inside(desktop.workspace_pill(i), s.px, s.py) {
+            s.active = i
+            return .WorkspaceChanged(i)
+        }
+        i = i + 1
+    }
+    if !s.open { return .None }
+    let panel = desktop.launcher_rect(s.width.to_u32(), s.height.to_u32(), s.rows)
+    let row: u64 = 0
+    loop {
+        if row >= s.rows { break }
+        if inside(desktop.launcher_row(panel, row), s.px, s.py) {
+            s.selected = row
+            s.open = false
+            return .Activated(row)
+        }
+        row = row + 1
+    }
+    .None
+}
+
+/// Pointer button handling: a left press clicks, anything else is ignored.
+priv fn button(mut s: State, e: input.Event) -> Action {
+    let what = input.key_action(e)
+    if !(what is .Press) { return .None }
+    let .Some(button) = input.pointer_button(input.code(e)) else { return .None }
+    if button != 272 { return .None }
+    click(mut s)
+}
+
+priv fn key_of(code: u16, value: i32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u16(mut b, input.EV_KEY)
+    wire.put_u16(mut b, code)
+    wire.put_u32(mut b, value.to_u32())
+    b
+}
+
+priv fn rel_of(code: u16, value: i32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u16(mut b, input.EV_REL)
+    wire.put_u16(mut b, code)
+    wire.put_u32(mut b, value.to_u32())
+    b
+}
+
+priv fn send(mut s: State, record: Vec<u8>) -> Action {
+    let e = input.decode_event(record, 0) ?? input.Event { type_: 0, code: 0, value: 0 }
+    feed(mut s, e)
+}
+
+test "super opens the launcher and typing filters it" {
+    let s = state()
+    assert send(mut s, key_of(input.KEY_LEFTMETA, 1)) is .LauncherOpened
+    assert launcher_open(s)
+    let _ = send(mut s, key_of(20, 1))   // t
+    let _ = send(mut s, key_of(18, 1))   // e
+    let _ = send(mut s, key_of(19, 1))   // r
+    assert query(s) == "ter"
+    let _ = send(mut s, key_of(KEY_BACKSPACE, 1))
+    assert query(s) == "te"
+    let _ = send(mut s, key_of(input.KEY_LEFTMETA, 1))
+    assert !launcher_open(s)
+}
+
+test "super plus a digit switches workspace" {
+    let s = state()
+    let _ = send(mut s, key_of(input.KEY_LEFTMETA, 1))
+    let switched = send(mut s, key_of(4, 1))   // Super+3
+    assert switched is .WorkspaceChanged(2)
+    assert active(s) == 2
+    // Pressing the same workspace again is not a change.
+    assert send(mut s, key_of(4, 1)) is .None
+}
+
+test "escape closes and enter activates the selection" {
+    let s = state()
+    set_rows(mut s, 3)
+    let _ = send(mut s, key_of(input.KEY_LEFTMETA, 1))
+    let _ = send(mut s, key_of(KEY_DOWN, 1))
+    let _ = send(mut s, key_of(KEY_DOWN, 1))
+    assert selected(s) == 2
+    let _ = send(mut s, key_of(KEY_DOWN, 1))
+    assert selected(s) == 2
+    assert send(mut s, key_of(KEY_ENTER, 1)) is .Activated(2)
+    assert !launcher_open(s)
+    let _ = send(mut s, key_of(input.KEY_LEFTMETA, 1))
+    assert send(mut s, key_of(KEY_ESC, 1)) is .LauncherClosed
+}
+
+test "shift produces upper case and keys outside the launcher are ignored" {
+    let s = state()
+    let _ = send(mut s, key_of(30, 1))   // a with the launcher closed
+    assert query(s) == ""
+    let _ = send(mut s, key_of(input.KEY_LEFTMETA, 1))
+    let _ = send(mut s, key_of(input.KEY_LEFTSHIFT, 1))
+    let _ = send(mut s, key_of(30, 1))
+    assert query(s) == "A"
+    let _ = send(mut s, key_of(52, 1))   // '.'
+    assert query(s) == "A."
+    // Digits and space survive, so a query like "vim 2" is typeable, but only
+    // once Super is released: Super+2 is a workspace switch.
+    let _ = send(mut s, key_of(KEY_SPACE, 1))
+    let _ = send(mut s, key_of(3, 1))
+    assert query(s) == "A. "
+    let _ = send(mut s, key_of(input.KEY_LEFTMETA, 0))
+    let _ = send(mut s, key_of(input.KEY_LEFTSHIFT, 0))
+    let _ = send(mut s, key_of(3, 1))
+    assert query(s) == "A. 2"
+}
+
+test "pointer motion clamps and a pill click switches workspace" {
+    let s = state()
+    set_output(mut s, 1280, 720)
+    let _ = send(mut s, rel_of(input.REL_X, 9000))
+    let (x, _) = pointer(s)
+    assert x == 1279
+    let _ = send(mut s, rel_of(input.REL_X, -2000))
+    assert pointer(s) == (0, 0)
+    // Park the pointer on the third pill and click it.
+    let pill = desktop.workspace_pill(2)
+    let _ = send(mut s, rel_of(input.REL_X, pill.x.to_i32() + 4))
+    let _ = send(mut s, rel_of(input.REL_Y, pill.y.to_i32() + 4))
+    assert send(mut s, key_of(input.BTN_LEFT, 1)) is .WorkspaceChanged(2)
+    assert active(s) == 2
+}
+
+test "a click inside the launcher activates that row" {
+    let s = state()
+    set_output(mut s, 1280, 720)
+    set_rows(mut s, 3)
+    let _ = send(mut s, key_of(input.KEY_LEFTMETA, 1))
+    assert launcher_open(s)
+    let panel = desktop.launcher_rect(1280, 720, 3)
+    let row = desktop.launcher_row(panel, 1)
+    let _ = send(mut s, rel_of(input.REL_X, row.x.to_i32() + 2))
+    let _ = send(mut s, rel_of(input.REL_Y, row.y.to_i32() + 2))
+    assert send(mut s, key_of(input.BTN_LEFT, 1)) is .Activated(1)
+    assert !launcher_open(s)
+}

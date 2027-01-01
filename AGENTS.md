@@ -39,7 +39,7 @@ them `blood build` stops in `bridge.c`. The native core below has no such
 dependency.
 
 ```sh
-sh native/test/run.sh   # check, 50 unit tests, lint, build, socket client
+sh native/test/run.sh   # check, 56 unit tests, lint, build, socket client
 ```
 
 `native/test/protocol_smoke.py` is the interesting one: it is a Wayland client

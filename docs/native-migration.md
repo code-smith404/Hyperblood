@@ -13,12 +13,12 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 50 tests in `native/` |
+| 3. Wire codec + object table | done, 56 tests in `native/` |
 | 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
 | 5. Core protocols | done: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done`, `wl_output` info, `wl_seat` capabilities/name, `xdg_wm_base` + `xdg_surface`/`xdg_toplevel`/`xdg_popup`/`xdg_positioner`, `zwlr_layer_shell_v1` + `zwlr_layer_surface_v1` |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; DRM/KMS, GBM/EGL and hardware damage blocked (no DRM node here) |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); device loop blocked (no `/dev/input` here) |
-| 8. Desktop components: bar, launcher, notifications, screenshots | bar, launcher, notifications and screenshot regions drawn into the output and pixel-checked (`native/font.blood`, `native/desktop.blood`); no input to open the launcher or switch workspaces yet |
+| 8. Desktop components: bar, launcher, notifications, screenshots | bar, launcher, notifications and screenshot regions drawn into the output and pixel-checked (`native/font.blood`, `native/desktop.blood`); interaction lives in `native/session.blood`: Super toggles the launcher, Super+1..9 switches workspace, typing filters, arrows move the selection, Enter activates, and clicks hit-test the pills and rows. The device loop that would feed it is still blocked (phase 7), so it is driven by a replayed evdev stream instead |
 | 9. Remove wlroots, Lua and `bridge.c` | Lua 5.4 removed: bridge Lua pass, `hb_lua_config`/`hb_str_free`, Blood Lua config path, build/install link and `defaults/config.lua` (now plain `defaults/config`); wlroots and `bridge.c` stay until phases 6-7 replace them |
 | 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); hardware paths and tuning pending |
 

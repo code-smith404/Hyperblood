@@ -59,6 +59,10 @@ pub struct Event {
     value: i32,
 }
 
+pub fn kind(e: Event) -> u16 { e.type_ }
+pub fn code(e: Event) -> u16 { e.code }
+pub fn value(e: Event) -> i32 { e.value }
+
 @derive(Copy)
 pub enum KeyAction {
     Ignored,
@@ -69,7 +73,7 @@ pub enum KeyAction {
 
 /// Decode one 24-byte input_event record at `off`. Returns `.None` when the
 /// buffer does not hold a whole record.
-priv fn decode_event(buf: Vec<u8>, off: u64) -> Option<Event> {
+pub fn decode_event(buf: Vec<u8>, off: u64) -> Option<Event> {
     if buf.len() < off + RECORD_LEN { return .None }
     let .Some(type_) = wire.read_u16(buf, off + 16) else { return .None }
     let .Some(code) = wire.read_u16(buf, off + 18) else { return .None }
@@ -79,7 +83,7 @@ priv fn decode_event(buf: Vec<u8>, off: u64) -> Option<Event> {
 
 /// What a key event means. value 0 is release, 1 is press, 2 is autorepeat;
 /// anything else is malformed.
-priv fn key_action(e: Event) -> KeyAction {
+pub fn key_action(e: Event) -> KeyAction {
     if e.type_ != EV_KEY { return .Ignored }
     if e.value == 0 { return .Release }
     if e.value == 1 { return .Press }
@@ -115,19 +119,19 @@ priv fn is_down(keys: Vec<u16>, code: u16) -> bool {
 
 /// Record a pressed key. A press for a key already down (autorepeat or a
 /// duplicate device) changes nothing.
-priv fn key_down(mut keys: Vec<u16>, code: u16) {
+pub fn key_down(mut keys: Vec<u16>, code: u16) {
     if !is_down(keys, code) { keys.push(code) }
 }
 
 /// Forget a released key. Returns true when the key was actually down.
-priv fn key_up(mut keys: Vec<u16>, code: u16) -> bool {
+pub fn key_up(mut keys: Vec<u16>, code: u16) -> bool {
     let .Some(i) = index_of(keys, code) else { return false }
     let _ = keys.swap_remove(i) catch { std.NotFound {} => return false }
     true
 }
 
 /// Depressed modifiers: OR of the modifier bits of every key still held.
-priv fn depressed(keys: Vec<u16>) -> u32 {
+pub fn depressed(keys: Vec<u16>) -> u32 {
     let mask: u32 = 0
     for i in 0..keys.len() {
         mask = mask | modifier_bit(keys[i])
@@ -148,14 +152,14 @@ priv fn locked_mask(caps_locked: bool) -> u32 {
 
 /// Pointer button as the wl_pointer button event carries it: evdev code plus
 /// the BTN_* base offset (0x110 = 272), matching Linux input-event-codes.h.
-priv fn pointer_button(btn: u16) -> Option<u32> {
+pub fn pointer_button(btn: u16) -> Option<u32> {
     if btn >= BTN_LEFT && btn <= BTN_MIDDLE { return .Some(btn.to_u32()) }
     .None
 }
 
 /// Move a pointer coordinate by a relative delta and clamp it to
 /// `0..=max`. A negative delta at 0 stays at 0.
-priv fn move_axis(pos: i64, delta: i32, max: i64) -> i64 {
+pub fn move_axis(pos: i64, delta: i32, max: i64) -> i64 {
     let raw = pos + delta.to_i64()
     if raw < 0 { return 0 }
     if raw > max { return max }
