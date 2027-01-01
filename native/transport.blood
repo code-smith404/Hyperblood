@@ -99,6 +99,25 @@ pub fn close_buffer(move b: Buffer) needs { Memory, std.os.Libc } {
     let _ = Memory.munmap(b.base, REGION_BYTES) ?? 0
 }
 
+const PROT_READ: i32 = 1
+const MAP_SHARED: i32 = 1
+
+/// Map `len` bytes of a shared file descriptor read-only at offset zero, so a
+/// wl_shm pool's pixels can be read without copying them into the server.
+/// Returns `.None` for an empty or unmappable range.
+pub fn map_shared(fd: i32, len: u64) -> Option<u64> needs { Memory } {
+    if len == 0 { return .None }
+    let base = Memory.mmap(0, len, PROT_READ, MAP_SHARED, fd, 0)
+    if base == 0 || base > 0x7FFF_FFFF_FFFF_FFFF { return .None }
+    .Some(base)
+}
+
+/// Drop a mapping made by `map_shared`. A failed unmap is ignored: the range
+/// is gone with the client either way.
+pub fn unmap(addr: u64, len: u64) needs { Memory, std.os.Libc } {
+    let _ = Memory.munmap(addr, len) ?? 0
+}
+
 /// Control buffer length for `n` descriptors: cmsghdr plus `n` four-byte
 /// descriptors. Zero when `n` is 0 or above `MAX_FDS`.
 priv fn control_len(n: u64) -> u64 {

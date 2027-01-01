@@ -1,0 +1,161 @@
+// Software rendering for the headless output.
+//
+// Pure maths over byte buffers, so every rule here is unit-testable without a
+// GPU or a display: clear a canvas to the compositor backdrop, blit ARGB8888
+// or XRGB8888 client pixels at an integer offset with clipping, and encode a
+// binary PPM snapshot so a test can read back the exact pixels that were
+// composed.
+
+namespace render
+
+/// The composer's backdrop, #0a0a0d, as RGB.
+pub const BG_R: u8 = 10
+pub const BG_G: u8 = 10
+pub const BG_B: u8 = 13
+
+/// A `width` x `height` canvas as packed RGB triples, filled with the backdrop.
+pub fn canvas(width: u32, height: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    let count = width.to_u64() * height.to_u64() * 3
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        let channel = i % 3
+        pixels.push(if channel == 0 { BG_R } else if channel == 1 { BG_G } else { BG_B })
+        continue(i + 1)
+    }
+    pixels
+}
+
+/// Number of pixels one blit would draw: the overlap of a `sw` x `sh` source
+/// at (`sx`, `sy`) with a `ow` x `oh` output.
+priv fn blit_overlap(ow: u32, oh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> u64 {
+    let out_w = ow.to_i64()
+    let out_h = oh.to_i64()
+    let x0 = max_i64(sx.to_i64(), 0)
+    let y0 = max_i64(sy.to_i64(), 0)
+    let x1 = min_i64(sx.to_i64() + sw.to_i64(), out_w)
+    let y1 = min_i64(sy.to_i64() + sh.to_i64(), out_h)
+    if x1 <= x0 || y1 <= y0 { return 0 }
+    ((x1 - x0) * (y1 - y0)).to_u64()
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+/// Blit `src` (ARGB8888, row length `stride` bytes, `sw` x `sh` pixels) into
+/// `out` (RGB triples, `ow` x `oh`) with its top-left at (`sx`, `sy`).
+/// Off-output pixels are clipped. Returns the number of pixels drawn.
+pub fn blit(
+    mut out: Vec<u8>,
+    ow: u32,
+    oh: u32,
+    src: [u8],
+    stride: u64,
+    sx: i32,
+    sy: i32,
+    sw: u32,
+    sh: u32,
+) -> u64 {
+    let out_w = ow.to_i64()
+    let out_h = oh.to_i64()
+    let x0 = max_i64(sx.to_i64(), 0)
+    let y0 = max_i64(sy.to_i64(), 0)
+    let x1 = min_i64(sx.to_i64() + sw.to_i64(), out_w)
+    let y1 = min_i64(sy.to_i64() + sh.to_i64(), out_h)
+    if x1 <= x0 || y1 <= y0 { return 0 }
+    let drawn: u64 = 0
+    let row = y0
+    loop {
+        if row >= y1 { break }
+        let src_row = (row - sy.to_i64()).to_u64()
+        let col = x0
+        loop {
+            if col >= x1 { break }
+            let src_col = (col - sx.to_i64()).to_u64()
+            let at = src_row * stride + src_col * 4
+            if at + 3 < src.len() {
+                let dst = (row.to_u64() * out_w.to_u64() + col.to_u64()) * 3
+                if dst + 2 < out.len() {
+                    // wl_shm ARGB8888 is little-endian 0xAARRGGBB: bytes B, G, R, A.
+                    out.set(dst, src[at + 2]) ?? ()
+                    out.set(dst + 1, src[at + 1]) ?? ()
+                    out.set(dst + 2, src[at]) ?? ()
+                    drawn = drawn + 1
+                }
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    drawn
+}
+
+/// A binary PPM (P6) of `rgb` pixels, `width` x `height`.
+pub fn ppm(width: u32, height: u32, rgb: [u8]) -> Vec<u8> {
+    let head = "P6\n${width} ${height}\n255\n"
+    let out: Vec<u8> = []
+    for i in 0..head.len() {
+        out.push(head.byte(i))
+    }
+    for i in 0..rgb.len() {
+        out.push(rgb[i])
+    }
+    out
+}
+
+test "a canvas is the backdrop colour everywhere" {
+    let c = canvas(3, 2)
+    assert c.len() == 18
+    for i in 0..6 {
+        assert c[i * 3] == BG_R
+        assert c[i * 3 + 1] == BG_G
+        assert c[i * 3 + 2] == BG_B
+    }
+}
+
+test "one ARGB pixel lands as RGB at the right place" {
+    // One pixel: B=0x30, G=0x20, R=0x10, A=0xff.
+    let src: Vec<u8> = [0x30, 0x20, 0x10, 0xff]
+    let out = canvas(3, 3)
+    assert blit(mut out, 3, 3, src, 4, 1, 1, 1, 1) == 1
+    let at = (1 * 3 + 1) * 3
+    assert out[at] == 0x10
+    assert out[at + 1] == 0x20
+    assert out[at + 2] == 0x30
+    // The backdrop is untouched around it.
+    assert out[0] == BG_R
+    assert out[at + 3] == BG_R
+}
+
+test "a blit is clipped at the output edges" {
+    let src: Vec<u8> = [1, 2, 3, 255, 4, 5, 6, 255]
+    let out = canvas(2, 2)
+    // 2x1 source at (-1, 0): only the right column is on the output.
+    assert blit(mut out, 2, 2, src, 8, -1, 0, 2, 1) == 1
+    // At (1, 1): only the left pixel fits.
+    let out2 = canvas(2, 2)
+    assert blit(mut out2, 2, 2, src, 8, 1, 1, 2, 1) == 1
+    // Fully outside draws nothing.
+    let out3 = canvas(2, 2)
+    assert blit(mut out3, 2, 2, src, 8, 5, 5, 2, 1) == 0
+}
+
+test "overlap counts only the pixels that fit" {
+    assert blit_overlap(10, 10, 0, 0, 4, 4) == 16
+    assert blit_overlap(10, 10, 8, 8, 4, 4) == 4
+    assert blit_overlap(10, 10, -3, 0, 4, 4) == 4
+    assert blit_overlap(10, 10, 20, 0, 4, 4) == 0
+}
+
+test "a ppm carries its header and every pixel" {
+    let out = ppm(2, 1, [1, 2, 3, 4, 5, 6])
+    let head = "P6\n2 1\n255\n"
+    assert out.len() == head.len() + 6
+    assert out[0] == 'P'
+    assert out[1] == '6'
+}

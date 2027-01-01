@@ -6,11 +6,12 @@
 // events.
 //
 // Implemented today: wl_display.sync, wl_display.get_registry,
-// wl_registry.bind, wl_compositor.create_surface, wl_surface.commit and
-// wl_surface.destroy, and wl_shm (create_pool with an SCM_RIGHTS descriptor,
-// pool create_buffer/resize/destroy, buffer destroy). The globals are
-// advertised so a real client can walk the registry; their surfaces do not
-// reach a renderer yet.
+// wl_registry.bind, wl_compositor.create_surface, wl_surface.attach, damage,
+// frame, commit and destroy, wl_shm (create_pool with an SCM_RIGHTS
+// descriptor, format events, pool create_buffer/resize/destroy, buffer
+// destroy) and wl_callback.done. Committed shm buffers are composited into a
+// software output (`render.blood`) and can be written to a PPM file for
+// inspection; there is no GPU or DRM backend yet.
 
 namespace display
 
@@ -18,6 +19,9 @@ pub const DISPLAY_OBJECT: u32 = 1
 pub const MAX_CLIENTS: u64 = 16
 const LISTENER_TOKEN: u64 = 0x8000_0000_0000_0000
 const MAX_PENDING_FDS: u64 = 64
+
+pub const OUTPUT_WIDTH: u32 = 1280
+pub const OUTPUT_HEIGHT: u32 = 720
 
 // wl_display requests
 const OP_DISPLAY_SYNC: u16 = 0
@@ -28,6 +32,9 @@ const OP_REGISTRY_BIND: u16 = 0
 const OP_COMPOSITOR_CREATE_SURFACE: u16 = 0
 // wl_surface requests
 const OP_SURFACE_DESTROY: u16 = 0
+const OP_SURFACE_ATTACH: u16 = 1
+const OP_SURFACE_DAMAGE: u16 = 2
+const OP_SURFACE_FRAME: u16 = 3
 const OP_SURFACE_COMMIT: u16 = 6
 // wl_shm requests
 const OP_SHM_CREATE_POOL: u16 = 0
@@ -46,12 +53,17 @@ pub const GLOBAL_SEAT: u32 = 3
 pub const GLOBAL_OUTPUT: u32 = 4
 
 @derive(Copy)
-/// A wl_shm_pool: the descriptor the client sent, the size it announced, and
-/// the id it bound it to.
+/// A wl_shm_pool: the descriptor the client sent, the size it announced, the
+/// shared mapping of its pixels, and whether the pool object is still alive.
+/// A destroyed pool with buffers still referencing it keeps its mapping until
+/// the last of those buffers is destroyed.
 struct Pool {
     id: u32,
     fd: i32,
     size: u64,
+    map: u64,
+    map_len: u64,
+    live: bool,
 }
 
 @derive(Copy)
@@ -66,6 +78,38 @@ struct Buffer {
     format: u32,
 }
 
+@derive(Copy)
+/// A wl_surface. `pending_*` holds what the last `attach` said; `commit`
+/// promotes it, and a null attach unmaps the surface.
+struct Surface {
+    id: u32,
+    pending_buffer: u32,
+    pending_x: i32,
+    pending_y: i32,
+    attached: bool,
+    buffer: u32,
+    x: i32,
+    y: i32,
+}
+
+@derive(Copy)
+/// A pending wl_surface.frame callback: answer with `wl_callback.done` on the
+/// next commit of `surface`.
+struct Frame {
+    surface: u32,
+    callback: u32,
+}
+
+/// The software output every committed surface is composited into. With a
+/// snapshot path set, each commit rewrites a binary PPM of the canvas.
+pub struct Output {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    snapshot: str,
+    commits: u64,
+}
+
 struct Client {
     raw: i32,
     fd: std.os.Fd,
@@ -74,20 +118,25 @@ struct Client {
     fds: Vec<i32>,
     pools: Vec<Pool>,
     buffers: Vec<Buffer>,
+    surfaces: Vec<Surface>,
+    frames: Vec<Frame>,
 }
 
 struct Server {
     clients: Vec<Client>,
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.write_out("usage: hyperblood-native <socket path>\n")?
+        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm]\n")?
         return 2
     }
+    let snapshot = if args.len() >= 2 { args[1] } else { "" }
+    let snapshot = snapshot.clone()
     provide { transport.Socket, transport.Memory, std.Unsafe } {
-        serve(args[0])?
+        serve(args[0], snapshot)?
     }
     0
 }
@@ -104,13 +153,14 @@ fn watch(mut poll: std.sys.Poller, raw: i32, token: u64) -> bool needs { std.sys
 /// Listen on `path` and serve every client at once. A readiness queue carries
 /// the listener and each client socket; accepted sockets are non-blocking and
 /// read with MSG_DONTWAIT, so one slow client never stalls the others.
-pub fn serve(path: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, transport.Socket, transport.Memory, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+pub fn serve(path: str, snapshot: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, transport.Socket, transport.Memory, std.Unsafe }
+    fails { std.sys.IoError, std.os.Errno } {
     let listener = std.os.unix_listen(path, 16)?
     defer std.os.close_quiet(move listener)
     let poll = std.sys.Poll.open()?
     let buffer = transport.buffer()?
     defer transport.close_buffer(move buffer)
-    let stopped = run(listener, mut poll, mut buffer)
+    let stopped = run(listener, mut poll, mut buffer, snapshot)
     let _ = std.sys.Poll.close(mut poll) ?? ()
     match stopped {
         .None => (),
@@ -118,9 +168,17 @@ pub fn serve(path: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, transp
     }
 }
 
-fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer) -> Option<std.sys.IoError> needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, transport.Socket, transport.Memory, std.Unsafe } {
+fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str) -> Option<std.sys.IoError>
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, transport.Socket, transport.Memory, std.Unsafe } {
     let s = Server { clients: Vec.new_linear<Client>() }
     defer close_server(move s)
+    let out = Output {
+        width: OUTPUT_WIDTH,
+        height: OUTPUT_HEIGHT,
+        pixels: render.canvas(OUTPUT_WIDTH, OUTPUT_HEIGHT),
+        snapshot: snapshot.clone(),
+        commits: 0,
+    }
     let listener_raw = listener.borrow().raw_fd()
     if !watch(mut poll, listener_raw, LISTENER_TOKEN) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
@@ -139,7 +197,7 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
                     if ev.hangup || ev.error {
                         hang_up(mut s, mut poll, raw)
                     } else {
-                        on_client(mut s, mut poll, raw, mut buffer)
+                        on_client(mut s, mut poll, raw, mut buffer, mut out)
                     }
                 }
             }
@@ -180,6 +238,8 @@ fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) need
                     fds: Vec.new(),
                     pools: Vec.new(),
                     buffers: Vec.new(),
+                    surfaces: Vec.new(),
+                    frames: Vec.new(),
                 })
             }
         },
@@ -199,11 +259,14 @@ fn take_client(mut s: Server, raw: i32) -> Option<Client> {
     try { .Some(s.clients.swap_remove(idx)?) } catch { std.NotFound {} => .None }
 }
 
-/// Close everything a client owned: its descriptors, its pools' descriptors
-/// and any received descriptor still queued for a message.
-fn release_client(move c: Client) needs { std.os.Libc } {
-    let Client { raw: _, fd, objects: _o, pending: _p, fds, pools, buffers: _b } = move c
+/// Close everything a client owned: its descriptors, its pools' mappings and
+/// descriptors, and any received descriptor still queued for a message.
+fn release_client(move c: Client) needs { std.os.Libc, transport.Memory } {
+    let Client { raw: _, fd, objects: _o, pending: _p, fds, pools, buffers: _b, surfaces: _s, frames: _f } = move c
     for p in pools {
+        if p.map != 0 {
+            transport.unmap(p.map, p.map_len)
+        }
         transport.close_raw(p.fd)
     }
     for f in fds {
@@ -212,14 +275,14 @@ fn release_client(move c: Client) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
 }
 
-fn close_server(move s: Server) needs { std.os.Libc } {
+fn close_server(move s: Server) needs { std.os.Libc, transport.Memory } {
     let Server { clients, .. } = move s
     Vec.drain_with<Client>(move clients, |move cl: Client| {
         release_client(move cl)
     })
 }
 
-fn hang_up(mut s: Server, mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.os.Libc } {
+fn hang_up(mut s: Server, mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.os.Libc, transport.Memory } {
     let _ = std.sys.Poll.deregister(mut poll, raw) ?? ()
     let held = take_client(mut s, raw)
     if move held is .Some(cl) {
@@ -227,9 +290,25 @@ fn hang_up(mut s: Server, mut poll: std.sys.Poller, raw: i32) needs { std.sys.Po
     }
 }
 
-fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, mut buffer: transport.Buffer) needs { std.sys.Poll, std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
+fn on_client(
+    mut s: Server,
+    mut poll: std.sys.Poller,
+    raw: i32,
+    mut buffer: transport.Buffer,
+    mut out: Output,
+) needs { std.sys.Poll, std.os.Libc, std.sys.Fs, transport.Socket, transport.Memory, std.Unsafe } {
     let .Some(cl) = take_client(mut s, raw) else { return }
-    let Client { raw: client_raw, fd, objects, pending, fds, pools, buffers } = move cl
+    let Client {
+        raw: client_raw,
+        fd,
+        objects,
+        pending,
+        fds,
+        pools,
+        buffers,
+        surfaces,
+        frames,
+    } = move cl
     let got = try {
         transport.receive(mut buffer, client_raw, mut pending, mut fds)?
     } catch {
@@ -241,7 +320,7 @@ fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, mut buffer: tran
         // Nothing arrived on a readable event; keep the client and wait.
         true
     } else {
-        try { pump(mut objects, fd, mut pending, mut fds, mut pools, mut buffers)? } catch {
+        try { pump(mut objects, fd, mut pending, mut fds, mut pools, mut buffers, mut surfaces, mut frames, mut out)? } catch {
             std.os.Errno { code: _ } => false,
         }
     }
@@ -249,11 +328,13 @@ fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, mut buffer: tran
         s.clients.push_linear(Client {
             raw: client_raw,
             fd: move fd,
-            objects: objects,
+            objects: move objects,
             pending: move pending,
             fds: move fds,
             pools: move pools,
             buffers: move buffers,
+            surfaces: move surfaces,
+            frames: move frames,
         })
     } else {
         let _ = std.sys.Poll.deregister(mut poll, client_raw) ?? ()
@@ -265,6 +346,8 @@ fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, mut buffer: tran
             fds: move fds,
             pools: move pools,
             buffers: move buffers,
+            surfaces: move surfaces,
+            frames: move frames,
         })
     }
 }
@@ -278,7 +361,10 @@ pub fn pump(
     mut fds: Vec<i32>,
     mut pools: Vec<Pool>,
     mut buffers: Vec<Buffer>,
-) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    mut surfaces: Vec<Surface>,
+    mut frames: Vec<Frame>,
+    mut out: Output,
+) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let off: u64 = 0
     let alive: bool = true
     loop (k: u64 = 0) {
@@ -291,7 +377,19 @@ pub fn pump(
         for i in 0..(total - wire.HEADER_SIZE) {
             body.push(pending[off + wire.HEADER_SIZE + i])
         }
-        alive = dispatch(mut objects, fd, object_id, opcode, body, mut fds, mut pools, mut buffers)?
+        alive = dispatch(
+            mut objects,
+            fd,
+            object_id,
+            opcode,
+            body,
+            mut fds,
+            mut pools,
+            mut buffers,
+            mut surfaces,
+            mut frames,
+            mut out,
+        )?
         if !alive { break }
         off = off + total
         continue(k + 1)
@@ -316,17 +414,32 @@ pub fn dispatch(
     mut fds: Vec<i32>,
     mut pools: Vec<Pool>,
     mut buffers: Vec<Buffer>,
-) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    mut surfaces: Vec<Surface>,
+    mut frames: Vec<Frame>,
+    mut out: Output,
+) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let found = object.find(objects, object_id)
     let .Some(kind) = found else { return false }
     match kind {
         .Display => display_request(mut objects, fd, object_id, opcode, body)?,
-        .Registry => registry_request(mut objects, object_id, opcode, body),
-        .Compositor => compositor_request(mut objects, object_id, opcode, body),
-        .Surface => surface_request(mut objects, object_id, opcode, body),
+        .Registry => registry_request(mut objects, fd, object_id, opcode, body)?,
+        .Compositor => compositor_request(mut objects, object_id, opcode, body, mut surfaces),
+        .Surface => surface_request(
+            mut objects,
+            fd,
+            object_id,
+            opcode,
+            body,
+            mut surfaces,
+            mut frames,
+            mut pools,
+            buffers,
+            mut out,
+        )?,
+        .Callback => callback_request(mut objects, object_id, opcode),
         .Shm => shm_request(mut objects, object_id, opcode, body, mut fds, mut pools),
         .ShmPool => pool_request(mut objects, object_id, opcode, body, mut pools, mut buffers),
-        .Buffer => buffer_request(mut objects, object_id, opcode),
+        .Buffer => buffer_request(mut objects, object_id, opcode, mut pools, mut buffers),
         _ => true,
     }
 }
@@ -352,7 +465,7 @@ fn display_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opc
     true
 }
 
-fn registry_request(mut objects: object.Table, object_id: u32, opcode: u16, body: Vec<u8>) -> bool {
+fn registry_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     if opcode != OP_REGISTRY_BIND { return true }
     let .Some(name) = wire.read_u32(body, 0) else { return false }
     let .Some(slen) = wire.read_u32(body, 4) else { return false }
@@ -370,23 +483,201 @@ fn registry_request(mut objects: object.Table, object_id: u32, opcode: u16, body
     } else {
         return true
     }
-    object.insert(mut objects, new_id, kind)
+    if !object.insert(mut objects, new_id, kind) { return false }
+    if kind is .Shm {
+        // wl_shm.format: little-endian ARGB8888 and XRGB8888.
+        for f in [FORMAT_ARGB8888, FORMAT_XRGB8888] {
+            let body_out: Vec<u8> = []
+            wire.put_u32(mut body_out, f)
+            send_event(fd, new_id, 0, body_out)?
+        }
+    }
+    true
 }
 
-fn compositor_request(mut objects: object.Table, object_id: u32, opcode: u16, body: Vec<u8>) -> bool {
+fn compositor_request(
+    mut objects: object.Table,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut surfaces: Vec<Surface>,
+) -> bool {
+    let _ = object_id
     if opcode != OP_COMPOSITOR_CREATE_SURFACE { return true }
     let .Some(new_id) = wire.read_u32(body, 0) else { return false }
-    object.insert(mut objects, new_id, object.Kind.Surface)
+    if !object.insert(mut objects, new_id, object.Kind.Surface) { return false }
+    surfaces.push(Surface {
+        id: new_id,
+        pending_buffer: 0,
+        pending_x: 0,
+        pending_y: 0,
+        attached: false,
+        buffer: 0,
+        x: 0,
+        y: 0,
+    })
+    true
 }
 
-fn surface_request(mut objects: object.Table, object_id: u32, opcode: u16, body: Vec<u8>) -> bool {
-    if opcode == OP_SURFACE_DESTROY {
-        let gone = object.release(mut objects, object_id)
-        return gone || true
+fn find_surface(surfaces: Vec<Surface>, id: u32) -> Option<u64> {
+    for i in 0..surfaces.len() {
+        if surfaces[i].id == id { return .Some(i) }
     }
-    if opcode == OP_SURFACE_COMMIT {
+    .None
+}
+
+fn find_buffer(buffers: Vec<Buffer>, id: u32) -> Option<u64> {
+    for i in 0..buffers.len() {
+        if buffers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn callback_request(mut objects: object.Table, object_id: u32, opcode: u16) -> bool {
+    if opcode != 0 { return true }
+    object.release(mut objects, object_id)
+}
+
+/// Copy `len` bytes out of a read-only shared mapping starting at `addr`.
+fn copy_from(addr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let src = std.ffi.Ptr<u8>.from_raw(addr)
+    let out: Vec<u8> = []
+    for i in 0..len {
+        out.push(src.read_at(i))
+    }
+    out
+}
+
+priv fn write_snapshot(mut out: Output) needs { std.sys.Fs } {
+    if out.snapshot.len() == 0 { return }
+    let image = render.ppm(out.width, out.height, out.pixels)
+    let _ = std.sys.Fs.write(out.snapshot, image) ?? ()
+}
+
+fn surface_request(
+    mut objects: object.Table,
+    fd: std.os.Fd,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut surfaces: Vec<Surface>,
+    mut frames: Vec<Frame>,
+    mut pools: Vec<Pool>,
+    buffers: Vec<Buffer>,
+    mut out: Output,
+) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
+    if opcode == OP_SURFACE_DESTROY {
+        if find_surface(surfaces, object_id) is .Some(si) {
+            let _ = surfaces.swap_remove(si) catch { std.NotFound {} => Surface { id: 0, pending_buffer: 0, pending_x: 0, pending_y: 0, attached: false, buffer: 0, x: 0, y: 0 } }
+        }
+        // Pending frame callbacks die with the surface.
+        let kept: Vec<Frame> = []
+        for f in frames {
+            if f.surface != object_id {
+                kept.push(f)
+            }
+        }
+        frames.clear()
+        for f in kept {
+            frames.push(f)
+        }
+        object.release(mut objects, object_id)
         return true
     }
+    if opcode == OP_SURFACE_ATTACH {
+        let .Some(bid) = wire.read_u32(body, 0) else { return false }
+        let .Some(xb) = wire.read_u32(body, 4) else { return false }
+        let .Some(yb) = wire.read_u32(body, 8) else { return false }
+        if bid != 0 && find_buffer(buffers, bid) is .None { return false }
+        let .Some(si) = find_surface(surfaces, object_id) else { return false }
+        let old = surfaces.swap_remove(si) catch { std.NotFound {} => return false }
+        surfaces.push(Surface {
+            id: old.id,
+            pending_buffer: bid,
+            pending_x: xb.to_i32(),
+            pending_y: yb.to_i32(),
+            attached: true,
+            buffer: old.buffer,
+            x: old.x,
+            y: old.y,
+        })
+        return true
+    }
+    if opcode == OP_SURFACE_FRAME {
+        let .Some(callback_id) = wire.read_u32(body, 0) else { return false }
+        if !object.insert(mut objects, callback_id, object.Kind.Callback) { return false }
+        frames.push(Frame { surface: object_id, callback: callback_id })
+        return true
+    }
+    if opcode == OP_SURFACE_DAMAGE {
+        // The software output repaints the whole canvas on commit, so damage
+        // is accepted and does not change the result.
+        return wire.read_u32(body, 4) is .Some(_)
+    }
+    if opcode != OP_SURFACE_COMMIT {
+        // set_opaque_region, set_input_region, set_buffer_transform,
+        // set_buffer_scale and damage_buffer are accepted and ignored.
+        return true
+    }
+    let .Some(si) = find_surface(surfaces, object_id) else { return false }
+    let old = surfaces.swap_remove(si) catch { std.NotFound {} => return false }
+    let committed = Surface {
+        id: old.id,
+        pending_buffer: old.pending_buffer,
+        pending_x: old.pending_x,
+        pending_y: old.pending_y,
+        attached: false,
+        buffer: if old.attached { old.pending_buffer } else { old.buffer },
+        x: if old.attached { old.pending_x } else { old.x },
+        y: if old.attached { old.pending_y } else { old.y },
+    }
+    surfaces.push(committed)
+
+    if committed.buffer != 0 {
+        if find_buffer(buffers, committed.buffer) is .Some(bi) {
+            let b = buffers[bi]
+            if find_pool(pools, b.pool) is .Some(pi) {
+                let pool = pools[pi]
+                let len = b.stride.to_u64() * b.height.to_u64()
+                let need = b.offset + len
+                if pool.map != 0 && need <= pool.map_len {
+                    let src = copy_from(pool.map + b.offset, len)
+                    let _ = render.blit(
+                        mut out.pixels,
+                        out.width,
+                        out.height,
+                        src,
+                        b.stride.to_u64(),
+                        committed.x,
+                        committed.y,
+                        b.width,
+                        b.height,
+                    )
+                }
+            }
+            let release: Vec<u8> = []
+            send_event(fd, b.id, 0, release)?
+        }
+    }
+
+    // wl_callback.done for every frame callback waiting on this surface.
+    let remaining: Vec<Frame> = []
+    for f in frames {
+        if f.surface == object_id {
+            let done: Vec<u8> = []
+            wire.put_u32(mut done, out.commits.to_u32())
+            send_event(fd, f.callback, 0, done)?
+        } else {
+            remaining.push(f)
+        }
+    }
+    frames.clear()
+    for f in remaining {
+        frames.push(f)
+    }
+
+    out.commits = out.commits + 1
+    write_snapshot(mut out)
     true
 }
 
@@ -411,31 +702,53 @@ fn shm_request(
     body: Vec<u8>,
     mut fds: Vec<i32>,
     mut pools: Vec<Pool>,
-) -> bool needs { std.os.Libc } {
+) -> bool needs { std.os.Libc, transport.Memory } {
     if opcode != OP_SHM_CREATE_POOL { return true }
     let .Some(new_id) = wire.read_u32(body, 0) else { return false }
     let .Some(fd_bits) = wire.read_u32(body, 4) else { return false }
     let .Some(size_bits) = wire.read_u32(body, 8) else { return false }
     let size = size_bits.to_i64()
     let .Some(descriptor) = pop_fd(mut fds) else { return false }
+    let _ = fd_bits
     if size <= 0 {
         transport.close_raw(descriptor)
         return false
     }
     let len = size.to_u64()
-    if !object.insert(mut objects, new_id, object.Kind.ShmPool) {
+    let .Some(addr) = transport.map_shared(descriptor, len) else {
         transport.close_raw(descriptor)
         return false
     }
-    pools.push(Pool { id: new_id, fd: descriptor, size: len })
+    if !object.insert(mut objects, new_id, object.Kind.ShmPool) {
+        transport.unmap(addr, len)
+        transport.close_raw(descriptor)
+        return false
+    }
+    pools.push(Pool { id: new_id, fd: descriptor, size: len, map: addr, map_len: len, live: true })
     true
 }
 
+/// Any pool with this id, live or kept alive only by its buffers.
 fn find_pool(pools: Vec<Pool>, id: u32) -> Option<u64> {
     for i in 0..pools.len() {
         if pools[i].id == id { return .Some(i) }
     }
     .None
+}
+
+/// A pool that still accepts create_buffer/resize/destroy.
+fn find_pool_live(pools: Vec<Pool>, id: u32) -> Option<u64> {
+    for i in 0..pools.len() {
+        if pools[i].id == id && pools[i].live { return .Some(i) }
+    }
+    .None
+}
+
+fn pool_referenced(buffers: Vec<Buffer>, pool_id: u32) -> bool {
+    for i in 0..buffers.len() {
+        if buffers[i].pool == pool_id { return true }
+    }
+    false
 }
 
 fn pool_request(
@@ -445,21 +758,61 @@ fn pool_request(
     body: Vec<u8>,
     mut pools: Vec<Pool>,
     mut buffers: Vec<Buffer>,
-) -> bool needs { std.os.Libc } {
+) -> bool needs { std.os.Libc, transport.Memory } {
     if opcode == OP_POOL_DESTROY {
-        let .Some(idx) = find_pool(pools, object_id) else { return false }
+        let .Some(idx) = find_pool_live(pools, object_id) else { return false }
         let pool = pools.swap_remove(idx) catch { std.NotFound {} => return false }
         transport.close_raw(pool.fd)
         let _ = object.release(mut objects, object_id)
+        if pool_referenced(buffers, object_id) {
+            // Buffers still read these pixels; keep the mapping until they go.
+            pools.push(Pool {
+                id: pool.id,
+                fd: -1,
+                size: pool.size,
+                map: pool.map,
+                map_len: pool.map_len,
+                live: false,
+            })
+        } else if pool.map != 0 {
+            transport.unmap(pool.map, pool.map_len)
+        }
         return true
     }
     if opcode == OP_POOL_RESIZE {
         let .Some(size_bits) = wire.read_u32(body, 0) else { return false }
         let size = size_bits.to_i64()
         if size <= 0 { return false }
-        let .Some(idx) = find_pool(pools, object_id) else { return false }
+        let .Some(idx) = find_pool_live(pools, object_id) else { return false }
         let old = pools.swap_remove(idx) catch { std.NotFound {} => return false }
-        pools.push(Pool { id: old.id, fd: old.fd, size: size.to_u64() })
+        let new_size = size.to_u64()
+        if new_size <= old.map_len {
+            pools.push(Pool {
+                id: old.id,
+                fd: old.fd,
+                size: new_size,
+                map: old.map,
+                map_len: old.map_len,
+                live: true,
+            })
+            return true
+        }
+        let .Some(addr) = transport.map_shared(old.fd, new_size) else {
+            // Leave the pool as it was when the larger mapping fails.
+            pools.push(old)
+            return true
+        }
+        if old.map != 0 {
+            transport.unmap(old.map, old.map_len)
+        }
+        pools.push(Pool {
+            id: old.id,
+            fd: old.fd,
+            size: new_size,
+            map: addr,
+            map_len: new_size,
+            live: true,
+        })
         return true
     }
     if opcode != OP_POOL_CREATE_BUFFER { return true }
@@ -475,7 +828,7 @@ fn pool_request(
     let stride = stride_bits.to_i64()
     if offset < 0 || width <= 0 || height <= 0 || stride <= 0 { return false }
     if format != FORMAT_ARGB8888 && format != FORMAT_XRGB8888 { return false }
-    let .Some(idx) = find_pool(pools, object_id) else { return false }
+    let .Some(idx) = find_pool_live(pools, object_id) else { return false }
     let pool = pools[idx]
     let need = offset.to_u64() + stride.to_u64() * height.to_u64()
     if need > pool.size { return false }
@@ -492,8 +845,27 @@ fn pool_request(
     true
 }
 
-fn buffer_request(mut objects: object.Table, object_id: u32, opcode: u16) -> bool {
+fn buffer_request(
+    mut objects: object.Table,
+    object_id: u32,
+    opcode: u16,
+    mut pools: Vec<Pool>,
+    mut buffers: Vec<Buffer>,
+) -> bool needs { std.os.Libc, transport.Memory } {
     if opcode != 0 { return true }
+    if find_buffer(buffers, object_id) is .Some(bi) {
+        let b = buffers.swap_remove(bi) catch { std.NotFound {} => return false }
+        // If the pool object was destroyed while this buffer lived, the last
+        // buffer of that pool releases its mapping.
+        if find_pool(pools, b.pool) is .Some(pi) {
+            if !pools[pi].live && !pool_referenced(buffers, b.pool) {
+                let p = pools.swap_remove(pi) catch { std.NotFound {} => return false }
+                if p.map != 0 {
+                    transport.unmap(p.map, p.map_len)
+                }
+            }
+        }
+    }
     object.release(mut objects, object_id)
 }
 

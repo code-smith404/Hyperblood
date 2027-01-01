@@ -38,7 +38,7 @@ the runtime libraries does not have; `blood build` then stops in `bridge.c`. The
 native core below has no such dependency.
 
 ```sh
-sh native/test/run.sh   # check, 24 unit tests, lint, build, socket client
+sh native/test/run.sh   # check, 29 unit tests, lint, build, socket client
 ```
 
 `native/test/protocol_smoke.py` is the interesting one: it is a Wayland client
@@ -105,13 +105,18 @@ argued from wlroots 0.15 source rather than exercised).
 `native/` is the Blood-only replacement core, built beside the wlroots compositor:
 
 - `wire.blood` codec + `object.blood` table + `transport.blood` (`SCM_RIGHTS` over a
-  per-server mmap region; hand-written cmsghdr) + `display.blood` (poll loop, up
-  to 16 clients, wl_shm pool/buffer objects).
-- `sh native/test/run.sh` runs check, 24 unit tests, lint (0 findings), build, and
+  per-server mmap region; hand-written cmsghdr; read-only `map_shared`/`unmap`
+  for shm pools) + `display.blood` (poll loop, up to 16 clients, wl_shm maps
+  pools, `wl_shm.format` events, surface attach/damage/frame/commit, blit on
+  commit, `wl_buffer.release`, `wl_callback.done`, optional PPM snapshot path
+  `display <socket> [snapshot.ppm]`) + `render.blood` (pure software canvas/blit/
+  PPM rules over byte buffers, unit-tested headlessly).
+- `sh native/test/run.sh` runs check, 29 unit tests, lint (0 findings), build, and
   `test/protocol_smoke.py` (raw-wire client: registry, surface, sync, fd passing,
-  shm, two concurrent clients, protocol-error drops).
-- Not started: DRM/KMS+GBM/EGL backend, renderer, evdev input, xdg/layer shell,
-  desktop components. Details and blockers: `docs/native-migration.md`.
+  shm, two concurrent clients, protocol-error drops, a 2x2 coloured shm commit
+  checked pixel-for-pixel in the PPM snapshot including a clipped attach).
+- Not started: DRM/KMS+GBM/EGL backend, evdev input, xdg/layer shell, desktop
+  components, removal, benchmarks. Details and blockers: `docs/native-migration.md`.
 
 ## Next candidates
 

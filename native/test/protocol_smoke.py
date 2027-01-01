@@ -5,9 +5,12 @@ This speaks the wire protocol directly, so it proves the server end to end
 without libwayland on either side: connect, walk the registry, bind
 wl_compositor, create a surface, commit it, round-trip a sync, pass a shared
 memory descriptor over SCM_RIGHTS, create/resize/destroy a wl_shm pool and a
-wl_buffer, and serve two clients at once. Protocol errors (a request naming a
-destroyed object, a buffer outside its pool, a pool without a descriptor) must
-drop the offending client without disturbing the others.
+wl_buffer, and serve two clients at once. One client draws pixels into a
+2x2 shm buffer, commits it with a frame callback and reads back both the
+wl_buffer.release / wl_callback.done events and the PPM snapshot the server
+writes, so the software path is checked pixel for pixel. Protocol errors (a
+request naming a destroyed object, a buffer outside its pool, a pool without
+a descriptor) must drop the offending client without disturbing the others.
 
     python3 test/protocol_smoke.py            # uses ./display
     python3 test/protocol_smoke.py PATH       # uses another server binary
@@ -129,6 +132,20 @@ def bind(sock, name, interface, version, new_id):
     sock.sendall(pack_msg(2, 0, body))
 
 
+def bind_shm(sock, name, new_id, failures, label):
+    """Bind wl_shm and consume the two wl_shm.format events it answers with."""
+    bind(sock, name, "wl_shm", 1, new_id)
+    formats = []
+    for _ in range(2):
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (new_id, 0):
+            failures.append(f"{label}: event {obj}.{opcode} where wl_shm.format was due")
+            return
+        formats.append(struct.unpack_from("<I", body, 0)[0])
+    if formats != [0, 1]:
+        failures.append(f"{label}: wl_shm formats {formats} != [0, 1] (ARGB8888, XRGB8888)")
+
+
 def make_pool(size):
     fd = os.memfd_create("hyperblood-shm")
     os.ftruncate(fd, size)
@@ -155,7 +172,7 @@ def run_primary(path, failures):
         sync(sock, 6, failures, "client A after destroy")
 
         # Bind wl_shm, pass a 4096-byte descriptor, and build a buffer in it.
-        bind(sock, 2, "wl_shm", 1, 7)
+        bind_shm(sock, 2, 7, failures, "client A")
         fd = make_pool(4096)
         try:
             pool = struct.pack("<I", 8) + struct.pack("<i", fd) + struct.pack("<i", 4096)
@@ -201,7 +218,7 @@ def run_concurrent(path, failures):
         sync(a, 32, failures, "client A2 after B")
 
         # B passes a descriptor and makes a pool and a buffer on its own ids.
-        bind(b, 2, "wl_shm", 1, 33)
+        bind_shm(b, 2, 33, failures, "client B")
         fd = make_pool(1024)
         try:
             pool = struct.pack("<I", 34) + struct.pack("<i", fd) + struct.pack("<i", 1024)
@@ -216,7 +233,7 @@ def run_concurrent(path, failures):
         c = connect(path)
         try:
             bind_registry(c, failures, "client C")
-            bind(c, 2, "wl_shm", 1, 40)
+            bind_shm(c, 2, 40, failures, "client C")
             c.sendall(pack_msg(40, 0, struct.pack("<Iii", 41, 0, 64)))
             expect_dropped(c, failures, "fd-less create_pool")
         finally:
@@ -226,7 +243,7 @@ def run_concurrent(path, failures):
         d = connect(path)
         try:
             bind_registry(d, failures, "client D")
-            bind(d, 2, "wl_shm", 1, 42)
+            bind_shm(d, 2, 42, failures, "client D")
             fd = make_pool(128)
             try:
                 pool = struct.pack("<I", 43) + struct.pack("<i", fd) + struct.pack("<i", 128)
@@ -247,13 +264,118 @@ def run_concurrent(path, failures):
         b.close()
 
 
+def parse_ppm(path):
+    with open(path, "rb") as handle:
+        data = handle.read()
+    magic, dims, maxval, pixels = data.split(b"\n", 3)
+    if magic != b"P6" or maxval != b"255":
+        raise ValueError("not a binary P6 PPM with maxval 255")
+    width, height = (int(v) for v in dims.split())
+    if len(pixels) != width * height * 3:
+        raise ValueError(f"pixel payload {len(pixels)} != {width * height * 3}")
+    return width, height, pixels
+
+
+def pixel_at(pixels, width, x, y):
+    at = (y * width + x) * 3
+    return tuple(pixels[at:at + 3])
+
+
+def run_render(path, snapshot, failures):
+    """Commit a 2x2 shm buffer and check release, frame done and the pixels."""
+    sock = connect(path)
+    try:
+        bind_registry(sock, failures, "client R")
+        bind(sock, 1, "wl_compositor", 4, 3)
+        sock.sendall(pack_msg(3, 0, struct.pack("<I", 4)))  # surface 4
+        bind_shm(sock, 2, 5, failures, "client R")
+
+        # 2x2 ARGB8888 pixels, stride 8:
+        #   (0,0) #102030   (1,0) #00ff00
+        #   (0,1) #ff0000   (1,1) #ffffff
+        fd = make_pool(1024)
+        try:
+            rows = [
+                bytes([0x30, 0x20, 0x10, 0xFF, 0x00, 0xFF, 0x00, 0xFF]),
+                bytes([0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+            ]
+            os.pwrite(fd, b"".join(rows), 0)
+            pool = struct.pack("<I", 6) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+            send_with_fd(sock, pack_msg(5, 0, pool), fd)
+        finally:
+            os.close(fd)
+
+        # wl_shm_pool.create_buffer(7, offset 0, 2x2, stride 8, ARGB8888)
+        sock.sendall(pack_msg(6, 0, struct.pack("<IiiiiI", 7, 0, 2, 2, 8, 0)))
+        # wl_surface.attach(buffer 7, 0, 0), frame callback 8, damage, commit
+        sock.sendall(pack_msg(4, 1, struct.pack("<Iii", 7, 0, 0)))
+        sock.sendall(pack_msg(4, 3, struct.pack("<I", 8)))
+        sock.sendall(pack_msg(4, 2, struct.pack("<iiii", 0, 0, 2, 2)))
+        sock.sendall(pack_msg(4, 6))
+
+        obj, opcode, _ = read_msg(sock)
+        if (obj, opcode) != (7, 0):
+            failures.append(f"render: first event {obj}.{opcode}, expected wl_buffer.release on 7")
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (8, 0) or len(body) != 4:
+            failures.append(f"render: second event {obj}.{opcode} (body {len(body)}), expected wl_callback.done on 8")
+
+        sync(sock, 9, failures, "client R after commit")
+
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+        except (OSError, ValueError) as err:
+            failures.append(f"render: cannot read snapshot: {err}")
+            return
+        if (width, height) != (1280, 720):
+            failures.append(f"render: snapshot is {width}x{height}, expected 1280x720")
+            return
+        expected = {
+            (0, 0): (0x10, 0x20, 0x30),
+            (1, 0): (0x00, 0xFF, 0x00),
+            (0, 1): (0xFF, 0x00, 0x00),
+            (1, 1): (0xFF, 0xFF, 0xFF),
+        }
+        for (x, y), want in expected.items():
+            got = pixel_at(pixels, width, x, y)
+            if got != want:
+                failures.append(f"render: pixel ({x},{y}) is {got}, expected {want}")
+        for (x, y) in [(2, 0), (0, 2), (1279, 719)]:
+            got = pixel_at(pixels, width, x, y)
+            if got != (10, 10, 13):
+                failures.append(f"render: backdrop ({x},{y}) is {got}, expected (10, 10, 13)")
+
+        # A clipped attach: the same buffer at (-1, -1) draws only its
+        # bottom-right white pixel at (0, 0); pixels it does not cover keep
+        # what was composited before.
+        sock.sendall(pack_msg(4, 1, struct.pack("<Iii", 7, -1, -1)))
+        sock.sendall(pack_msg(4, 6))
+        obj, opcode, _ = read_msg(sock)
+        if (obj, opcode) != (7, 0):
+            failures.append(f"render: clipped commit answered {obj}.{opcode}, expected release on 7")
+        sync(sock, 10, failures, "client R after clipped commit")
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+            got = pixel_at(pixels, width, 0, 0)
+            if got != (0xFF, 0xFF, 0xFF):
+                failures.append(f"render: clipped pixel (0,0) is {got}, expected white")
+            got = pixel_at(pixels, width, 2, 1)
+            if got != (10, 10, 13):
+                failures.append(f"render: pixel (2,1) after clip is {got}, expected backdrop")
+        except (OSError, ValueError) as err:
+            failures.append(f"render: cannot read clipped snapshot: {err}")
+    finally:
+        sock.close()
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "display")
     runtime = tempfile.mkdtemp(prefix="hyperblood-native-")
     path = os.path.join(runtime, "wayland-9")
+    snapshot = os.path.join(runtime, "frame.ppm")
 
-    server = subprocess.Popen([binary, path], stdout=subprocess.PIPE,
+    server = subprocess.Popen([binary, path, snapshot], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True)
     failures = []
     try:
@@ -262,6 +384,7 @@ def main():
 
         run_primary(path, failures)
         run_concurrent(path, failures)
+        run_render(path, snapshot, failures)
     finally:
         time.sleep(0.05)
         server.terminate()
@@ -278,7 +401,7 @@ def main():
         print("--- server output ---")
         print(output)
         return 1
-    print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients")
+    print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients, shm render + snapshot")
     return 0
 
 
