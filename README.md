@@ -21,12 +21,12 @@ config file that starts no bar or wallpaper the compositor looks like
 | `compositor.blood` | **All policy in Blood**: window table, focus, workspaces 1–9, fullscreen, keymap, pointer grabs, layer placement, usable-area struts, popup placement/repositioning/outside-click dismissal, closing layers (`closed`), and the `@export` handlers the bridge calls. |
 | `install.sh` | Quick installer for the online one-liner: system dependencies, Blood toolchain if missing, wlroots 0.15.1 built into the bundle when the system has none (Arch, Fedora, rolling distros), clone, protocol headers, `blood build`, then `~/.local/opt/hyperblood/` (binary + `defaults/`, plus `wlroots/` with a `cc` compiler wrapper when bundled) and a `bin/hyprblood` symlink or loader wrapper. POSIX `sh`, flags `--prefix`, `--ref`, `--no-deps`, `--no-optional`, `--build-wlroots`. |
 | `main.blood` | The `Hub` extern service (one `fn` per C helper) and `run_session`, which loads the config, starts `exec-once`, and launches the default look (`defaults/start.sh` next to the binary) when no config file exists. |
-| `tests.blood` | 43 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, layer-shell placement and popup placement/constraints. |
+| `tests.blood` | 44 `blood test` cases for layout, keybindings, digits, fullscreen, the window table, workspace counts, per-workspace focus memory, layer-shell placement and popup placement/constraints. |
 | `defaults/` | The out-of-the-box look: `wallpaper.png` (dark-red gradient with the logo watermark), `waybar/config.jsonc` + `style.css` (the 35 px top bar), `start.sh` (run by hyprblood when there is no config file), `wofi.sh` + `wofi/config` + `wofi/style.css` (the launcher in the same theme, used by the default `SUPER+D` unless you have your own `~/.config/wofi`), a complete commented `config.lua`, and optional terminal themes — `foot/foot.ini`, `fastfetch/config.jsonc` — to copy into `~/.config`. |
 | `bridge.c` | Thin binding over wlroots 0.15: display, backend, renderer, scene trees, xdg-shell (views and popups, `reposition` on xdg-shell v3), layer-shell (surfaces, popups, `closed`), seat, cursor, keyboard/xkb, plus screencopy, xdg-output and the virtual keyboard/pointer protocols, the Lua 5.4 pass that turns `config.lua` into plain config text (`hb_lua_config`), and small helpers like `hb_exe_dir`, `hb_status_ws` and `hb_spawn_bytes`. It has **no layout, focus, workspace, keybinding, layer-placement or popup-placement logic**; it reads wlroots state into structs and calls the exported handlers. |
 | `proto/gen.sh` | Regenerates the protocol headers Debian's `libwlroots-dev` does not ship (checks in 21 generated `*-protocol.h` files). |
 | `proto/wlr-virtual-*.xml`, `proto/wlr-layer-shell-unstable-v1.xml` | Vendored wlroots 0.15.1 protocol XML for virtual pointer/keyboard and layer-shell. |
-| `tools/vpointer.c`, `tools/vlayer.c`, `tools/vwin.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag) for grab tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab); `vwin` is a plain application window (xdg toplevel) whose left click opens an xdg popup on the window (presets `menu`, `flip`, `nograb`, `reposition`; `move` and `resize` ask the compositor to start an interactive move/resize, the way a client-side title bar does). |
+| `tools/vpointer.c`, `tools/vlayer.c`, `tools/vwin.c`, `tools/build.sh` | Test clients: `vpointer` drives the virtual pointer + keyboard (move, click, SUPER+drag, key taps with or without SUPER) for grab and keybinding tests; `vlayer` is a tiny layer-shell client with bar, bottom, corner, launcher, prompt, menu, nograb, flip, slide and reposition presets (the menu presets open an xdg popup and exit on `closed`; flip/slide test constraints, reposition tests `xdg_popup.reposition`, nograb tests dismissal without a grab); `vwin` is a plain application window (xdg toplevel) whose left click opens an xdg popup on the window (presets `menu`, `flip`, `nograb`, `reposition`; `move` and `resize` ask the compositor to start an interactive move/resize, the way a client-side title bar does). |
 
 ## Default look
 
@@ -107,7 +107,7 @@ compositor with `grim` (wlr-screencopy).
 | `SUPER + Shift + J` / `SUPER + Shift + K` | swap the focused window with the next / previous tiled window |
 | `SUPER + F` | toggle fullscreen for the focused window (`fullscreen, 0`) |
 | `SUPER + V` | toggle floating (float: centered 800×540 clamped to the usable area; unfloat: back into the tiling) |
-| `SUPER + 1..9` | switch to workspace 1..9 |
+| `SUPER + 1..9` | switch to workspace 1..9, refocusing the window you had focused there last |
 | `SUPER + Shift + 1..9` | move the focused window to workspace 1..9 and follow it |
 | `SUPER + Shift + R` | reload the config file |
 | `SUPER + Shift + Q`, `SUPER + Escape` | quit |
@@ -521,10 +521,12 @@ compositor with them:
 ./tools/gen/vpointer click none left 300 300              # plain click: focus the window under the cursor
 ./tools/gen/vpointer drag logo left 300 300 700 500       # SUPER + left drag: float + move
 ./tools/gen/vpointer drag logo right 800 400 1000 600     # SUPER + right drag: resize from nearest corner
+./tools/gen/vpointer key logo 3                            # SUPER + 2: switch to workspace 2
 ```
 
 `drag` holds SUPER (via `zwp_virtual_keyboard_v1`), presses the button at the start point,
-moves in small steps and releases. The client has to send modifier state itself because
+moves in small steps and releases. `key` taps a raw evdev code — 2 is `1`, 3 is `2`, 16 is `Q` —
+optionally with SUPER held, so every binding in the keymap table can be pressed from a script. The client has to send modifier state itself because
 wlroots 0.15's virtual keyboard does not update xkb state from key events.
 
 ## What was verified

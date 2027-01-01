@@ -8,6 +8,8 @@
  */
 #define _GNU_SOURCE
 #define WLR_USE_UNSTABLE
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -143,7 +145,7 @@ struct hb_hub {
 	/* xkb settings from the Blood config; empty layout means system default */
 	char kb_layout[32], kb_variant[32], kb_options[96];
 	int32_t kb_rate, kb_delay;
-	struct wl_event_source *sig_hup, *sig_usr2, *sig_chld;
+	struct wl_event_source *sig_hup, *sig_usr2, *sig_chld, *sig_term, *sig_int;
 };
 
 struct hb_view {
@@ -151,7 +153,7 @@ struct hb_view {
 	struct hb_hub *hub;
 	struct wlr_xdg_surface *xdg;
 	struct wlr_xwayland_surface *x11;   /* set for X11 windows, NULL for xdg */
-	struct wl_surface *x11_surface;     /* wl_surface our scene node was made for */
+	struct wlr_surface *x11_surface;    /* surface our scene node was made for */
 	struct wlr_scene_node *node;
 	struct wlr_scene_tree *deco;        /* focus border, drawn just under the surface */
 	struct wlr_scene_rect *border;
@@ -170,7 +172,7 @@ struct hb_x11_or {
 	struct hb_hub *hub;
 	struct wlr_xwayland_surface *xs;
 	struct wlr_scene_node *node;
-	struct wl_surface *surf;
+	struct wlr_surface *surf;
 	struct wl_listener map, set_geometry, destroy;
 };
 
@@ -179,6 +181,7 @@ struct hb_output {
 	struct hb_hub *hub;
 	struct wlr_output *wlr;
 	struct wl_listener frame;
+	struct wl_listener destroy;
 };
 
 struct hb_kb {
@@ -242,8 +245,8 @@ static const float HB_BORDER_IDLE[4] = { 0.184f, 0.184f, 0.208f, 1.0f };    /* #
 
 /* ── views ─────────────────────────────────────────────────────────────── */
 
-/* the wl_surface a view is drawn through, whichever protocol created it */
-static struct wl_surface *view_surface(struct hb_view *v) {
+/* the wlr_surface a view is drawn through, whichever protocol created it */
+static struct wlr_surface *view_surface(struct hb_view *v) {
 	if (v->xdg) return v->xdg->surface;
 	if (v->x11) return v->x11->surface;
 	return NULL;
@@ -695,14 +698,14 @@ uint64_t hb_pointer_motion(uint64_t hub_, uint32_t time) {
 
 void hb_pointer_button_forward(uint64_t hub_, uint32_t time, uint32_t button, uint32_t state) {
 	struct hb_hub *hub = as(hub_);
-	wlr_seat_pointer_notify_button(hub->seat, time, button, (enum wl_pointer_button_state)state);
+	wlr_seat_pointer_notify_button(hub->seat, time, button, (enum wlr_button_state)state);
 }
 
 void hb_pointer_axis(uint64_t hub_, uint32_t time, uint32_t orientation, double delta,
                      int32_t delta_discrete, uint32_t source) {
 	struct hb_hub *hub = as(hub_);
-	wlr_seat_pointer_notify_axis(hub->seat, time, (enum wl_pointer_axis)orientation, delta,
-		delta_discrete, (enum wl_pointer_axis_source)source);
+	wlr_seat_pointer_notify_axis(hub->seat, time, (enum wlr_axis_orientation)orientation, delta,
+		delta_discrete, (enum wlr_axis_source)source);
 }
 
 static void on_cursor_motion(struct wl_listener *l, void *data) {
@@ -735,7 +738,7 @@ static void on_cursor_button(struct wl_listener *l, void *data) {
 	if (kb) mods = wlr_keyboard_get_modifiers(kb);
 	if (hub->blood) hb_blood_button(hub->blood, ev->time_msec, ev->button, ev->state, view, layer, mods);
 	else wlr_seat_pointer_notify_button(hub->seat, ev->time_msec, ev->button,
-		(enum wl_pointer_button_state)ev->state);
+		(enum wlr_button_state)ev->state);
 }
 
 static void on_cursor_axis(struct wl_listener *l, void *data) {
@@ -782,6 +785,41 @@ static void on_output_frame(struct wl_listener *l, void *data) {
 	wlr_scene_output_send_frame_done(so, &now);
 }
 
+/* The dark backdrop covers the whole layout, so it has to be re-measured
+ * whenever the set of outputs changes. */
+static void fit_backdrop(struct hb_hub *hub) {
+	struct wlr_box *obox = wlr_output_layout_get_box(hub->layout, NULL);
+	if (hub->bg && obox && obox->width > 0 && obox->height > 0) {
+		wlr_scene_rect_set_size(hub->bg, obox->width, obox->height);
+		wlr_scene_node_set_position(&hub->bg->node, obox->x, obox->y);
+		wlr_scene_node_set_enabled(&hub->bg->node, true);
+	}
+}
+
+/* An output can go away at any time — a monitor is unplugged, a laptop lid
+ * closes, a nested window is resized away. wlroots 0.15's output layout does
+ * not drop destroyed outputs by itself, and neither does the scene, so the
+ * layout would keep a dangling wlr_output and the frame listener would keep
+ * touching freed memory. Removing the output from the layout is what tells the
+ * scene adapter to destroy its scene output; then the bookkeeping goes. */
+static void handle_output_destroy(struct wl_listener *l, void *data) {
+	(void)data;
+	struct hb_output *o = wl_container_of(l, o, destroy);
+	struct hb_hub *hub = o->hub;
+	wl_list_remove(&o->frame.link);
+	wl_list_remove(&o->destroy.link);
+	wl_list_remove(&o->link);
+	wlr_output_layout_remove(hub->layout, o->wlr);
+	free(o);
+	fit_backdrop(hub);
+	/* Blood tracks a single output box: hand it the one that is left so the
+	 * windows are re-tiled into the area that still exists. */
+	if (hub->blood && !wl_list_empty(&hub->outputs)) {
+		struct hb_output *next = wl_container_of(hub->outputs.next, next, link);
+		hb_blood_output(hub->blood, up(next));
+	}
+}
+
 static void handle_new_output(struct wl_listener *l, void *data) {
 	struct hb_hub *hub = wl_container_of(l, hub, new_output);
 	struct wlr_output *wlr_output = data;
@@ -801,14 +839,11 @@ static void handle_new_output(struct wl_listener *l, void *data) {
 	o->wlr = wlr_output;
 	o->frame.notify = on_output_frame;
 	wl_signal_add(&wlr_output->events.frame, &o->frame);
+	o->destroy.notify = handle_output_destroy;
+	wl_signal_add(&wlr_output->events.destroy, &o->destroy);
 	wl_list_insert(&hub->outputs, &o->link);
 	wlr_output_layout_add_auto(hub->layout, wlr_output);
-	struct wlr_box *obox = wlr_output_layout_get_box(hub->layout, NULL);
-	if (hub->bg && obox && obox->width > 0 && obox->height > 0) {
-		wlr_scene_rect_set_size(hub->bg, obox->width, obox->height);
-		wlr_scene_node_set_position(&hub->bg->node, obox->x, obox->y);
-		wlr_scene_node_set_enabled(&hub->bg->node, true);
-	}
+	fit_backdrop(hub);
 	if (hub->blood) hb_blood_output(hub->blood, up(o));
 }
 
@@ -1599,6 +1634,17 @@ static void hb_reap_children(void) {
 	}
 }
 
+/* SIGTERM and SIGINT leave through the same door as SUPER+Esc: the event loop
+ * stops, Blood's shutdown runs and the clients are disconnected cleanly instead
+ * of being left to discover a dead socket. `kill`, systemctl and a Ctrl-C in the
+ * launching terminal all send these. */
+static int on_signal_quit(int signal, void *data) {
+	(void)signal;
+	struct hb_hub *hub = data;
+	if (hub && hub->display) wl_display_terminate(hub->display);
+	return 0;
+}
+
 static int on_signal_reload(int signal, void *data) {
 	struct hb_hub *hub = data;
 	if (hub && hub->blood) {
@@ -1695,6 +1741,8 @@ uint64_t hb_create(void) {
 	hub->sig_hup = wl_event_loop_add_signal(loop, SIGHUP, on_signal_reload, hub);
 	hub->sig_usr2 = wl_event_loop_add_signal(loop, SIGUSR2, on_signal_reload, hub);
 	hub->sig_chld = wl_event_loop_add_signal(loop, SIGCHLD, on_signal_child, hub);
+	hub->sig_term = wl_event_loop_add_signal(loop, SIGTERM, on_signal_quit, hub);
+	hub->sig_int = wl_event_loop_add_signal(loop, SIGINT, on_signal_quit, hub);
 	return up(hub);
 fail:
 	if (hub->display) wl_display_destroy(hub->display);
@@ -1761,10 +1809,23 @@ void hb_status_ws(uint32_t ws) {
 	char path[PATH_MAX], tmp[PATH_MAX];
 	if (snprintf(path, sizeof(path), "%s/hyprblood-ws", rt) >= (int)sizeof(path)) return;
 	if (snprintf(tmp, sizeof(tmp), "%s/hyprblood-ws.tmp", rt) >= (int)sizeof(tmp)) return;
-	FILE *f = fopen(tmp, "w");
-	if (!f) return;
-	fprintf(f, "%u\n", (unsigned)ws);
-	if (fclose(f) != 0) {
+	/* XDG_RUNTIME_DIR is unset on a plain TTY login, which drops this into
+	 * world-writable /tmp. Following a symlink parked at the temp path let a local
+	 * user point the status write at any file this user can write, so create it
+	 * without following and retry once if something is in the way. */
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0 && errno == ELOOP) {
+		unlink(tmp);
+		fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	}
+	if (fd < 0) return;
+	FILE *f = fdopen(fd, "w");
+	if (!f) {
+		close(fd);
+		unlink(tmp);
+		return;
+	}
+	if (fprintf(f, "%u\n", (unsigned)ws) < 0 || fclose(f) != 0) {
 		unlink(tmp);
 		return;
 	}
@@ -1792,7 +1853,16 @@ void hb_destroy(uint64_t hub_) {
 	 * display, clients and backend. Calling wl_display_destroy() here trips a
 	 * double free inside wlroots 0.15 teardown (with signal sources and client
 	 * keyboards attached), so leave the teardown to process exit. */
-	(void)hub;
+	/* wl_display_destroy() is also what unlinks the socket and its lock file,
+	 * and skipping it left both behind on every exit: the next start then had to
+	 * call itself wayland-1, and a client holding the old WAYLAND_DISPLAY found a
+	 * socket nothing was listening on. */
+	if (!hub->socket[0]) return;
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	if (!rt || !*rt) rt = "/tmp";
+	char path[PATH_MAX];
+	if (snprintf(path, sizeof(path), "%s/%s", rt, hub->socket) < (int)sizeof(path)) unlink(path);
+	if (snprintf(path, sizeof(path), "%s/%s.lock", rt, hub->socket) < (int)sizeof(path)) unlink(path);
 }
 
 /* run a shell command detached (fork + sh -c), returns child pid or -1 */

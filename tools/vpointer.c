@@ -115,7 +115,8 @@ int main(int argc, char **argv) {
 		fprintf(stderr,
 			"usage: vpointer move <x> <y>\n"
 			"       vpointer click <logo|none> <left|right> <x> <y>\n"
-			"       vpointer drag <logo|none> <left|right> <x1> <y1> <x2> <y2> [steps] [w] [h]\n");
+			"       vpointer drag <logo|none> <left|right> <x1> <y1> <x2> <y2> [steps] [w] [h]\n"
+						"       vpointer key <logo|none> <evdev-code> [count]\n");
 		return 2;
 	}
 	struct wl_display *dpy = wl_display_connect(NULL);
@@ -135,7 +136,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "vpointer: compositor lacks zwp_virtual_keyboard_manager_v1\n");
 		return 1;
 	}
-	if (!strcmp(argv[1], "click") && !strcmp(argv[2], "logo") && !vk_mgr) {
+	if ((!strcmp(argv[1], "click") || !strcmp(argv[1], "key")) && !strcmp(argv[2], "logo") && !vk_mgr) {
 		fprintf(stderr, "vpointer: compositor lacks zwp_virtual_keyboard_manager_v1\n");
 		return 1;
 	}
@@ -147,7 +148,20 @@ int main(int argc, char **argv) {
 	const char *cmd = argv[1];
 	int logo = !strcmp(argv[2], "logo");
 
-	if (!strcmp(cmd, "move")) {
+	if (!strcmp(cmd, "key")) {
+		/* tap an evdev code, optionally while SUPER is held, so every keybinding
+		 * can be exercised without hardware */
+		struct zwp_virtual_keyboard_v1 *vk = vk_open(dpy);
+		uint32_t code = (uint32_t)atoi(argv[3]);
+		int count = argc > 4 ? atoi(argv[4]) : 1;
+		if (logo) vk_key(dpy, vk, KEY_LEFTMETA, 1);
+		for (int i = 0; i < count; i++) {
+			vk_key(dpy, vk, code, 1);
+			vk_key(dpy, vk, code, 0);
+		}
+		if (logo) vk_key(dpy, vk, KEY_LEFTMETA, 0);
+		step(dpy, 120);
+	} else if (!strcmp(cmd, "move")) {
 		int x = atoi(argv[2]), y = atoi(argv[3]);
 		zwlr_virtual_pointer_v1_motion_absolute(ptr, now_ms(), (uint32_t)x, (uint32_t)y, 1280, 720);
 		zwlr_virtual_pointer_v1_frame(ptr);

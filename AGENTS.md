@@ -1,0 +1,94 @@
+# Working notes for agents
+
+How to build, verify and change HyperBlood, plus the state of the work queue. Read
+`README.md` first for what the project is; this file is the operational half.
+
+## Toolchain in this sandbox
+
+| What | Where |
+| --- | --- |
+| Blood compiler | `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`) |
+| wlroots 0.15.1 (prebuilt, matching the pinned version) | `/opt/wlr015` |
+| clang wrapper for the bundled wlroots | `/tmp/wlr-cc` (recreate if missing: `exec clang -I/opt/wlr015/include -L/opt/wlr015/lib/x86_64-linux-gnu "$@"`) |
+| Chromium for site checks | `/usr/bin/chromium`, puppeteer-core in `/tmp/pptr` |
+
+`proto/gen.sh` regenerates the checked-in `*-protocol.h` files with whatever
+`wayland-protocols` the machine has, so a build dirties `proto/`. Always
+`git checkout -- proto/` after building; those regenerated headers are not part of
+any change.
+
+## Build and test
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+BLOOD_CC=/tmp/wlr-cc LIBRARY_PATH=/opt/wlr015/lib/x86_64-linux-gnu blood build
+LD_LIBRARY_PATH=/opt/wlr015/lib/x86_64-linux-gnu blood test   # expect 43/43
+blood lint                                                    # expect 0 findings
+git checkout -- proto/
+```
+
+Stricter C check (what clang 20+ and gcc 14+ enforce by default, and what
+`package.blood` now passes on purpose):
+
+```sh
+clang -fsyntax-only -Wall -Wextra -Werror=incompatible-pointer-types \
+  -Werror=compare-distinct-pointer-types -I/opt/wlr015/include -I/usr/include/libdrm \
+  -I/usr/include/pixman-1 -I/usr/include/lua5.4 -Iproto bridge.c
+```
+
+## Running it headless
+
+```sh
+export XDG_RUNTIME_DIR=/tmp/xdgH && rm -rf $XDG_RUNTIME_DIR && mkdir -p $XDG_RUNTIME_DIR && chmod 700 $XDG_RUNTIME_DIR
+env -u DBUS_SESSION_BUS_ADDRESS WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 \
+  LD_LIBRARY_PATH=/opt/wlr015/lib/x86_64-linux-gnu HYPRBLOOD_DEFAULTS=$PWD/defaults ./hyprblood &
+WAYLAND_DISPLAY=wayland-0 grim /tmp/shot.png          # capture
+WAYLAND_DISPLAY=wayland-0 tools/vpointer click logo left 100 100   # virtual input
+```
+
+Nested instead of headless: `WLR_BACKENDS=wayland` (inside any Wayland session) or
+`WLR_BACKENDS=x11` (needs `DISPLAY`). `WLR_HEADLESS_OUTPUTS=2` exercises multi-output.
+
+## Where behaviour lives
+
+Policy is in `.blood`; `bridge.c` only reads wlroots objects and calls the exported
+handlers (`hb_blood_*` in `compositor.blood`). Keep it that way: a fix that adds
+layout or focus logic to `bridge.c` is in the wrong file. Pure policy
+(`layout.blood`, `layers.blood`, `popups.blood`, `config.blood`) is unit-testable
+without a hub; anything touching `Hub` needs a running compositor.
+
+## State (2026-12-31)
+
+Branch `fix/debian13-install-and-bar` on `code-smith404/Hyperblood` carries, on top
+of `main`:
+
+1. installer fixes for Debian 13 / Ubuntu 24.04 (missing `clang-16`,
+   `libwlroots-dev`), `cmake` in the wlroots build deps, README notes
+2. `defaults/start.sh` gives waybar a session bus via `dbus-run-session` when the
+   session has none
+3. `bridge.c`: view surfaces typed as `struct wlr_surface *` (clang 20+ rejected
+   the old `struct wl_surface *`), enum casts name the wlroots enums, and
+   `package.blood` turns both pointer diagnostics into errors
+4. `bridge.c`: `wlr_output::destroy` is handled — the output leaves the layout
+   (which lets the scene drop its scene output), the node is freed, the backdrop
+   is re-measured and Blood is handed the surviving output
+5. `bridge.c`: SIGTERM/SIGINT stop the loop like `SUPER+Esc`, and `hb_destroy`
+   unlinks the Wayland socket and its `.lock` file
+
+Verified in this container: `blood test` 43/43, `blood lint` 0 findings, strict
+clang clean, headless run paints bar and wallpaper, two headless outputs both
+paint, SIGTERM/SIGINT exit 0 with a clean runtime dir. Not verified here: a real
+DRM/libinput session, VT switching, seatd/logind handover, monitor hotplug (no
+backend in this container removes an output at runtime, so the destroy path is
+argued from wlroots 0.15 source rather than exercised).
+
+## Next candidates
+
+- `hb_status_ws` writes through `fopen(tmp)` in `/tmp` when `XDG_RUNTIME_DIR` is
+  unset, so a pre-created symlink at that path is followed. Open with
+  `O_NOFOLLOW|O_CREAT|O_TRUNC, 0600` instead.
+- The website repo (`code-smith404/hyperblood.web`) is the marketing site; its
+  `dist/` is committed, so rebuild it after any source change.
+- Untested pure logic worth covering: `first_on_ws`, `dismiss_outside_popups`,
+  `popup_parent_box`, `apply_exclusive` on the left/bottom edges, config parsing
+  for out-of-range `gaps` and duplicate `exec-once`.
