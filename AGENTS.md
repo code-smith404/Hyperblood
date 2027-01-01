@@ -8,7 +8,7 @@ How to build, verify and change HyperBlood, plus the state of the work queue. Re
 | What | Where |
 | --- | --- |
 | Blood compiler | `~/.blood/bin/blood` (0.0.30; add `~/.blood/bin` to `PATH`). Reinstall with `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`. |
-| clang 16 (Blood's native backend needs clang, not gcc) | `~/bin/clang` wrapper over `~/llvm16/usr/lib/llvm-16/bin/clang-16`, extracted from the Debian `libllvm16`/`libclang-cpp16`/`clang-16` packages |
+| clang (Blood's native backend needs clang, not gcc) | system `clang` via `sudo apt-get install -y clang` (Debian 13 gives clang 19, which the 0.0.30 backend accepts); older images used a `~/bin/clang` wrapper over an extracted clang-16 |
 | wlroots 0.15.1 | system `libwlroots-dev` 0.15.1 via `sudo apt-get install -y libwlroots-dev` (Debian 12) — the legacy `bridge.c` builds and its 44 tests run here |
 | Chromium for site checks | `/usr/bin/chromium`, puppeteer-core in `/tmp/pptr` |
 
