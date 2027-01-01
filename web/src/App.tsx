@@ -5,7 +5,6 @@ const zip = `${repo}/archive/refs/heads/main.zip`
 const assets = `${import.meta.env.BASE_URL}hyprblood/`
 
 const icons = {
-  drop: <><path d="M12 2.5C9 7.6 5 10.7 5 15a7 7 0 0 0 14 0c0-4.3-4-7.4-7-12.5Z"/><path d="M8.2 15.2a3.8 3.8 0 0 0 2.2 3.4"/></>,
   arrow: <><path d="M4 12h15m-6-6 6 6-6 6"/></>,
   external: <path d="M6 18 18 6M8 6h10v10"/>,
   download: <path d="M12 3v12m-4-4 4 4 4-4M5 16v5h14v-5"/>,
@@ -56,7 +55,7 @@ const secondary = 'inline-flex min-h-12 items-center justify-center gap-2 rounde
 const primary = 'inline-flex min-h-12 items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-bold text-[#200b10] transition-colors hover:bg-[#ff8290]'
 
 function Brand() {
-  return <a href="#top" className="inline-flex min-h-11 items-center gap-2.5 rounded-sm font-display text-xl font-bold tracking-[-.045em]"><span className="grid size-8 place-items-center rounded-md border border-[#73313e] bg-[#2a131c] text-accent"><Icon name="drop" className="!size-[18px]" /></span>hyprblood<span className="-ml-1.5 text-accent">.</span></a>
+  return <a href="#top" className="inline-flex min-h-11 items-center gap-2.5 rounded-sm font-display text-xl font-bold tracking-[-.045em]"><img src={`${assets}logo.webp`} alt="HyperBlood logo" width="32" height="32" className="size-8 shrink-0 object-contain" />hyprblood<span className="-ml-1.5 text-accent">.</span></a>
 }
 
 function WindowLabel({ title }: { title: string }) {
