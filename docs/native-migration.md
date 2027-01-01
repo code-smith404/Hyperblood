@@ -13,14 +13,14 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 34 tests in `native/` |
+| 3. Wire codec + object table | done, 40 tests in `native/` |
 | 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
 | 5. Core protocols | done: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done`, `wl_output` info, `wl_seat` capabilities/name, `xdg_wm_base` + `xdg_surface`/`xdg_toplevel`/`xdg_popup`/`xdg_positioner`, `zwlr_layer_shell_v1` + `zwlr_layer_surface_v1` |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; DRM/KMS, GBM/EGL and hardware damage blocked (no DRM node here) |
-| 7. Input: evdev, keymaps, seat, pointer/keyboard routing | pending |
+| 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); device loop blocked (no `/dev/input` here) |
 | 8. Desktop components: bar, launcher, notifications, screenshots | pending |
 | 9. Remove wlroots, Lua and `bridge.c` | pending, gated on 4-7 |
-| 10. Benchmarks and tuning | pending |
+| 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); hardware paths and tuning pending |
 
 The current `main` branch still builds the wlroots compositor; nothing has been
 removed yet. The native core grows beside it in `native/` until it can replace a
@@ -186,14 +186,26 @@ Implemented so far:
   `hyperblood-native <socket> [snapshot.ppm]` rewrites the PPM on each commit, so
   the composited pixels can be checked without a GPU or a display.
 
+- `native/input.blood`: the input state machine, pure logic over decoded evdev
+  records. It decodes the 24-byte little-endian `struct input_event` (timeval,
+  type, code, value) and rejects partial records, classifies key values as
+  press, repeat, release or ignored, remembers which keys are down, computes
+  the depressed modifier mask (Shift, Control, Mod1/Alt, Mod4/Super) and the
+  Caps Lock locked toggle (press only, never repeat), translates evdev key
+  codes to xkb codes (+8), maps mouse buttons to wl_pointer button numbers,
+  clamps relative pointer motion to the output and converts wheel steps to
+  Wayland 24.8 fixed point. The functions stay module-private until the device
+  loop in `display.blood` calls them.
+
 The output exists only in software: there is no DRM/KMS device, GBM/EGL renderer
 or evdev input yet (see the blockers below). A client can walk the registry,
 create a surface, attach a shm buffer, commit and see its pixels in the
 snapshot, but nothing is presented on real hardware.
 
-Tests: 34 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
-over a socket pair, the software renderer's blit/clip/PPM rules and the column
-and layer placement geometry), plus
+Tests: 40 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
+over a socket pair, the software renderer's blit/clip/PPM rules, the column and
+layer placement geometry, and evdev record decoding, key/modifier state,
+button mapping and pointer motion), plus
 `native/test/protocol_smoke.py`, a client written against the wire protocol
 itself. It connects, walks the registry, binds `wl_compositor`, creates and
 commits a surface, round-trips a sync, destroys the surface, passes a
@@ -209,6 +221,31 @@ two toplevels (1280x720 then 640x720 in the second column), title/app-id and
 toplevel pixels in their columns, and a top-anchored 1280x32 layer-shell bar
 with its configure/ack, release and pixels.
 
+## Native benchmark (phase 10)
+
+`native/test/benchmark.py` drives the built server over its socket with no
+DRM node, GPU or input device involved: it samples `/proc/<pid>/status`,
+`smaps_rollup` and `/proc/<pid>/stat`, then commits full 1280x720 ARGB8888
+frames from one `wl_shm` client. Measured in this sandbox:
+
+| Scenario | VmRSS | PSS | anonymous | idle CPU |
+| --- | --- | --- | --- | --- |
+| native server, no clients | 4.3 MiB | 3.1 MiB | 2.8 MiB | 0.00% (0 ticks in 3 s) |
+| one 1280x720 shm client, 200 full-frame commits | 9.9 MiB (peak 11.3) | 6.7 MiB | 6.3 MiB | - |
+
+Commit throughput: 141 full-frame commits per second (7.1 ms each), measured
+from the client's last commit to the `wl_display.sync` reply. The anonymous
+figure with a client includes the client's own 3.5 MiB shm buffer, which the
+server maps read-only for compositing.
+
+Against the wlroots baseline (11.8 MiB VmRSS / 10.0 MiB PSS / 1.6 MiB private
+anonymous / 0.2% idle CPU with one output and no clients): the native server
+idles at about a third of the baseline's memory and below its CPU floor, and
+carries no libwlroots, libinput, glib or systemd mappings at all. It replaces
+no part of the shipped compositor yet, so this is a floor, not a win; the
+software blit is unoptimised (per-pixel byte writes) and is the obvious tuning
+target once real outputs and damage tracking exist.
+
 ## Blockers and exceptions
 
 - **No DRM device or GPU in this container.** The KMS backend, atomic modesetting
@@ -218,6 +255,10 @@ with its configure/ack, release and pixels.
   libraries are installed, not the development headers, so `bridge.c` does not
   compile here and the 44 existing tests cannot be re-run in place. The native
   package in `native/` is independent of that and runs fine.
+- **No `/dev/input` or seat device in this container.** The evdev device loop,
+  libinput/libudev/libseat acquisition and real keymaps (libxkbcommon) cannot
+  be exercised here. The decoding and state logic in `native/input.blood` is
+  tested against synthetic records instead.
 - **XWayland** stays an external integration. It is an X server, not part of the
   compositor.
 - **`libxkbcommon`** stays, for the reason given above.
@@ -227,7 +268,8 @@ with its configure/ack, release and pixels.
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-sh test/run.sh   # check, 34 unit tests, lint, build, then the socket client
+sh test/run.sh          # check, 40 unit tests, lint, build, then the socket client
+python3 test/benchmark.py   # headless memory, idle CPU and commit throughput
 ```
 
 The legacy compositor keeps its own recipe in `AGENTS.md`.

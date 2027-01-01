@@ -1,0 +1,273 @@
+// Input state machine, pure logic over decoded evdev events.
+//
+// The device side (opening /dev/input/event*, reading records) is the part
+// that needs hardware. Everything between a 24-byte struct input_event and
+// what wl_seat would send a client lives here and is unit-tested: record
+// decoding, key press/repeat/release, the depressed and locked modifier
+// masks, xkb keycode translation, pointer motion clamped to the output and
+// wheel steps in Wayland's 24.8 fixed point.
+//
+// The functions are module-private until the device loop in display.blood
+// calls them (the lint rule that flags tested-but-unwired exports); the tests
+// below sit in this file, so they reach them directly.
+
+namespace input
+
+pub const RECORD_LEN: u64 = 24
+
+// struct input_event on 64-bit: timeval (16 bytes), type (u16), code (u16),
+// value (i32), little endian.
+pub const EV_SYN: u16 = 0
+pub const EV_KEY: u16 = 1
+pub const EV_REL: u16 = 2
+
+pub const REL_X: u16 = 0
+pub const REL_Y: u16 = 1
+pub const REL_HWHEEL: u16 = 6
+pub const REL_WHEEL: u16 = 8
+
+pub const BTN_LEFT: u16 = 272
+pub const BTN_RIGHT: u16 = 273
+pub const BTN_MIDDLE: u16 = 274
+
+pub const KEY_ESC: u16 = 1
+pub const KEY_LEFTCTRL: u16 = 29
+pub const KEY_LEFTSHIFT: u16 = 42
+pub const KEY_RIGHTSHIFT: u16 = 54
+pub const KEY_LEFTALT: u16 = 56
+pub const KEY_CAPSLOCK: u16 = 58
+pub const KEY_RIGHTCTRL: u16 = 97
+pub const KEY_RIGHTALT: u16 = 100
+pub const KEY_LEFTMETA: u16 = 125
+pub const KEY_RIGHTMETA: u16 = 126
+
+// xkb modifier mask as wl_keyboard.modifiers carries it: Shift, Lock,
+// Control, Mod1 (Alt), Mod2, Mod3, Mod4 (Super), Mod5.
+pub const MOD_SHIFT: u32 = 1
+pub const MOD_CAPS: u32 = 2
+pub const MOD_CTRL: u32 = 4
+pub const MOD_ALT: u32 = 8
+pub const MOD_LOGO: u32 = 64
+
+// One wheel notch in wl_pointer.axis / axis_discrete units.
+pub const WHEEL_STEP_FIXED: i32 = 2560
+
+@derive(Copy)
+pub struct Event {
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+@derive(Copy)
+pub enum KeyAction {
+    Ignored,
+    Press,
+    Repeat,
+    Release,
+}
+
+/// Decode one 24-byte input_event record at `off`. Returns `.None` when the
+/// buffer does not hold a whole record.
+priv fn decode_event(buf: Vec<u8>, off: u64) -> Option<Event> {
+    if buf.len() < off + RECORD_LEN { return .None }
+    let .Some(type_) = wire.read_u16(buf, off + 16) else { return .None }
+    let .Some(code) = wire.read_u16(buf, off + 18) else { return .None }
+    let .Some(raw) = wire.read_u32(buf, off + 20) else { return .None }
+    .Some(Event { type_: type_, code: code, value: raw.to_i32() })
+}
+
+/// What a key event means. value 0 is release, 1 is press, 2 is autorepeat;
+/// anything else is malformed.
+priv fn key_action(e: Event) -> KeyAction {
+    if e.type_ != EV_KEY { return .Ignored }
+    if e.value == 0 { return .Release }
+    if e.value == 1 { return .Press }
+    if e.value == 2 { return .Repeat }
+    .Ignored
+}
+
+/// evdev key codes start at 1; xkb key codes are offset by 8.
+priv fn xkb_keycode(code: u16) -> u32 {
+    code.to_u32() + 8
+}
+
+/// The modifier bit a held key contributes, or 0 for an ordinary key.
+/// Caps Lock is not here: it is a toggle, handled by `toggle_locked`.
+priv fn modifier_bit(code: u16) -> u32 {
+    if code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT { return MOD_SHIFT }
+    if code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL { return MOD_CTRL }
+    if code == KEY_LEFTALT || code == KEY_RIGHTALT { return MOD_ALT }
+    if code == KEY_LEFTMETA || code == KEY_RIGHTMETA { return MOD_LOGO }
+    0
+}
+
+priv fn index_of(keys: Vec<u16>, code: u16) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == code { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_down(keys: Vec<u16>, code: u16) -> bool {
+    index_of(keys, code) is .Some(_)
+}
+
+/// Record a pressed key. A press for a key already down (autorepeat or a
+/// duplicate device) changes nothing.
+priv fn key_down(mut keys: Vec<u16>, code: u16) {
+    if !is_down(keys, code) { keys.push(code) }
+}
+
+/// Forget a released key. Returns true when the key was actually down.
+priv fn key_up(mut keys: Vec<u16>, code: u16) -> bool {
+    let .Some(i) = index_of(keys, code) else { return false }
+    let _ = keys.swap_remove(i) catch { std.NotFound {} => return false }
+    true
+}
+
+/// Depressed modifiers: OR of the modifier bits of every key still held.
+priv fn depressed(keys: Vec<u16>) -> u32 {
+    let mask: u32 = 0
+    for i in 0..keys.len() {
+        mask = mask | modifier_bit(keys[i])
+    }
+    mask
+}
+
+/// Caps Lock toggles once per press: record whether `code` is Caps Lock and
+/// whether this event is a fresh press (not a repeat).
+priv fn toggles_caps(e: Event) -> bool {
+    e.code == KEY_CAPSLOCK && key_action(e) is .Press
+}
+
+/// wl_keyboard.modifiers' locked mask: only Caps Lock lives here today.
+priv fn locked_mask(caps_locked: bool) -> u32 {
+    if caps_locked { MOD_CAPS } else { 0 }
+}
+
+/// Pointer button as the wl_pointer button event carries it: evdev code plus
+/// the BTN_* base offset (0x110 = 272), matching Linux input-event-codes.h.
+priv fn pointer_button(btn: u16) -> Option<u32> {
+    if btn >= BTN_LEFT && btn <= BTN_MIDDLE { return .Some(btn.to_u32()) }
+    .None
+}
+
+/// Move a pointer coordinate by a relative delta and clamp it to
+/// `0..=max`. A negative delta at 0 stays at 0.
+priv fn move_axis(pos: i64, delta: i32, max: i64) -> i64 {
+    let raw = pos + delta.to_i64()
+    if raw < 0 { return 0 }
+    if raw > max { return max }
+    raw
+}
+
+/// Wheel steps (REL_WHEEL / REL_HWHEEL value, usually -1..1) in Wayland axis
+/// fixed point. Positive is away from the user for vertical, right for
+/// horizontal; callers negate where the compositor convention differs.
+priv fn axis_fixed(value: i32) -> i32 {
+    value * WHEEL_STEP_FIXED
+}
+
+priv fn is_wheel(e: Event) -> bool {
+    e.type_ == EV_REL && (e.code == REL_WHEEL || e.code == REL_HWHEEL)
+}
+
+priv fn put_key(t: u16, code: u16, value: i32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    // timeval: two zero i64 words.
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u32(mut b, 0)
+    wire.put_u16(mut b, t)
+    wire.put_u16(mut b, code)
+    wire.put_u32(mut b, value.to_u32())
+    b
+}
+
+test "decodes a 24-byte input_event record" {
+    let buf: Vec<u8> = []
+    // Nonzero timeval to prove the header is skipped, not assumed zero.
+    wire.put_u32(mut buf, 1700000000)
+    wire.put_u32(mut buf, 0)
+    wire.put_u32(mut buf, 123456)
+    wire.put_u32(mut buf, 0)
+    wire.put_u16(mut buf, EV_REL)
+    wire.put_u16(mut buf, REL_X)
+    wire.put_u32(mut buf, 0xFFFF_FFFB)
+    assert buf.len() == RECORD_LEN
+    let e = decode_event(buf, 0) ?? Event { type_: 99, code: 0, value: 0 }
+    // 0xFFFFFFFB is -5 as two's complement.
+    assert e.type_ == EV_REL && e.code == REL_X && e.value == -5
+    // A second record in a coalesced read is found at offset 24.
+    let two = put_key(EV_KEY, KEY_ESC, 1)
+    let both: Vec<u8> = []
+    for i in 0..buf.len() { both.push_byte(buf[i]) }
+    for i in 0..two.len() { both.push_byte(two[i]) }
+    let second = decode_event(both, RECORD_LEN) ?? Event { type_: 99, code: 0, value: 0 }
+    assert second.type_ == EV_KEY && second.code == KEY_ESC && second.value == 1
+    // A partial record at the end of the buffer is refused.
+    assert decode_event(both, RECORD_LEN + 23) is .None
+    assert decode_event(both, RECORD_LEN + 24) is .None
+}
+
+test "press, repeat and release are distinct" {
+    let press = decode_event(put_key(EV_KEY, KEY_ESC, 1), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    let rep = decode_event(put_key(EV_KEY, KEY_ESC, 2), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    let rel = decode_event(put_key(EV_KEY, KEY_ESC, 0), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    let syn = decode_event(put_key(EV_SYN, 0, 0), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    assert key_action(press) is .Press
+    assert key_action(rep) is .Repeat
+    assert key_action(rel) is .Release
+    assert key_action(syn) is .Ignored
+}
+
+test "held keys produce the depressed modifier mask" {
+    let keys: Vec<u16> = []
+    key_down(mut keys, KEY_LEFTSHIFT)
+    key_down(mut keys, KEY_LEFTCTRL)
+    key_down(mut keys, KEY_LEFTMETA)
+    key_down(mut keys, KEY_LEFTSHIFT)
+    assert keys.len() == 3
+    assert is_down(keys, KEY_LEFTCTRL)
+    assert depressed(keys) == (MOD_SHIFT | MOD_CTRL | MOD_LOGO)
+    assert key_up(mut keys, KEY_LEFTCTRL)
+    assert !key_up(mut keys, KEY_LEFTCTRL)
+    assert depressed(keys) == (MOD_SHIFT | MOD_LOGO)
+    // Right-hand keys map to the same bits as the left-hand ones.
+    key_down(mut keys, KEY_RIGHTALT)
+    key_down(mut keys, KEY_RIGHTSHIFT)
+    assert depressed(keys) == (MOD_SHIFT | MOD_ALT | MOD_LOGO)
+}
+
+test "caps lock toggles on press only" {
+    let press = decode_event(put_key(EV_KEY, KEY_CAPSLOCK, 1), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    let rep = decode_event(put_key(EV_KEY, KEY_CAPSLOCK, 2), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    let rel = decode_event(put_key(EV_KEY, KEY_CAPSLOCK, 0), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    assert toggles_caps(press)
+    assert !toggles_caps(rep) && !toggles_caps(rel)
+    assert locked_mask(true) == MOD_CAPS
+    assert locked_mask(false) == 0
+    assert modifier_bit(KEY_CAPSLOCK) == 0
+}
+
+test "keycodes translate to xkb and buttons to wayland" {
+    assert xkb_keycode(KEY_ESC) == 9
+    assert xkb_keycode(KEY_LEFTMETA) == 133
+    assert pointer_button(BTN_LEFT) is .Some(272)
+    assert pointer_button(BTN_MIDDLE) is .Some(274)
+    assert pointer_button(KEY_ESC) is .None
+}
+
+test "relative motion clamps to the output and wheel maps to fixed point" {
+    assert move_axis(100, 30, 1279) == 130
+    assert move_axis(100, -300, 1279) == 0
+    assert move_axis(1270, 20, 1279) == 1279
+    assert axis_fixed(-1) == -2560
+    assert axis_fixed(3) == 7680
+    let wheel = decode_event(put_key(EV_REL, REL_WHEEL, -2), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    assert is_wheel(wheel) && axis_fixed(wheel.value) == -5120
+    let motion = decode_event(put_key(EV_REL, REL_Y, 4), 0) ?? Event { type_: 99, code: 0, value: 0 }
+    assert !is_wheel(motion)
+}
