@@ -1,6 +1,6 @@
 # hyprblood
 
-<p align="center"><img src="artifacts/logo.webp" alt="Hyprblood logo" width="160"></p>
+<p align="center"><img src="artifacts/branding/logo.webp" alt="HyperBlood logo" width="150"></p>
 
 A Hyprland-style Wayland desktop environment written in [Blood](https://bloodlang.dev): a
 wlroots compositor whose window-management policy lives in `.blood` files.
@@ -317,6 +317,28 @@ The build uses a relative base (`./`) so it works from any path, including the p
 panel and static hosting; publish directory is `site/`. Fonts (Inter, Space Grotesk,
 IBM Plex Mono) are bundled in `web/src/fonts/`, so the page loads no external resources.
 Site copy (title, description, favicon, Open Graph) is in `web/.figma/make/site.json`.
+
+## Branding
+
+`artifacts/branding/logo.png` is the official HyperBlood mark and the only logo asset in
+the project: a crimson crystal flame on transparency, 512×512. Every other file is that
+image scaled with a Lanczos filter, never redrawn, recoloured, cropped or given text:
+
+| File | Use |
+| --- | --- |
+| `artifacts/branding/logo.png` | the source, byte-for-byte; 129 KB |
+| `artifacts/branding/logo.webp` | same image as WebP q95 with alpha, 34 KB; README, `site/`, `web/` |
+| `artifacts/branding/social-preview.png` | 1280×640 GitHub social preview: the mark centred on the site's near-black field, no text |
+| `artifacts/branding/icons/hyperblood-{16,24,32,48,64,128,256,512}.png` | application icons for launchers and `.desktop` files |
+| `artifacts/branding/favicon.ico`, `favicon-64.png` | browser tab icons |
+
+The mark keeps its transparency everywhere. The one exception is Apple touch icons,
+where iOS composites alpha onto black, so the web build plates it on the site canvas
+colour instead. `defaults/wallpaper.png` carries the same mark at 16% opacity over the
+dark-red gradient, so the out-of-the-box desktop is branded too.
+
+The website copies live in the `hyperblood.web` repository; the mark is duplicated there
+as `public/logo.png` so each repository serves its own files.
 
 ## Quick install
 

@@ -76,6 +76,15 @@ layout or focus logic to `bridge.c` is in the wrong file. Pure policy
 (`layout.blood`, `layers.blood`, `popups.blood`, `config.blood`) is unit-testable
 without a hub; anything touching `Hub` needs a running compositor.
 
+## Branding
+
+`artifacts/branding/logo.png` is the official HyperBlood mark (512x512 RGBA, transparent)
+and the only logo asset in the project. Every other copy — `logo.webp`, the favicon set,
+`social-preview.png`, `site/` and `web/public/` — is that file scaled with Lanczos, never
+redrawn, recoloured, cropped or given text. The README documents each size. The website
+repository `hyperblood.web` carries its own byte-identical copy in `public/logo.png`.
+`defaults/wallpaper.png` puts the same mark at 16% opacity on the dark-red gradient.
+
 ## State (2026-12-31)
 
 Branch `fix/debian13-install-and-bar` on `code-smith404/Hyperblood` carries, on top
