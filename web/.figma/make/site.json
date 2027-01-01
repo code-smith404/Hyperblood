@@ -6,10 +6,10 @@
     "index": true
   },
   "icons": {
-    "icon": "./hyprblood/logo.webp"
+    "icon": "./favicon.png"
   },
   "openGraph": {
-    "image": "./hyprblood/layers-bars.png"
+    "image": "./og-image.png"
   },
   "accessibility": {
     "addBypassLinks": false,

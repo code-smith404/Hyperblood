@@ -328,9 +328,11 @@ image scaled with a Lanczos filter, never redrawn, recoloured, cropped or given 
 | --- | --- |
 | `artifacts/branding/logo.png` | the source, byte-for-byte; 129 KB |
 | `artifacts/branding/logo.webp` | same image as WebP q95 with alpha, 34 KB; README, `site/`, `web/` |
+| `artifacts/branding/favicon.ico`, `favicon-64.png`, `icons/hyperblood-32.png` | favicon set served by `site/` and `web/` |
 | `artifacts/branding/social-preview.png` | 1280×640 GitHub social preview: the mark centred on the site's near-black field, no text |
 | `artifacts/branding/icons/hyperblood-{16,24,32,48,64,128,256,512}.png` | application icons for launchers and `.desktop` files |
-| `artifacts/branding/favicon.ico`, `favicon-64.png` | browser tab icons |
+| `artifacts/branding/apple-touch-icon.png` | 180×180 iOS home-screen icon (mark on the site canvas colour) |
+| `artifacts/branding/og-image.png` | 1280×720 Open Graph / Twitter card: the mark on the site canvas, no text |
 
 The mark keeps its transparency everywhere. The one exception is Apple touch icons,
 where iOS composites alpha onto black, so the web build plates it on the site canvas
