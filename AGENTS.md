@@ -38,9 +38,12 @@ the runtime libraries does not have; `blood build` then stops in `bridge.c`. The
 native core below has no such dependency.
 
 ```sh
-cd native
-blood check && blood test && blood lint   # 17 tests, 0 lint findings
+sh native/test/run.sh   # check, 16 unit tests, lint, build, socket client
 ```
+
+`native/test/protocol_smoke.py` is the interesting one: it is a Wayland client
+written against the wire protocol, so it proves the Blood server end to end
+without libwayland on either side.
 
 Stricter C check (what clang 20+ and gcc 14+ enforce by default, and what
 `package.blood` now passes on purpose):

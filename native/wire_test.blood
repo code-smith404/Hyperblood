@@ -6,7 +6,7 @@ test "a header round-trips through the wire" {
     let h = header(0x0000_00ff, 3, 8)
     let bytes = encode_header(h)
     assert bytes.len() == 8
-    let back = decode_header(bytes)?
+    let back = decode_header_at(bytes, 0)?
     assert back.object == 0x0000_00ff
     assert back.opcode == 3
     assert back.size == 8
@@ -26,25 +26,25 @@ test "the header is little-endian on the wire" {
 
 test "a short buffer is rejected instead of read past" {
     let short: Vec<u8> = [1, 2, 3]
-    let r = try decode_header(short)
+    let r = try decode_header_at(short, 0)
     assert r is .Err
 }
 
 test "a size below the header length is rejected" {
     let bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 4, 0]
-    let r = try decode_header(bad)
+    let r = try decode_header_at(bad, 0)
     assert r is .Err
 }
 
 test "a size that is not a multiple of four is rejected" {
     let bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 10, 0]
-    let r = try decode_header(bad)
+    let r = try decode_header_at(bad, 0)
     assert r is .Err
 }
 
 test "a size larger than the buffer is rejected" {
     let bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 64, 0]
-    let r = try decode_header(bad)
+    let r = try decode_header_at(bad, 0)
     assert r is .Err
 }
 
@@ -88,10 +88,4 @@ test "a read past the end fails instead of trapping" {
     let buf: Vec<u8> = [0x78, 0x56]
     let r = try get_u32(buf, 0)
     assert r is .Err
-}
-
-test "fixed point is 24.8" {
-    assert fixed_to_milli(256) == 1000
-    assert fixed_to_milli(-256) == -1000
-    assert fixed_to_milli(0) == 0
 }

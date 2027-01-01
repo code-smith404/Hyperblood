@@ -1,0 +1,195 @@
+// The native Wayland server core.
+//
+// A listening unix socket, one object table per client, and the request
+// dispatch for the globals HyperBlood advertises. Everything here is Blood:
+// the socket, the framing, the object model and the events.
+//
+// Implemented today: wl_display.sync, wl_display.get_registry,
+// wl_registry.bind, wl_compositor.create_surface, wl_surface.commit and
+// wl_surface.destroy. The globals are advertised so a real client can walk the
+// registry; their surfaces do not reach a renderer yet.
+
+namespace display
+
+pub const DISPLAY_OBJECT: u32 = 1
+pub const MAX_CLIENTS: u64 = 16
+
+// wl_display requests
+const OP_DISPLAY_SYNC: u16 = 0
+const OP_DISPLAY_GET_REGISTRY: u16 = 1
+// wl_registry requests
+const OP_REGISTRY_BIND: u16 = 0
+// wl_compositor requests
+const OP_COMPOSITOR_CREATE_SURFACE: u16 = 0
+// wl_surface requests
+const OP_SURFACE_DESTROY: u16 = 0
+const OP_SURFACE_COMMIT: u16 = 6
+
+// Global names. Stable for the life of the process: a client binds by name.
+pub const GLOBAL_COMPOSITOR: u32 = 1
+pub const GLOBAL_SHM: u32 = 2
+pub const GLOBAL_SEAT: u32 = 3
+pub const GLOBAL_OUTPUT: u32 = 4
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out("usage: hyperblood-native <socket path>\n")?
+        return 2
+    }
+    serve(args[0])?
+    0
+}
+
+/// Listen on `path` and serve clients one after another. Each client gets its
+/// own object table; the socket is removed by the caller's test harness.
+pub fn serve(path: str) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let listener = std.os.unix_listen(path, 8)?
+    defer std.sys.close_quiet(move listener)
+    std.sys.Stdio.write_out("native wayland server on $path\n")?
+    loop (n: u64 = 0) {
+        let client = std.os.unix_accept(listener)?
+        serve_client(move client)?
+        continue(n + 1)
+    }
+}
+
+pub fn serve_client(move fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    defer std.sys.close_quiet(move fd)
+    let objects = object.table()
+    let registered = object.insert(mut objects, DISPLAY_OBJECT, object.Kind.Display)
+    if !registered { return }
+    let pending: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    loop (r: u64 = 0) {
+        let n = std.os.recv(fd, mut buf)?
+        if n == 0 { break }
+        for i in 0..n {
+            pending.push(buf[i])
+        }
+        let alive = pump(mut objects, fd, mut pending)?
+        if !alive { break }
+        continue(r + 1)
+    }
+    std.sys.Stdio.write_out("client gone, ${object.live_count(objects)} objects released\n")?
+}
+
+/// Consume every complete message in `pending` and keep the remainder.
+pub fn pump(mut objects: object.Table, fd: std.os.Fd, mut pending: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let off: u64 = 0
+    let alive: bool = true
+    loop (k: u64 = 0) {
+        let h = wire.decode_header_at(pending, off) catch { std.Malformed { .. } => break }
+        let object_id = h.object
+        let opcode = h.opcode
+        let total = h.size.to_u64()
+        let body: Vec<u8> = []
+        for i in 0..(total - wire.HEADER_SIZE) {
+            body.push(pending[off + wire.HEADER_SIZE + i])
+        }
+        alive = dispatch(mut objects, fd, object_id, opcode, body)?
+        if !alive { break }
+        off = off + total
+        continue(k + 1)
+    }
+    let rest: Vec<u8> = []
+    for i in off..pending.len() {
+        rest.push(pending[i])
+    }
+    pending.clear()
+    for b in rest {
+        pending.push(b)
+    }
+    alive
+}
+
+pub fn dispatch(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let found = object.find(objects, object_id)
+    let .Some(kind) = found else { return false }
+    match kind {
+        .Display => display_request(mut objects, fd, object_id, opcode, body)?,
+        .Registry => registry_request(mut objects, object_id, opcode, body),
+        .Compositor => compositor_request(mut objects, object_id, opcode, body),
+        .Surface => surface_request(mut objects, object_id, opcode, body),
+        _ => true,
+    }
+}
+
+fn display_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if opcode == OP_DISPLAY_SYNC {
+        let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+        if !object.insert(mut objects, new_id, object.Kind.Callback) { return false }
+        let reply: Vec<u8> = []
+        wire.put_u32(mut reply, new_id)
+        send_event(fd, new_id, 0, reply)?
+        return true
+    }
+    if opcode == OP_DISPLAY_GET_REGISTRY {
+        let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+        if !object.insert(mut objects, new_id, object.Kind.Registry) { return false }
+        send_global(fd, new_id, GLOBAL_COMPOSITOR, "wl_compositor", 4)?
+        send_global(fd, new_id, GLOBAL_SHM, "wl_shm", 1)?
+        send_global(fd, new_id, GLOBAL_SEAT, "wl_seat", 7)?
+        send_global(fd, new_id, GLOBAL_OUTPUT, "wl_output", 3)?
+        return true
+    }
+    true
+}
+
+fn registry_request(mut objects: object.Table, object_id: u32, opcode: u16, body: Vec<u8>) -> bool {
+    if opcode != OP_REGISTRY_BIND { return true }
+    let .Some(name) = wire.read_u32(body, 0) else { return false }
+    let .Some(slen) = wire.read_u32(body, 4) else { return false }
+    let padded = (slen.to_u64() + 3) / 4 * 4
+    let tail = 8 + padded
+    let .Some(new_id) = wire.read_u32(body, tail + 4) else { return false }
+    let kind = if name == GLOBAL_COMPOSITOR {
+        object.Kind.Compositor
+    } else if name == GLOBAL_SHM {
+        object.Kind.Shm
+    } else if name == GLOBAL_SEAT {
+        object.Kind.Seat
+    } else if name == GLOBAL_OUTPUT {
+        object.Kind.Output
+    } else {
+        return true
+    }
+    object.insert(mut objects, new_id, kind)
+}
+
+fn compositor_request(mut objects: object.Table, object_id: u32, opcode: u16, body: Vec<u8>) -> bool {
+    if opcode != OP_COMPOSITOR_CREATE_SURFACE { return true }
+    let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+    object.insert(mut objects, new_id, object.Kind.Surface)
+}
+
+fn surface_request(mut objects: object.Table, object_id: u32, opcode: u16, body: Vec<u8>) -> bool {
+    if opcode == OP_SURFACE_DESTROY {
+        let gone = object.release(mut objects, object_id)
+        return gone || true
+    }
+    if opcode == OP_SURFACE_COMMIT {
+        return true
+    }
+    true
+}
+
+fn send_event(fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<u8> = []
+    let size: u16 = (wire.HEADER_SIZE + body.len()).to_u16()
+    for b in wire.encode_header(wire.header(object_id, opcode, size)) {
+        out.push(b)
+    }
+    for b in body {
+        out.push(b)
+    }
+    std.os.send_all(fd, out)?
+}
+
+fn send_global(fd: std.os.Fd, registry_id: u32, name: u32, iface: str, version: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let body: Vec<u8> = []
+    wire.put_u32(mut body, name)
+    wire.put_string(mut body, iface)
+    wire.put_u32(mut body, version)
+    send_event(fd, registry_id, 0, body)?
+}

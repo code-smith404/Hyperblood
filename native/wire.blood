@@ -47,14 +47,16 @@ pub fn encode_header(h: Header) -> Vec<u8> {
 /// Split a header off the front of `buf`. Rejects a message whose size is
 /// smaller than the header, not a multiple of four, or larger than the bytes
 /// actually available.
-pub fn decode_header(buf: Vec<u8>) -> Header fails { std.Malformed } {
-    if buf.len() < HEADER_SIZE { fail std.Malformed { at: 0 } }
-    let object = get_u32(buf, 0)?
-    let opcode = get_u16(buf, 4)?
-    let size = get_u16(buf, 6)?
-    if size.to_u64() < HEADER_SIZE { fail std.Malformed { at: 6 } }
-    if size.to_u64() % 4 != 0 { fail std.Malformed { at: 6 } }
-    if size.to_u64() > buf.len() { fail std.Malformed { at: 6 } }
+/// Split a header off the message starting at `off`.
+pub fn decode_header_at(buf: Vec<u8>, off: u64) -> Header fails { std.Malformed } {
+    if buf.len() < off + HEADER_SIZE { fail std.Malformed { at: off } }
+    let object = get_u32(buf, off)?
+    let opcode = get_u16(buf, off + 4)?
+    let size = get_u16(buf, off + 6)?
+    let total = size.to_u64()
+    if total < HEADER_SIZE { fail std.Malformed { at: off + 6 } }
+    if total % 4 != 0 { fail std.Malformed { at: off + 6 } }
+    if total > buf.len() - off { fail std.Malformed { at: off + 6 } }
     Header { object: object, opcode: opcode, size: size }
 }
 
@@ -81,6 +83,21 @@ pub fn get_u32(buf: Vec<u8>, off: u64) -> u32 fails { std.Malformed } {
     lo | (hi << 16)
 }
 
+/// Non-failing readers for request arguments: a short body yields `.None`
+/// instead of an error, which is how a truncated request is rejected.
+pub fn read_u16(buf: Vec<u8>, off: u64) -> Option<u16> {
+    if off + 2 > buf.len() { return .None }
+    let lo: u16 = buf[off].to_u16()
+    let hi: u16 = buf[off + 1].to_u16()
+    .Some(lo | (hi << 8))
+}
+
+pub fn read_u32(buf: Vec<u8>, off: u64) -> Option<u32> {
+    let .Some(lo) = read_u16(buf, off) else { return .None }
+    let .Some(hi) = read_u16(buf, off + 2) else { return .None }
+    .Some(lo.to_u32() | (hi.to_u32() << 16))
+}
+
 /// A string argument: u32 length counting the NUL, the bytes, NUL padding to a
 /// four-byte boundary.
 pub fn put_string(mut v: Vec<u8>, s: str) {
@@ -101,8 +118,4 @@ pub fn put_string(mut v: Vec<u8>, s: str) {
 /// Fixed-point argument: signed 24.8, stored as i32 hundredths.
 pub fn put_fixed(mut v: Vec<u8>, hundredths: i32) {
     put_u32(mut v, hundredths.to_u32())
-}
-
-pub fn fixed_to_milli(hundredths: i32) -> i64 {
-    hundredths.to_i64() * 1000 / 256
 }

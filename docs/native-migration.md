@@ -13,9 +13,9 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 17 tests in `native/` |
-| 4. Transport (socket, SCM_RIGHTS) + event loop | next |
-| 5. Core protocols (wl_compositor, wl_surface, shm, xdg_shell, layer_shell) | pending |
+| 3. Wire codec + object table | done, 16 tests in `native/` |
+| 4. Transport + event loop | done for one client at a time: unix socket, framing, object model, request dispatch. `SCM_RIGHTS` and a multi-client poll loop are next. |
+| 5. Core protocols | `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` done; `wl_shm`, `xdg_shell`, `layer_shell` pending |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | pending |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | pending |
 | 8. Desktop components: bar, launcher, notifications, screenshots | pending |
@@ -140,9 +140,21 @@ Implemented so far:
   reading past the buffer.
 - `native/object.blood`: the per-client object table, bounded at 256 entries, with
   duplicate-id refusal, release and live counting.
+- `native/display.blood`: the server itself. A unix socket, one object table per
+  client, incremental framing across reads, and dispatch for
+  `wl_display.get_registry`, `wl_registry.bind`, `wl_compositor.create_surface`,
+  `wl_surface.commit`/`destroy` and `wl_display.sync`. It advertises
+  `wl_compositor` 4, `wl_shm` 1, `wl_seat` 7 and `wl_output` 3, and drops a client
+  that names a destroyed object.
 
-Both are covered by `native/wire_test.blood` and the tests in `object.blood`:
-17 tests, all passing.
+`wl_shm` is advertised but its buffers do not exist yet: the pool request needs
+file descriptors, which means `SCM_RIGHTS` in the transport first. Until then a
+real toolkit can walk the registry and create a surface, but nothing paints.
+
+Tests: 16 Blood unit tests, plus `native/test/protocol_smoke.py`, a client written
+against the wire protocol itself. It connects, walks the registry, binds
+`wl_compositor`, creates and commits a surface, round-trips a sync, destroys the
+surface, and checks that a request on the destroyed id drops the connection.
 
 ## Blockers and exceptions
 
@@ -162,9 +174,7 @@ Both are covered by `native/wire_test.blood` and the tests in `object.blood`:
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-blood check      # type-checks
-blood test       # 17 tests
-blood lint       # 0 findings
+sh test/run.sh   # check, 16 unit tests, lint, build, then the socket client
 ```
 
 The legacy compositor keeps its own recipe in `AGENTS.md`.
