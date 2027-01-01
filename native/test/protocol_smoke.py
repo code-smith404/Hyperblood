@@ -112,7 +112,7 @@ def expect_dropped(sock, failures, label):
 def bind_registry(sock, failures, label):
     sock.sendall(pack_msg(1, 1, struct.pack("<I", 2)))
     globals_seen = {}
-    for _ in range(4):
+    for _ in range(6):
         obj, opcode, body = read_msg(sock)
         if obj != 2 or opcode != 0:
             failures.append(f"{label}: unexpected event {obj}.{opcode} on the registry")
@@ -120,7 +120,8 @@ def bind_registry(sock, failures, label):
         name, interface, version = parse_global(body)
         globals_seen[interface] = (name, version)
     expected = {"wl_compositor": (1, 4), "wl_shm": (2, 1),
-                "wl_seat": (3, 7), "wl_output": (4, 3)}
+                "wl_seat": (3, 7), "wl_output": (4, 3),
+                "xdg_wm_base": (5, 6), "zwlr_layer_shell_v1": (6, 4)}
     if globals_seen != expected:
         failures.append(f"{label}: globals {globals_seen} != {expected}")
     return globals_seen
@@ -368,6 +369,182 @@ def run_render(path, snapshot, failures):
         sock.close()
 
 
+def read_string_at(body, offset):
+    length = struct.unpack_from("<I", body, offset)[0]
+    text = body[offset + 4:offset + 4 + length - 1].decode()
+    return text, offset + 4 + ((length + 3) // 4) * 4
+
+
+def run_shell(path, snapshot, failures):
+    """wl_output, wl_seat, xdg_shell toplevels and a layer-shell bar."""
+    sock = connect(path)
+    try:
+        bind_registry(sock, failures, "client S")
+
+        # wl_output 3: geometry, mode, scale, done.
+        bind(sock, 4, "wl_output", 3, 20)
+        ops = []
+        for _ in range(4):
+            obj, opcode, body = read_msg(sock)
+            if obj != 20:
+                failures.append(f"shell: output event on {obj}, expected 20")
+                break
+            ops.append(opcode)
+            if opcode == 0:
+                make, at = read_string_at(body, 20)
+                model, _ = read_string_at(body, at)
+                if (make, model) != ("HyperBlood", "native"):
+                    failures.append(f"shell: output make/model {make}/{model}")
+            elif opcode == 1:
+                flags, w, h, refresh = struct.unpack_from("<IIII", body, 0)
+                if (flags, w, h, refresh) != (3, 1280, 720, 60000):
+                    failures.append(f"shell: output mode {(flags, w, h, refresh)}")
+        if ops != [0, 1, 3, 2]:
+            failures.append(f"shell: output event order {ops} != [0, 1, 3, 2]")
+
+        # wl_seat 7: capabilities (0, no input devices yet), name.
+        bind(sock, 3, "wl_seat", 7, 21)
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (21, 0) or struct.unpack_from("<I", body, 0)[0] != 0:
+            failures.append(f"shell: seat capabilities event {obj}.{opcode}")
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (21, 1):
+            failures.append(f"shell: seat name event {obj}.{opcode}")
+        else:
+            name, _ = read_string_at(body, 0)
+            if name != "seat0":
+                failures.append(f"shell: seat name {name!r} != 'seat0'")
+
+        bind(sock, 1, "wl_compositor", 4, 3)
+        bind(sock, 5, "xdg_wm_base", 6, 22)
+        bind_shm(sock, 2, 26, failures, "client S")
+
+        # One memfd holding three 4x4 ARGB8888 buffers at stride 16.
+        fd = make_pool(1024)
+        try:
+            def block(rgb):
+                px = bytes([rgb[2], rgb[1], rgb[0], 0xFF])
+                return px * 4 * 4
+            data = block((0x11, 0x22, 0x33)) + block((0x00, 0x00, 0xFF)) + block((0x00, 0xFF, 0x00))
+            os.pwrite(fd, data, 0)
+            pool = struct.pack("<I", 27) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+            send_with_fd(sock, pack_msg(26, 0, pool), fd)
+        finally:
+            os.close(fd)
+        for bid, offset in [(28, 0), (29, 64), (30, 128)]:
+            sock.sendall(pack_msg(27, 0, struct.pack("<IiiiiI", bid, offset, 4, 4, 16, 0)))
+
+        # First toplevel: full-width column 0 of 1.
+        sock.sendall(pack_msg(3, 0, struct.pack("<I", 40)))
+        sock.sendall(pack_msg(22, 2, struct.pack("<II", 41, 40)))
+        sock.sendall(pack_msg(41, 1, struct.pack("<I", 42)))
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (42, 0):
+            failures.append(f"shell: expected toplevel configure on 42, got {obj}.{opcode}")
+            return
+        w, h, n = struct.unpack_from("<III", body, 0)
+        states = struct.unpack_from(f"<{n}I", body, 12)
+        if (w, h) != (1280, 720) or states != (5, 6, 7, 8):
+            failures.append(f"shell: first toplevel configure {(w, h, states)}")
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (41, 0):
+            failures.append(f"shell: expected xdg_surface configure on 41, got {obj}.{opcode}")
+            return
+        serial = struct.unpack_from("<I", body, 0)[0]
+        sock.sendall(pack_msg(41, 4, struct.pack("<I", serial)))
+        sock.sendall(pack_msg(42, 2, pack_string("term")))
+        sock.sendall(pack_msg(42, 3, pack_string("foot")))
+        sock.sendall(pack_msg(40, 1, struct.pack("<Iii", 28, 0, 0)))
+        sock.sendall(pack_msg(40, 6))
+        obj, opcode, _ = read_msg(sock)
+        if (obj, opcode) != (28, 0):
+            failures.append(f"shell: first toplevel release {obj}.{opcode} != 28.0")
+        sync(sock, 43, failures, "shell after first toplevel")
+
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+            got = pixel_at(pixels, width, 3, 3)
+            if got != (0x11, 0x22, 0x33):
+                failures.append(f"shell: toplevel pixel (3,3) is {got}, expected (17, 34, 51)")
+            got = pixel_at(pixels, width, 100, 100)
+            if got != (10, 10, 13):
+                failures.append(f"shell: untouched pixel (100,100) is {got}")
+        except (OSError, ValueError) as err:
+            failures.append(f"shell: cannot read snapshot after toplevel: {err}")
+
+        # Second toplevel: column 1 of 2, 640 wide at x=640.
+        sock.sendall(pack_msg(3, 0, struct.pack("<I", 50)))
+        sock.sendall(pack_msg(22, 2, struct.pack("<II", 51, 50)))
+        sock.sendall(pack_msg(51, 1, struct.pack("<I", 52)))
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (52, 0):
+            failures.append(f"shell: expected toplevel configure on 52, got {obj}.{opcode}")
+            return
+        w, h, n = struct.unpack_from("<III", body, 0)
+        if (w, h) != (640, 720):
+            failures.append(f"shell: second toplevel configure {(w, h)} != (640, 720)")
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (51, 0):
+            failures.append(f"shell: expected xdg_surface configure on 51, got {obj}.{opcode}")
+            return
+        serial = struct.unpack_from("<I", body, 0)[0]
+        sock.sendall(pack_msg(51, 4, struct.pack("<I", serial)))
+        sock.sendall(pack_msg(50, 1, struct.pack("<Iii", 29, 0, 0)))
+        sock.sendall(pack_msg(50, 6))
+        obj, opcode, _ = read_msg(sock)
+        if (obj, opcode) != (29, 0):
+            failures.append(f"shell: second toplevel release {obj}.{opcode} != 29.0")
+        sync(sock, 53, failures, "shell after second toplevel")
+
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+            got = pixel_at(pixels, width, 641, 1)
+            if got != (0x00, 0x00, 0xFF):
+                failures.append(f"shell: second column pixel (641,1) is {got}, expected blue")
+            got = pixel_at(pixels, width, 700, 100)
+            if got != (10, 10, 13):
+                failures.append(f"shell: pixel (700,100) is {got}, expected backdrop")
+        except (OSError, ValueError) as err:
+            failures.append(f"shell: cannot read snapshot after second toplevel: {err}")
+
+        # Layer-shell top bar: anchored left/right/top, requested 1280x32.
+        bind(sock, 6, "zwlr_layer_shell_v1", 4, 33)
+        sock.sendall(pack_msg(3, 0, struct.pack("<I", 60)))
+        body = struct.pack("<IIII", 61, 60, 0, 2) + pack_string("bar")
+        sock.sendall(pack_msg(33, 0, body))
+        sock.sendall(pack_msg(61, 0, struct.pack("<II", 0, 32)))
+        sock.sendall(pack_msg(61, 1, struct.pack("<I", 13)))
+        sock.sendall(pack_msg(61, 3, struct.pack("<iiii", 0, 0, 0, 0)))
+        sock.sendall(pack_msg(60, 6))
+        obj, opcode, body = read_msg(sock)
+        if (obj, opcode) != (61, 0):
+            failures.append(f"shell: expected layer configure on 61, got {obj}.{opcode}")
+            return
+        serial, cw, ch = struct.unpack_from("<III", body, 0)
+        if (cw, ch) != (1280, 32):
+            failures.append(f"shell: layer configure size {(cw, ch)} != (1280, 32)")
+        sock.sendall(pack_msg(61, 6, struct.pack("<I", serial)))
+        sock.sendall(pack_msg(60, 1, struct.pack("<Iii", 30, 0, 0)))
+        sock.sendall(pack_msg(60, 6))
+        obj, opcode, _ = read_msg(sock)
+        if (obj, opcode) != (30, 0):
+            failures.append(f"shell: layer release {obj}.{opcode} != 30.0")
+        sync(sock, 54, failures, "shell after layer surface")
+
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+            got = pixel_at(pixels, width, 1, 1)
+            if got != (0x00, 0xFF, 0x00):
+                failures.append(f"shell: layer pixel (1,1) is {got}, expected green")
+            got = pixel_at(pixels, width, 1279, 31)
+            if got != (10, 10, 13):
+                failures.append(f"shell: layer area (1279,31) is {got}, expected backdrop")
+        except (OSError, ValueError) as err:
+            failures.append(f"shell: cannot read snapshot after layer: {err}")
+    finally:
+        sock.close()
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "display")
@@ -385,6 +562,7 @@ def main():
         run_primary(path, failures)
         run_concurrent(path, failures)
         run_render(path, snapshot, failures)
+        run_shell(path, snapshot, failures)
     finally:
         time.sleep(0.05)
         server.terminate()
@@ -401,7 +579,8 @@ def main():
         print("--- server output ---")
         print(output)
         return 1
-    print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients, shm render + snapshot")
+    print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients,"
+          " shm render + snapshot, xdg_shell toplevels, layer_shell bar")
     return 0
 
 

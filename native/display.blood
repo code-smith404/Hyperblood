@@ -9,9 +9,12 @@
 // wl_registry.bind, wl_compositor.create_surface, wl_surface.attach, damage,
 // frame, commit and destroy, wl_shm (create_pool with an SCM_RIGHTS
 // descriptor, format events, pool create_buffer/resize/destroy, buffer
-// destroy) and wl_callback.done. Committed shm buffers are composited into a
+// destroy), wl_callback.done, wl_output info, wl_seat capabilities/name,
+// xdg_wm_base with xdg_surface/xdg_toplevel/xdg_popup/xdg_positioner (ping,
+// configure/ack_configure, title/app_id, close), and zwlr_layer_shell_v1 with
+// anchored layer surfaces. Committed shm buffers are composited into a
 // software output (`render.blood`) and can be written to a PPM file for
-// inspection; there is no GPU or DRM backend yet.
+// inspection; there is no GPU or DRM backend and no input backend yet.
 
 namespace display
 
@@ -51,6 +54,38 @@ pub const GLOBAL_COMPOSITOR: u32 = 1
 pub const GLOBAL_SHM: u32 = 2
 pub const GLOBAL_SEAT: u32 = 3
 pub const GLOBAL_OUTPUT: u32 = 4
+pub const GLOBAL_XDG_SHELL: u32 = 5
+pub const GLOBAL_LAYER_SHELL: u32 = 6
+
+// xdg_wm_base requests and events
+const OP_WM_DESTROY: u16 = 0
+const OP_WM_CREATE_POSITIONER: u16 = 1
+const OP_WM_GET_XDG_SURFACE: u16 = 2
+const OP_WM_PONG: u16 = 3
+// xdg_positioner requests
+const OP_POSITIONER_DESTROY: u16 = 0
+const OP_POSITIONER_SET_SIZE: u16 = 1
+// xdg_surface requests
+const OP_XDG_SURFACE_DESTROY: u16 = 0
+const OP_XDG_SURFACE_GET_TOPLEVEL: u16 = 1
+const OP_XDG_SURFACE_GET_POPUP: u16 = 2
+const OP_XDG_SURFACE_SET_WINDOW_GEOMETRY: u16 = 3
+const OP_XDG_SURFACE_ACK_CONFIGURE: u16 = 4
+// xdg_toplevel requests
+const OP_TOPLEVEL_DESTROY: u16 = 0
+// zwlr_layer_shell_v1 requests
+const OP_LAYER_SHELL_GET: u16 = 0
+const OP_LAYER_SHELL_DESTROY: u16 = 1
+// zwlr_layer_surface_v1 requests
+const OP_LAYER_SURFACE_SET_SIZE: u16 = 0
+const OP_LAYER_SURFACE_SET_ANCHOR: u16 = 1
+const OP_LAYER_SURFACE_SET_EXCLUSIVE_ZONE: u16 = 2
+const OP_LAYER_SURFACE_SET_MARGIN: u16 = 3
+const OP_LAYER_SURFACE_SET_KEYBOARD: u16 = 4
+const OP_LAYER_SURFACE_GET_POPUP: u16 = 5
+const OP_LAYER_SURFACE_ACK_CONFIGURE: u16 = 6
+const OP_LAYER_SURFACE_DESTROY: u16 = 7
+const OP_LAYER_SURFACE_SET_LAYER: u16 = 8
 
 @derive(Copy)
 /// A wl_shm_pool: the descriptor the client sent, the size it announced, the
@@ -100,6 +135,94 @@ struct Frame {
     callback: u32,
 }
 
+@derive(Copy)
+/// An xdg_positioner: only its requested size matters for popup placement
+/// here; the other setters are accepted and ignored.
+struct Positioner {
+    id: u32,
+    width: i32,
+    height: i32,
+}
+
+@derive(Copy)
+/// An xdg_surface wrapping a wl_surface: the configure serial handshake and
+/// the optional window geometry.
+struct XdgSurface {
+    id: u32,
+    surface: u32,
+    serial: u32,
+    toplevel: u32,
+    popup: u32,
+    gx: i32,
+    gy: i32,
+    gw: i32,
+    gh: i32,
+}
+
+@derive(Copy)
+/// An xdg_toplevel: its tile rectangle inside the output, fixed when it is
+/// created from the current column count.
+struct Toplevel {
+    id: u32,
+    xdg_surface: u32,
+    surface: u32,
+    x: i64,
+    y: i64,
+    width: u32,
+    height: u32,
+    mapped: bool,
+}
+
+@derive(Copy)
+/// An xdg_popup: configured at its requested size, placed over its parent.
+struct XdgPopup {
+    id: u32,
+    xdg_surface: u32,
+    surface: u32,
+    parent_surface: u32,
+    width: u32,
+    height: u32,
+    configured: bool,
+}
+
+@derive(Copy)
+/// A zwlr_layer_surface_v1: requested size, anchor bits, margins and the
+/// rectangle chosen for it at configure time.
+struct LayerSurface {
+    id: u32,
+    surface: u32,
+    width: u32,
+    height: u32,
+    anchor: u32,
+    mt: i32,
+    mr: i32,
+    mb: i32,
+    ml: i32,
+    serial: u32,
+    configured: bool,
+    x: i64,
+    y: i64,
+}
+
+/// Every sh object a client owns: xdg_shell and layer_shell state.
+struct Shell {
+    positioners: Vec<Positioner>,
+    xdg_surfaces: Vec<XdgSurface>,
+    toplevels: Vec<Toplevel>,
+    popups: Vec<XdgPopup>,
+    layers: Vec<LayerSurface>,
+}
+
+fn new_shell() -> Shell {
+    Shell {
+        positioners: Vec.new(),
+        xdg_surfaces: Vec.new(),
+        toplevels: Vec.new(),
+        popups: Vec.new(),
+        layers: Vec.new(),
+    }
+}
+
 /// The software output every committed surface is composited into. With a
 /// snapshot path set, each commit rewrites a binary PPM of the canvas.
 pub struct Output {
@@ -120,6 +243,7 @@ struct Client {
     buffers: Vec<Buffer>,
     surfaces: Vec<Surface>,
     frames: Vec<Frame>,
+    sh: Shell,
 }
 
 struct Server {
@@ -240,6 +364,7 @@ fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) need
                     buffers: Vec.new(),
                     surfaces: Vec.new(),
                     frames: Vec.new(),
+                    sh: new_shell(),
                 })
             }
         },
@@ -262,7 +387,7 @@ fn take_client(mut s: Server, raw: i32) -> Option<Client> {
 /// Close everything a client owned: its descriptors, its pools' mappings and
 /// descriptors, and any received descriptor still queued for a message.
 fn release_client(move c: Client) needs { std.os.Libc, transport.Memory } {
-    let Client { raw: _, fd, objects: _o, pending: _p, fds, pools, buffers: _b, surfaces: _s, frames: _f } = move c
+    let Client { raw: _, fd, objects: _o, pending: _p, fds, pools, buffers: _b, surfaces: _s, frames: _f, sh: _sh } = move c
     for p in pools {
         if p.map != 0 {
             transport.unmap(p.map, p.map_len)
@@ -308,6 +433,7 @@ fn on_client(
         buffers,
         surfaces,
         frames,
+        sh,
     } = move cl
     let got = try {
         transport.receive(mut buffer, client_raw, mut pending, mut fds)?
@@ -320,7 +446,7 @@ fn on_client(
         // Nothing arrived on a readable event; keep the client and wait.
         true
     } else {
-        try { pump(mut objects, fd, mut pending, mut fds, mut pools, mut buffers, mut surfaces, mut frames, mut out)? } catch {
+        try { pump(mut objects, fd, mut pending, mut fds, mut pools, mut buffers, mut surfaces, mut frames, mut sh, mut out)? } catch {
             std.os.Errno { code: _ } => false,
         }
     }
@@ -335,6 +461,7 @@ fn on_client(
             buffers: move buffers,
             surfaces: move surfaces,
             frames: move frames,
+            sh: move sh,
         })
     } else {
         let _ = std.sys.Poll.deregister(mut poll, client_raw) ?? ()
@@ -348,6 +475,7 @@ fn on_client(
             buffers: move buffers,
             surfaces: move surfaces,
             frames: move frames,
+            sh: move sh,
         })
     }
 }
@@ -363,6 +491,7 @@ pub fn pump(
     mut buffers: Vec<Buffer>,
     mut surfaces: Vec<Surface>,
     mut frames: Vec<Frame>,
+    mut sh: Shell,
     mut out: Output,
 ) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let off: u64 = 0
@@ -388,6 +517,7 @@ pub fn pump(
             mut buffers,
             mut surfaces,
             mut frames,
+            mut sh,
             mut out,
         )?
         if !alive { break }
@@ -416,6 +546,7 @@ pub fn dispatch(
     mut buffers: Vec<Buffer>,
     mut surfaces: Vec<Surface>,
     mut frames: Vec<Frame>,
+    mut sh: Shell,
     mut out: Output,
 ) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let found = object.find(objects, object_id)
@@ -434,12 +565,20 @@ pub fn dispatch(
             mut frames,
             mut pools,
             buffers,
+            mut sh,
             mut out,
         )?,
         .Callback => callback_request(mut objects, object_id, opcode),
         .Shm => shm_request(mut objects, object_id, opcode, body, mut fds, mut pools),
         .ShmPool => pool_request(mut objects, object_id, opcode, body, mut pools, mut buffers),
         .Buffer => buffer_request(mut objects, object_id, opcode, mut pools, mut buffers),
+        .XdgWmBase => wm_base_request(mut objects, fd, object_id, opcode, body, mut sh, mut out),
+        .XdgPositioner => positioner_request(mut objects, object_id, opcode, body, mut sh),
+        .XdgSurface => xdg_surface_request(mut objects, fd, object_id, opcode, body, mut sh, surfaces, mut out)?,
+        .XdgToplevel => toplevel_request(mut objects, fd, object_id, opcode, body, mut sh),
+        .XdgPopup => popup_request(mut objects, object_id, opcode, body, mut sh),
+        .LayerShell => layer_shell_request(mut objects, fd, object_id, opcode, body, mut sh, surfaces),
+        .LayerSurface => layer_surface_request(mut objects, object_id, opcode, body, mut sh),
         _ => true,
     }
 }
@@ -460,6 +599,8 @@ fn display_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opc
         send_global(fd, new_id, GLOBAL_SHM, "wl_shm", 1)?
         send_global(fd, new_id, GLOBAL_SEAT, "wl_seat", 7)?
         send_global(fd, new_id, GLOBAL_OUTPUT, "wl_output", 3)?
+        send_global(fd, new_id, GLOBAL_XDG_SHELL, "xdg_wm_base", 6)?
+        send_global(fd, new_id, GLOBAL_LAYER_SHELL, "zwlr_layer_shell_v1", 4)?
         return true
     }
     true
@@ -480,6 +621,10 @@ fn registry_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, op
         object.Kind.Seat
     } else if name == GLOBAL_OUTPUT {
         object.Kind.Output
+    } else if name == GLOBAL_XDG_SHELL {
+        object.Kind.XdgWmBase
+    } else if name == GLOBAL_LAYER_SHELL {
+        object.Kind.LayerShell
     } else {
         return true
     }
@@ -492,6 +637,54 @@ fn registry_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, op
             send_event(fd, new_id, 0, body_out)?
         }
     }
+    if kind is .Output {
+        send_output_info(fd, new_id)?
+    }
+    if kind is .Seat {
+        send_seat_info(fd, new_id)?
+    }
+    true
+}
+
+/// wl_output events for the single 1280x720 headless output: geometry (0),
+/// mode (1, current|preferred), scale (3) and done (2).
+fn send_output_info(fd: std.os.Fd, output_id: u32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let geometry: Vec<u8> = []
+    wire.put_u32(mut geometry, 0)
+    wire.put_u32(mut geometry, 0)
+    wire.put_u32(mut geometry, 340)
+    wire.put_u32(mut geometry, 190)
+    wire.put_u32(mut geometry, 0)
+    wire.put_string(mut geometry, "HyperBlood")
+    wire.put_string(mut geometry, "native")
+    wire.put_u32(mut geometry, 0)
+    send_event(fd, output_id, 0, geometry)?
+
+    let mode: Vec<u8> = []
+    wire.put_u32(mut mode, 3)
+    wire.put_u32(mut mode, OUTPUT_WIDTH)
+    wire.put_u32(mut mode, OUTPUT_HEIGHT)
+    wire.put_u32(mut mode, 60000)
+    send_event(fd, output_id, 1, mode)?
+
+    let scale: Vec<u8> = []
+    wire.put_u32(mut scale, 1)
+    send_event(fd, output_id, 3, scale)?
+
+    let done: Vec<u8> = []
+    send_event(fd, output_id, 2, done)?
+    true
+}
+
+/// wl_seat events: no input devices are wired yet, so capabilities is 0, then
+/// the seat name.
+fn send_seat_info(fd: std.os.Fd, seat_id: u32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let caps: Vec<u8> = []
+    wire.put_u32(mut caps, 0)
+    send_event(fd, seat_id, 0, caps)?
+    let name: Vec<u8> = []
+    wire.put_string(mut name, "seat0")
+    send_event(fd, seat_id, 1, name)?
     true
 }
 
@@ -564,6 +757,7 @@ fn surface_request(
     mut frames: Vec<Frame>,
     mut pools: Vec<Pool>,
     buffers: Vec<Buffer>,
+    mut sh: Shell,
     mut out: Output,
 ) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     if opcode == OP_SURFACE_DESTROY {
@@ -581,6 +775,7 @@ fn surface_request(
         for f in kept {
             frames.push(f)
         }
+        shell_drop_surface(mut objects, mut sh, object_id)
         object.release(mut objects, object_id)
         return true
     }
@@ -633,6 +828,84 @@ fn surface_request(
     }
     surfaces.push(committed)
 
+    // A layer surface's first commit asks for its configure: remember the
+    // requested anchor, margins and size, choose a rectangle and answer.
+    if find_layer_by_wl_surface(sh.layers, object_id) is .Some(li) {
+        let l = sh.layers[li]
+        if !l.configured {
+            let geo = shell.layer_placement(
+                l.anchor,
+                l.mt,
+                l.mr,
+                l.mb,
+                l.ml,
+                l.width,
+                l.height,
+                out.width,
+                out.height,
+            )
+            let cw: u32 = if geo.w < 0 { 0 } else { geo.w.to_u32() }
+            let ch: u32 = if geo.h < 0 { 0 } else { geo.h.to_u32() }
+            let serial = l.serial + 1
+            let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
+            sh.layers.push(LayerSurface {
+                id: l.id,
+                surface: l.surface,
+                width: l.width,
+                height: l.height,
+                anchor: l.anchor,
+                mt: l.mt,
+                mr: l.mr,
+                mb: l.mb,
+                ml: l.ml,
+                serial: serial,
+                configured: true,
+                x: geo.x,
+                y: geo.y,
+            })
+            let configure: Vec<u8> = []
+            wire.put_u32(mut configure, serial)
+            wire.put_u32(mut configure, cw)
+            wire.put_u32(mut configure, ch)
+            send_event(fd, l.id, 0, configure)?
+        }
+    }
+
+    // A toplevel maps when its surface commits a buffer and unmaps when it
+    // commits a null one. Its rectangle was fixed when it was created.
+    if find_toplevel_surface(sh.toplevels, object_id) is .Some(ti) {
+        let t = sh.toplevels[ti]
+        let now_mapped = committed.buffer != 0
+        if t.mapped != now_mapped {
+            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => return false }
+            sh.toplevels.push(Toplevel {
+                id: t.id,
+                xdg_surface: t.xdg_surface,
+                surface: t.surface,
+                x: t.x,
+                y: t.y,
+                width: t.width,
+                height: t.height,
+                mapped: now_mapped,
+            })
+        }
+    }
+
+    let place_x: i64 = match find_layer_by_wl_surface(sh.layers, object_id) {
+        .Some(li) => sh.layers[li].x,
+        .None => match find_toplevel_surface(sh.toplevels, object_id) {
+            .Some(ti) => sh.toplevels[ti].x,
+            .None => 0,
+        },
+    }
+    let place_y: i64 = match find_layer_by_wl_surface(sh.layers, object_id) {
+        .Some(li) => sh.layers[li].y,
+        .None => match find_toplevel_surface(sh.toplevels, object_id) {
+            .Some(ti) => sh.toplevels[ti].y,
+            .None => 0,
+        },
+    }
+
     if committed.buffer != 0 {
         if find_buffer(buffers, committed.buffer) is .Some(bi) {
             let b = buffers[bi]
@@ -648,8 +921,8 @@ fn surface_request(
                         out.height,
                         src,
                         b.stride.to_u64(),
-                        committed.x,
-                        committed.y,
+                        (place_x + committed.x.to_i64()).to_i32(),
+                        (place_y + committed.y.to_i64()).to_i32(),
                         b.width,
                         b.height,
                     )
@@ -678,6 +951,503 @@ fn surface_request(
 
     out.commits = out.commits + 1
     write_snapshot(mut out)
+    true
+}
+
+fn find_xdg_surface(xs: Vec<XdgSurface>, id: u32) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn find_toplevel(ts: Vec<Toplevel>, id: u32) -> Option<u64> {
+    for i in 0..ts.len() {
+        if ts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn find_toplevel_surface(ts: Vec<Toplevel>, surface: u32) -> Option<u64> {
+    for i in 0..ts.len() {
+        if ts[i].surface == surface { return .Some(i) }
+    }
+    .None
+}
+
+fn find_popup(ps: Vec<XdgPopup>, id: u32) -> Option<u64> {
+    for i in 0..ps.len() {
+        if ps[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn find_positioner(ps: Vec<Positioner>, id: u32) -> Option<u64> {
+    for i in 0..ps.len() {
+        if ps[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn find_layer_surface(ls: Vec<LayerSurface>, id: u32) -> Option<u64> {
+    for i in 0..ls.len() {
+        if ls[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn find_layer_by_wl_surface(ls: Vec<LayerSurface>, surface: u32) -> Option<u64> {
+    for i in 0..ls.len() {
+        if ls[i].surface == surface { return .Some(i) }
+    }
+    .None
+}
+
+/// Drop every sh object attached to a wl_surface that is being destroyed.
+fn shell_drop_surface(mut objects: object.Table, mut sh: Shell, surface_id: u32) {
+    let xs: Vec<XdgSurface> = []
+    for x in sh.xdg_surfaces {
+        if x.surface == surface_id {
+            let _ = object.release(mut objects, x.id)
+            let _ = object.release(mut objects, x.toplevel)
+            let _ = object.release(mut objects, x.popup)
+        } else {
+            xs.push(x)
+        }
+    }
+    sh.xdg_surfaces.clear()
+    for x in xs {
+        sh.xdg_surfaces.push(x)
+    }
+    let ts: Vec<Toplevel> = []
+    for t in sh.toplevels {
+        if t.surface != surface_id {
+            ts.push(t)
+        }
+    }
+    sh.toplevels.clear()
+    for t in ts {
+        sh.toplevels.push(t)
+    }
+    let ps: Vec<XdgPopup> = []
+    for p in sh.popups {
+        if p.surface != surface_id {
+            ps.push(p)
+        } else {
+            let _ = object.release(mut objects, p.id)
+        }
+    }
+    sh.popups.clear()
+    for p in ps {
+        sh.popups.push(p)
+    }
+    let ls: Vec<LayerSurface> = []
+    for l in sh.layers {
+        if l.surface != surface_id {
+            ls.push(l)
+        } else {
+            let _ = object.release(mut objects, l.id)
+        }
+    }
+    sh.layers.clear()
+    for l in ls {
+        sh.layers.push(l)
+    }
+}
+
+fn wm_base_request(
+    mut objects: object.Table,
+    fd: std.os.Fd,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut sh: Shell,
+    mut out: Output,
+) -> bool {
+    if opcode == OP_WM_DESTROY {
+        object.release(mut objects, object_id)
+        return true
+    }
+    if opcode == OP_WM_CREATE_POSITIONER {
+        let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+        if !object.insert(mut objects, new_id, object.Kind.XdgPositioner) { return false }
+        sh.positioners.push(Positioner { id: new_id, width: 0, height: 0 })
+        return true
+    }
+    if opcode == OP_WM_GET_XDG_SURFACE {
+        let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+        let .Some(surface) = wire.read_u32(body, 4) else { return false }
+        let found = object.find(objects, surface)
+        let ok = match found {
+            .Some(k) => if k is .Surface { true } else { false },
+            .None => false,
+        }
+        if !ok { return false }
+        if !object.insert(mut objects, new_id, object.Kind.XdgSurface) { return false }
+        sh.xdg_surfaces.push(XdgSurface {
+            id: new_id,
+            surface: surface,
+            serial: 0,
+            toplevel: 0,
+            popup: 0,
+            gx: 0,
+            gy: 0,
+            gw: 0,
+            gh: 0,
+        })
+        return true
+    }
+    if opcode == OP_WM_PONG {
+        return wire.read_u32(body, 0) is .Some(_)
+    }
+    let _ = fd
+    let _ = out
+    true
+}
+
+fn positioner_request(
+    mut objects: object.Table,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut sh: Shell,
+) -> bool {
+    if opcode == OP_POSITIONER_DESTROY {
+        if find_positioner(sh.positioners, object_id) is .Some(pi) {
+            let _ = sh.positioners.swap_remove(pi) catch { std.NotFound {} => Positioner { id: 0, width: 0, height: 0 } }
+        }
+        object.release(mut objects, object_id)
+        return true
+    }
+    if opcode == OP_POSITIONER_SET_SIZE {
+        let .Some(w) = wire.read_u32(body, 0) else { return false }
+        let .Some(h) = wire.read_u32(body, 4) else { return false }
+        if w.to_i32() <= 0 || h.to_i32() <= 0 { return false }
+        let .Some(pi) = find_positioner(sh.positioners, object_id) else { return false }
+        let p = sh.positioners.swap_remove(pi) catch { std.NotFound {} => return false }
+        sh.positioners.push(Positioner { id: p.id, width: w.to_i32(), height: h.to_i32() })
+        return true
+    }
+    true
+}
+
+fn xdg_surface_request(
+    mut objects: object.Table,
+    fd: std.os.Fd,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut sh: Shell,
+    surfaces: Vec<Surface>,
+    mut out: Output,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if opcode == OP_XDG_SURFACE_DESTROY {
+        if find_xdg_surface(sh.xdg_surfaces, object_id) is .Some(xi) {
+            let x = sh.xdg_surfaces.swap_remove(xi) catch { std.NotFound {} => return false }
+            if x.toplevel != 0 {
+                let _ = object.release(mut objects, x.toplevel)
+                if find_toplevel(sh.toplevels, x.toplevel) is .Some(ti) {
+                    let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => return false }
+                }
+            }
+            if x.popup != 0 {
+                let _ = object.release(mut objects, x.popup)
+                if find_popup(sh.popups, x.popup) is .Some(pi) {
+                    let _ = sh.popups.swap_remove(pi) catch { std.NotFound {} => return false }
+                }
+            }
+        }
+        object.release(mut objects, object_id)
+        return true
+    }
+    if opcode == OP_XDG_SURFACE_GET_TOPLEVEL {
+        let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+        let .Some(xi) = find_xdg_surface(sh.xdg_surfaces, object_id) else { return false }
+        let x = sh.xdg_surfaces[xi]
+        if x.toplevel != 0 { return false }
+        if !object.insert(mut objects, new_id, object.Kind.XdgToplevel) { return false }
+        // Same-column tiling: the new toplevel takes the next column among
+        // the toplevels this client created so far.
+        let index = sh.toplevels.len()
+        let count = index + 1
+        let geo = shell.column(index, count, out.width, out.height)
+        sh.toplevels.push(Toplevel {
+            id: new_id,
+            xdg_surface: object_id,
+            surface: x.surface,
+            x: geo.x,
+            y: geo.y,
+            width: geo.w.to_u32(),
+            height: geo.h.to_u32(),
+            mapped: false,
+        })
+        let serial = x.serial + 1
+        let _ = sh.xdg_surfaces.swap_remove(xi) catch { std.NotFound {} => return false }
+        sh.xdg_surfaces.push(XdgSurface {
+            id: x.id,
+            surface: x.surface,
+            serial: serial,
+            toplevel: new_id,
+            popup: x.popup,
+            gx: x.gx,
+            gy: x.gy,
+            gw: x.gw,
+            gh: x.gh,
+        })
+
+        // xdg_toplevel.configure(width, height, states[tiled_*])
+        let configure: Vec<u8> = []
+        wire.put_u32(mut configure, geo.w.to_u32())
+        wire.put_u32(mut configure, geo.h.to_u32())
+        wire.put_u32(mut configure, 4)
+        for st in [5u32, 6, 7, 8] {
+            wire.put_u32(mut configure, st)
+        }
+        send_event(fd, new_id, 0, configure)?
+
+        // xdg_surface.configure(serial)
+        let done: Vec<u8> = []
+        wire.put_u32(mut done, serial)
+        send_event(fd, object_id, 0, done)?
+        return true
+    }
+    if opcode == OP_XDG_SURFACE_GET_POPUP {
+        let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+        let .Some(parent) = wire.read_u32(body, 4) else { return false }
+        let .Some(positioner) = wire.read_u32(body, 8) else { return false }
+        let .Some(xi) = find_xdg_surface(sh.xdg_surfaces, object_id) else { return false }
+        let x = sh.xdg_surfaces[xi]
+        if x.popup != 0 { return false }
+        let .Some(pxi) = find_xdg_surface(sh.xdg_surfaces, parent) else { return false }
+        let parent_surface = sh.xdg_surfaces[pxi].surface
+        let (pw, ph) = match find_positioner(sh.positioners, positioner) {
+            .Some(pi) => {
+                let p = sh.positioners[pi]
+                (if p.width > 0 { p.width.to_u32() } else { 1 }, if p.height > 0 { p.height.to_u32() } else { 1 })
+            },
+            .None => return false,
+        }
+        if !object.insert(mut objects, new_id, object.Kind.XdgPopup) { return false }
+        sh.popups.push(XdgPopup {
+            id: new_id,
+            xdg_surface: object_id,
+            surface: x.surface,
+            parent_surface: parent_surface,
+            width: pw,
+            height: ph,
+            configured: true,
+        })
+        let serial = x.serial + 1
+        let _ = sh.xdg_surfaces.swap_remove(xi) catch { std.NotFound {} => return false }
+        sh.xdg_surfaces.push(XdgSurface {
+            id: x.id,
+            surface: x.surface,
+            serial: serial,
+            toplevel: x.toplevel,
+            popup: new_id,
+            gx: x.gx,
+            gy: x.gy,
+            gw: x.gw,
+            gh: x.gh,
+        })
+        // xdg_popup.configure(0, 0, width, height) then xdg_surface.configure.
+        let configure: Vec<u8> = []
+        wire.put_u32(mut configure, 0)
+        wire.put_u32(mut configure, 0)
+        wire.put_u32(mut configure, pw)
+        wire.put_u32(mut configure, ph)
+        send_event(fd, new_id, 0, configure)?
+        let done: Vec<u8> = []
+        wire.put_u32(mut done, serial)
+        send_event(fd, object_id, 0, done)?
+        let _ = surfaces
+        return true
+    }
+    if opcode == OP_XDG_SURFACE_SET_WINDOW_GEOMETRY {
+        let .Some(gx) = wire.read_u32(body, 0) else { return false }
+        let .Some(gy) = wire.read_u32(body, 4) else { return false }
+        let .Some(gw) = wire.read_u32(body, 8) else { return false }
+        let .Some(gh) = wire.read_u32(body, 12) else { return false }
+        let .Some(xi) = find_xdg_surface(sh.xdg_surfaces, object_id) else { return false }
+        let x = sh.xdg_surfaces.swap_remove(xi) catch { std.NotFound {} => return false }
+        sh.xdg_surfaces.push(XdgSurface {
+            id: x.id,
+            surface: x.surface,
+            serial: x.serial,
+            toplevel: x.toplevel,
+            popup: x.popup,
+            gx: gx.to_i32(),
+            gy: gy.to_i32(),
+            gw: gw.to_i32(),
+            gh: gh.to_i32(),
+        })
+        return true
+    }
+    if opcode == OP_XDG_SURFACE_ACK_CONFIGURE {
+        let .Some(serial) = wire.read_u32(body, 0) else { return false }
+        if serial == 0 { return false }
+        let .Some(xi) = find_xdg_surface(sh.xdg_surfaces, object_id) else { return false }
+        if sh.xdg_surfaces[xi].serial != serial { return false }
+        return true
+    }
+    true
+}
+
+fn toplevel_request(
+    mut objects: object.Table,
+    fd: std.os.Fd,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut sh: Shell,
+) -> bool {
+    let _ = fd
+    let _ = body
+    if opcode == OP_TOPLEVEL_DESTROY {
+        if find_toplevel(sh.toplevels, object_id) is .Some(ti) {
+            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false } }
+        }
+        object.release(mut objects, object_id)
+        return true
+    }
+    // set_parent, set_title, set_app_id, show_window_menu, move, resize,
+    // size hints, maximize/fullscreen/minimize: accepted, no policy acts on
+    // them yet (no input backend and no window manager rules).
+    true
+}
+
+fn popup_request(
+    mut objects: object.Table,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut sh: Shell,
+) -> bool {
+    let _ = body
+    if opcode == 0 {
+        if find_popup(sh.popups, object_id) is .Some(pi) {
+            let _ = sh.popups.swap_remove(pi) catch { std.NotFound {} => XdgPopup { id: 0, xdg_surface: 0, surface: 0, parent_surface: 0, width: 0, height: 0, configured: false } }
+        }
+        object.release(mut objects, object_id)
+    }
+    true
+}
+
+fn layer_shell_request(
+    mut objects: object.Table,
+    fd: std.os.Fd,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut sh: Shell,
+    surfaces: Vec<Surface>,
+) -> bool {
+    let _ = fd
+    let _ = surfaces
+    if opcode == OP_LAYER_SHELL_DESTROY {
+        object.release(mut objects, object_id)
+        return true
+    }
+    if opcode != OP_LAYER_SHELL_GET { return true }
+    let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+    let .Some(surface) = wire.read_u32(body, 4) else { return false }
+    let .Some(output) = wire.read_u32(body, 8) else { return false }
+    let .Some(layer) = wire.read_u32(body, 12) else { return false }
+    let .Some(nlen) = wire.read_u32(body, 16) else { return false }
+    let _ = nlen
+    let found = object.find(objects, surface)
+    let ok = match found {
+        .Some(k) => if k is .Surface { true } else { false },
+        .None => false,
+    }
+    if !ok { return false }
+    if layer > 3 { return false }
+    if !object.insert(mut objects, new_id, object.Kind.LayerSurface) { return false }
+    let _ = output
+    sh.layers.push(LayerSurface {
+        id: new_id,
+        surface: surface,
+        width: 0,
+        height: 0,
+        anchor: 0,
+        mt: 0,
+        mr: 0,
+        mb: 0,
+        ml: 0,
+        serial: 0,
+        configured: false,
+        x: 0,
+        y: 0,
+    })
+    true
+}
+
+fn layer_surface_request(
+    mut objects: object.Table,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut sh: Shell,
+) -> bool {
+    if opcode == OP_LAYER_SURFACE_DESTROY {
+        if find_layer_by_wl_surface(sh.layers, object_id) is .Some(li) {
+            let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
+        }
+        object.release(mut objects, object_id)
+        return true
+    }
+    if opcode == OP_LAYER_SURFACE_ACK_CONFIGURE {
+        return wire.read_u32(body, 0) is .Some(_)
+    }
+    if opcode == OP_LAYER_SURFACE_SET_KEYBOARD || opcode == OP_LAYER_SURFACE_GET_POPUP || opcode == 9 {
+        return true
+    }
+    let .Some(li) = find_layer_surface(sh.layers, object_id) else { return false }
+    let l = sh.layers[li]
+    if opcode == OP_LAYER_SURFACE_SET_SIZE {
+        let .Some(w) = wire.read_u32(body, 0) else { return false }
+        let .Some(h) = wire.read_u32(body, 4) else { return false }
+        let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
+        sh.layers.push(LayerSurface {
+            id: l.id, surface: l.surface, width: w, height: h, anchor: l.anchor,
+            mt: l.mt, mr: l.mr, mb: l.mb, ml: l.ml, serial: l.serial,
+            configured: l.configured, x: l.x, y: l.y,
+        })
+        return true
+    }
+    if opcode == OP_LAYER_SURFACE_SET_ANCHOR {
+        let .Some(anchor) = wire.read_u32(body, 0) else { return false }
+        if anchor > 15 { return false }
+        let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
+        sh.layers.push(LayerSurface {
+            id: l.id, surface: l.surface, width: l.width, height: l.height,
+            anchor: anchor, mt: l.mt, mr: l.mr, mb: l.mb, ml: l.ml,
+            serial: l.serial, configured: l.configured, x: l.x, y: l.y,
+        })
+        return true
+    }
+    if opcode == OP_LAYER_SURFACE_SET_EXCLUSIVE_ZONE {
+        // Exclusive zones are recorded as accepted but do not yet reserve
+        // space from toplevel tiling.
+        return wire.read_u32(body, 0) is .Some(_)
+    }
+    if opcode == OP_LAYER_SURFACE_SET_MARGIN {
+        let .Some(a) = wire.read_u32(body, 0) else { return false }
+        let .Some(b) = wire.read_u32(body, 4) else { return false }
+        let .Some(c) = wire.read_u32(body, 8) else { return false }
+        let .Some(d) = wire.read_u32(body, 12) else { return false }
+        let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
+        sh.layers.push(LayerSurface {
+            id: l.id, surface: l.surface, width: l.width, height: l.height,
+            anchor: l.anchor, mt: a.to_i32(), mr: b.to_i32(), mb: c.to_i32(),
+            ml: d.to_i32(), serial: l.serial, configured: l.configured, x: l.x, y: l.y,
+        })
+        return true
+    }
+    if opcode == OP_LAYER_SURFACE_SET_LAYER {
+        let .Some(layer) = wire.read_u32(body, 0) else { return false }
+        return layer <= 3
+    }
     true
 }
 

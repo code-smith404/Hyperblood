@@ -1,0 +1,152 @@
+// Window and layer placement policy.
+//
+// Pure geometry, kept out of the protocol server so it can be tested without
+// sockets: where a mapped xdg_toplevel sits in the output (an equal column of
+// the tiling row) and where an anchored layer surface goes given its anchor
+// bits, margins and requested size. The compositor still decides the policy;
+// these functions only turn that decision into a rectangle.
+
+namespace shell
+
+pub const ANCHOR_TOP: u32 = 1
+pub const ANCHOR_BOTTOM: u32 = 2
+pub const ANCHOR_LEFT: u32 = 4
+pub const ANCHOR_RIGHT: u32 = 8
+
+@derive(Copy)
+pub struct Geo {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+/// The rectangle of the `index`-th column when `count` toplevels share the
+/// output width. Column widths are equal; the last column takes the rounding
+/// remainder so the row always ends exactly at `out_w`.
+pub fn column(index: u64, count: u64, out_w: u32, out_h: u32) -> Geo {
+    if count == 0 { return Geo { x: 0, y: 0, w: out_w.to_i64(), h: out_h.to_i64() } }
+    let total = out_w.to_i64()
+    let n = count.to_i64()
+    let base = total / n
+    let at = if index.to_i64() >= n { n - 1 } else { index.to_i64() }
+    let x = at * base
+    let w = if at == n - 1 { total - x } else { base }
+    Geo { x: x, y: 0, w: w, h: out_h.to_i64() }
+}
+
+/// Placement of a layer surface. Anchoring follows wlr-layer-shell: an edge
+/// anchored on both sides stretches the surface across the space between its
+/// margins (a zero size along that axis means fill); an edge anchored on one
+/// side pins the surface to that margin; neither centers it. A size of zero
+/// along a centered axis leaves it at zero.
+pub fn layer_placement(
+    anchor: u32,
+    margin_top: i32,
+    margin_right: i32,
+    margin_bottom: i32,
+    margin_left: i32,
+    size_w: u32,
+    size_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Geo {
+    let ow = out_w.to_i64()
+    let oh = out_h.to_i64()
+    let top = anchor & ANCHOR_TOP != 0
+    let bottom = anchor & ANCHOR_BOTTOM != 0
+    let left = anchor & ANCHOR_LEFT != 0
+    let right = anchor & ANCHOR_RIGHT != 0
+    let mt = margin_top.to_i64()
+    let mr = margin_right.to_i64()
+    let mb = margin_bottom.to_i64()
+    let ml = margin_left.to_i64()
+    let sw = size_w.to_i64()
+    let sh = size_h.to_i64()
+
+    let x: i64 = if left && right {
+        ml
+    } else if left {
+        ml
+    } else if right {
+        ow - mr - sw
+    } else {
+        (ow - sw) / 2
+    }
+    let w: i64 = if left && right {
+        let fill = ow - ml - mr
+        if fill < 0 { 0 } else { fill }
+    } else if sw > 0 {
+        sw
+    } else {
+        0
+    }
+
+    let y: i64 = if top && bottom {
+        mt
+    } else if top {
+        mt
+    } else if bottom {
+        oh - mb - sh
+    } else {
+        (oh - sh) / 2
+    }
+    let h: i64 = if top && bottom {
+        let fill = oh - mt - mb
+        if fill < 0 { 0 } else { fill }
+    } else if sh > 0 {
+        sh
+    } else {
+        0
+    }
+
+    Geo { x: x, y: y, w: w, h: h }
+}
+
+test "toplevels split the output into equal columns" {
+    let one = column(0, 1, 1280, 720)
+    assert one.x == 0 && one.w == 1280 && one.h == 720
+    let a = column(0, 3, 1280, 720)
+    assert a.x == 0 && a.w == 426
+    let b = column(1, 3, 1280, 720)
+    assert b.x == 426 && b.w == 426
+    // The last column takes the remainder: 1280 - 852 = 428.
+    let c = column(2, 3, 1280, 720)
+    assert c.x == 852 && c.w == 428
+    // An out-of-range index clamps to the last column.
+    let d = column(9, 3, 1280, 720)
+    assert d.x == 852 && d.w == 428
+    // No toplevels leaves the whole output to the backdrop.
+    let none = column(0, 0, 1280, 720)
+    assert none.w == 1280
+}
+
+test "a top bar spans the output width" {
+    let g = layer_placement(
+        ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT,
+        0, 0, 0, 0, 0, 32, 1280, 720,
+    )
+    assert g.x == 0 && g.y == 0 && g.w == 1280 && g.h == 32
+}
+
+test "a layer with margins and one anchor is pinned to that edge" {
+    // Top-right panel: 200x40 with 10px margins.
+    let g = layer_placement(ANCHOR_TOP | ANCHOR_RIGHT, 10, 10, 0, 0, 200, 40, 1280, 720)
+    assert g.x == 1070 && g.y == 10 && g.w == 200 && g.h == 40
+    // Bottom-left panel.
+    let l = layer_placement(ANCHOR_BOTTOM | ANCHOR_LEFT, 0, 0, 5, 7, 100, 30, 1280, 720)
+    assert l.x == 7 && l.y == 685 && l.w == 100 && l.h == 30
+}
+
+test "both vertical anchors fill between the margins" {
+    let g = layer_placement(
+        ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT,
+        0, 0, 30, 0, 40, 0, 1280, 720,
+    )
+    assert g.x == 0 && g.y == 0 && g.w == 40 && g.h == 690
+}
+
+test "an unanchored layer is centered" {
+    let g = layer_placement(0, 0, 0, 0, 0, 400, 200, 1280, 720)
+    assert g.x == 440 && g.y == 260 && g.w == 400 && g.h == 200
+}

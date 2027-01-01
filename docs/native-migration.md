@@ -13,10 +13,10 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 29 tests in `native/` |
+| 3. Wire codec + object table | done, 34 tests in `native/` |
 | 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
-| 5. Core protocols | `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done` done; `xdg_shell`, `layer_shell` pending |
-| 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | software output + frame callbacks done headlessly; DRM/KMS, GBM/EGL and hardware damage pending (no DRM node here) |
+| 5. Core protocols | done: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done`, `wl_output` info, `wl_seat` capabilities/name, `xdg_wm_base` + `xdg_surface`/`xdg_toplevel`/`xdg_popup`/`xdg_positioner`, `zwlr_layer_shell_v1` + `zwlr_layer_surface_v1` |
+| 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; DRM/KMS, GBM/EGL and hardware damage blocked (no DRM node here) |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | pending |
 | 8. Desktop components: bar, launcher, notifications, screenshots | pending |
 | 9. Remove wlroots, Lua and `bridge.c` | pending, gated on 4-7 |
@@ -152,13 +152,31 @@ Implemented so far:
   `wl_registry.bind`, `wl_compositor.create_surface`,
   `wl_surface.attach`/`damage`/`frame`/`commit`/`destroy`, `wl_callback.destroy`,
   `wl_display.sync`, `wl_shm.create_pool` (pops the passed descriptor and maps it
-  read-only), `wl_shm_pool.create_buffer`/`resize`/`destroy` and
-  `wl_buffer.destroy`. It advertises `wl_compositor` 4, `wl_shm` 1, `wl_seat` 7
-  and `wl_output` 3, sends `wl_shm.format` (ARGB8888, XRGB8888) on bind,
+  read-only), `wl_shm_pool.create_buffer`/`resize`/`destroy`,
+  `wl_buffer.destroy`, `wl_output` geometry/mode/scale/done on bind, `wl_seat`
+  capabilities (0 until phase 7) and name on bind, `xdg_wm_base` (destroy,
+  create_positioner, get_xdg_surface, pong), `xdg_surface` (destroy,
+  get_toplevel, get_popup, set_window_geometry, ack_configure), `xdg_toplevel`
+  (destroy; parent/title/app-id/move/resize/size-hints/maximize/fullscreen/
+  minimize accepted without policy), `xdg_popup` (destroy, grab, reposition),
+  `zwlr_layer_shell_v1` (get_layer_surface, destroy) and
+  `zwlr_layer_surface_v1` (size, anchor, exclusive zone, margins, keyboard
+  interactivity, popup, ack_configure, destroy, layer). It advertises
+  `wl_compositor` 4, `wl_shm` 1, `wl_seat` 7, `wl_output` 3, `xdg_wm_base` 6 and
+  `zwlr_layer_shell_v1` 4, sends `wl_shm.format` (ARGB8888, XRGB8888) on bind,
   validates buffer bounds, format and pool lifetime, and drops a client that
   names a destroyed object or sends a malformed request. Pools keep their mapping
   alive while buffers created from them exist, even after the pool object is
   destroyed.
+- `native/shell.blood`: placement policy as pure geometry. Toplevels split the
+  output into equal columns (the last column takes the rounding remainder); a
+  created toplevel is configured with its column size and tiled states
+  (tiled_left/right/top/bottom). Layer surfaces follow wlr-layer-shell anchoring:
+  anchors on both sides fill between margins, one side pins to that edge,
+  neither centers, and top/left/right/top+left/right combinations are honoured.
+  Not yet done: exclusive zones do not reserve space from toplevels, toplevels
+  are not re-configured when a new window appears, and there are no floating,
+  focus or popup placement rules.
 - `native/render.blood`: the software compositing path, pure functions over byte
   buffers: clear a 1280x720 RGB canvas to the backdrop (#0a0a0d), blit an
   ARGB8888/XRGB8888 shm buffer at an integer offset with edge clipping, and
@@ -173,8 +191,9 @@ or evdev input yet (see the blockers below). A client can walk the registry,
 create a surface, attach a shm buffer, commit and see its pixels in the
 snapshot, but nothing is presented on real hardware.
 
-Tests: 29 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
-over a socket pair and the software renderer's blit/clip/PPM rules), plus
+Tests: 34 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
+over a socket pair, the software renderer's blit/clip/PPM rules and the column
+and layer placement geometry), plus
 `native/test/protocol_smoke.py`, a client written against the wire protocol
 itself. It connects, walks the registry, binds `wl_compositor`, creates and
 commits a surface, round-trips a sync, destroys the surface, passes a
@@ -184,6 +203,11 @@ fd-less pool, oversized buffer) drop only the offending client, and commits a
 2x2 coloured buffer with a frame callback: it requires `wl_shm.format` events on
 bind, `wl_buffer.release`, `wl_callback.done`, the exact composited pixels in
 the PPM snapshot (including a clipped attach), and the backdrop everywhere else.
+A shell client checks `wl_output` geometry/mode/scale/done, `wl_seat`
+capabilities/name, the full xdg_surface configure/ack_configure handshake for
+two toplevels (1280x720 then 640x720 in the second column), title/app-id and
+toplevel pixels in their columns, and a top-anchored 1280x32 layer-shell bar
+with its configure/ack, release and pixels.
 
 ## Blockers and exceptions
 
@@ -203,7 +227,7 @@ the PPM snapshot (including a clipped attach), and the backdrop everywhere else.
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-sh test/run.sh   # check, 29 unit tests, lint, build, then the socket client
+sh test/run.sh   # check, 34 unit tests, lint, build, then the socket client
 ```
 
 The legacy compositor keeps its own recipe in `AGENTS.md`.

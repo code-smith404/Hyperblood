@@ -38,7 +38,7 @@ the runtime libraries does not have; `blood build` then stops in `bridge.c`. The
 native core below has no such dependency.
 
 ```sh
-sh native/test/run.sh   # check, 29 unit tests, lint, build, socket client
+sh native/test/run.sh   # check, 34 unit tests, lint, build, socket client
 ```
 
 `native/test/protocol_smoke.py` is the interesting one: it is a Wayland client
@@ -115,8 +115,13 @@ argued from wlroots 0.15 source rather than exercised).
   `test/protocol_smoke.py` (raw-wire client: registry, surface, sync, fd passing,
   shm, two concurrent clients, protocol-error drops, a 2x2 coloured shm commit
   checked pixel-for-pixel in the PPM snapshot including a clipped attach).
-- Not started: DRM/KMS+GBM/EGL backend, evdev input, xdg/layer shell, desktop
-  components, removal, benchmarks. Details and blockers: `docs/native-migration.md`.
+- xdg_shell (wm_base/positioner/surface/toplevel/popup) and zwlr_layer_shell_v1
+  are implemented with configure/ack_configure, tiled column placement and
+  anchored layer placement; wl_output/wl_seat info sent on bind.
+- Not started / blocked: DRM/KMS+GBM/EGL backend (no DRM node here), evdev input
+  (no /dev/input), desktop components, wlroots/Lua/bridge.c removal (wlroots
+  headers absent, so the legacy build cannot be verified here), benchmarks.
+  Details: `docs/native-migration.md`.
 
 ## Next candidates
 
