@@ -472,23 +472,35 @@ def run_shell(path, snapshot, failures):
         except (OSError, ValueError) as err:
             failures.append(f"shell: cannot read snapshot after toplevel: {err}")
 
-        # Second toplevel: column 1 of 2, 640 wide at x=640.
+        # Read xdg_toplevel.configure + xdg_surface.configure for one window,
+        # check the requested size and ack the serial on its surface.
+        def read_configure(toplevel_id, xdg_id, want, label):
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (toplevel_id, 0):
+                failures.append(f"shell: {label}: expected toplevel configure on {toplevel_id}, got {obj}.{opcode}")
+                return False
+            w, h, n = struct.unpack_from("<III", body, 0)
+            states = struct.unpack_from(f"<{n}I", body, 12)
+            if (w, h) != want or states != (5, 6, 7, 8):
+                failures.append(f"shell: {label}: configure {(w, h, states)} != {want}")
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (xdg_id, 0):
+                failures.append(f"shell: {label}: expected xdg_surface configure on {xdg_id}, got {obj}.{opcode}")
+                return False
+            serial = struct.unpack_from("<I", body, 0)[0]
+            sock.sendall(pack_msg(xdg_id, 4, struct.pack("<I", serial)))
+            return True
+
+        # Second toplevel: column 1 of 2, 640 wide at x=640. The first window
+        # is re-configured to column 0 of 2 right after it, so four events
+        # arrive: 52 configure, 51 configure, 42 configure, 41 configure.
         sock.sendall(pack_msg(3, 0, struct.pack("<I", 50)))
         sock.sendall(pack_msg(22, 2, struct.pack("<II", 51, 50)))
         sock.sendall(pack_msg(51, 1, struct.pack("<I", 52)))
-        obj, opcode, body = read_msg(sock)
-        if (obj, opcode) != (52, 0):
-            failures.append(f"shell: expected toplevel configure on 52, got {obj}.{opcode}")
+        if not read_configure(52, 51, (640, 720), "second toplevel"):
             return
-        w, h, n = struct.unpack_from("<III", body, 0)
-        if (w, h) != (640, 720):
-            failures.append(f"shell: second toplevel configure {(w, h)} != (640, 720)")
-        obj, opcode, body = read_msg(sock)
-        if (obj, opcode) != (51, 0):
-            failures.append(f"shell: expected xdg_surface configure on 51, got {obj}.{opcode}")
+        if not read_configure(42, 41, (640, 720), "first toplevel re-tiled"):
             return
-        serial = struct.unpack_from("<I", body, 0)[0]
-        sock.sendall(pack_msg(51, 4, struct.pack("<I", serial)))
         sock.sendall(pack_msg(50, 1, struct.pack("<Iii", 29, 0, 0)))
         sock.sendall(pack_msg(50, 6))
         obj, opcode, _ = read_msg(sock)
@@ -501,6 +513,9 @@ def run_shell(path, snapshot, failures):
             got = pixel_at(pixels, width, 641, 1)
             if got != (0x00, 0x00, 0xFF):
                 failures.append(f"shell: second column pixel (641,1) is {got}, expected blue")
+            got = pixel_at(pixels, width, 3, 3)
+            if got != (0x11, 0x22, 0x33):
+                failures.append(f"shell: first column pixel (3,3) is {got}, expected (17, 34, 51)")
             got = pixel_at(pixels, width, 700, 100)
             if got != (10, 10, 13):
                 failures.append(f"shell: pixel (700,100) is {got}, expected backdrop")
@@ -541,6 +556,41 @@ def run_shell(path, snapshot, failures):
                 failures.append(f"shell: layer area (1279,31) is {got}, expected backdrop")
         except (OSError, ValueError) as err:
             failures.append(f"shell: cannot read snapshot after layer: {err}")
+
+        # A top layer that reserves 48 px pushes both toplevels below it:
+        # 1280 - 0 = 1280 wide, 720 - 48 = 672 high, columns 640 each.
+        sock.sendall(pack_msg(61, 2, struct.pack("<i", 48)))
+        if not read_configure(42, 41, (640, 672), "first toplevel under exclusive zone"):
+            return
+        if not read_configure(52, 51, (640, 672), "second toplevel under exclusive zone"):
+            return
+        # Commit fresh content on the second window: it now lands at (640, 48).
+        sock.sendall(pack_msg(50, 1, struct.pack("<Iii", 29, 0, 0)))
+        sock.sendall(pack_msg(50, 6))
+        obj, opcode, _ = read_msg(sock)
+        if (obj, opcode) != (29, 0):
+            failures.append(f"shell: re-commit release {obj}.{opcode} != 29.0")
+        sync(sock, 55, failures, "shell after exclusive zone")
+
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+            got = pixel_at(pixels, width, 641, 49)
+            if got != (0x00, 0x00, 0xFF):
+                failures.append(f"shell: toplevel pixel below exclusive zone (641,49) is {got}, expected blue")
+            got = pixel_at(pixels, width, 1, 1)
+            if got != (0x00, 0xFF, 0x00):
+                failures.append(f"shell: bar pixel (1,1) is {got}, expected green")
+        except (OSError, ValueError) as err:
+            failures.append(f"shell: cannot read snapshot after exclusive zone: {err}")
+
+        # Destroying the bar releases the reservation: both windows are
+        # configured back to the full 720 height.
+        sock.sendall(pack_msg(61, 7))
+        if not read_configure(42, 41, (640, 720), "first toplevel after layer destroy"):
+            return
+        if not read_configure(52, 51, (640, 720), "second toplevel after layer destroy"):
+            return
+        sync(sock, 56, failures, "shell after layer destroy")
     finally:
         sock.close()
 
@@ -930,6 +980,7 @@ def main():
         return 1
     print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients,"
           " shm render + snapshot, xdg_shell toplevels, layer_shell bar,"
+          " exclusive zones + toplevel re-tiling,"
           " desktop bar/launcher/notifications, screenshot region,"
           " scripted input replay")
     return 0

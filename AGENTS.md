@@ -39,7 +39,7 @@ them `blood build` stops in `bridge.c`. The native core below has no such
 dependency.
 
 ```sh
-sh native/test/run.sh   # check, 56 unit tests, lint, build, socket client
+sh native/test/run.sh   # check, 59 unit tests, lint, build, socket client
 ```
 
 `native/test/protocol_smoke.py` is the interesting one: it is a Wayland client
@@ -116,7 +116,7 @@ argued from wlroots 0.15 source rather than exercised).
   state as pure logic, module-private until the device loop wires it)
   + `font.blood` (5x7 bitmap font) + `desktop.blood` (bar, launcher,
   notifications, screenshot crop), all unit-tested headlessly.
-- `sh native/test/run.sh` runs check, 50 unit tests, lint (0 findings), build, and
+- `sh native/test/run.sh` runs check, 59 unit tests, lint (0 findings), build, and
   `test/protocol_smoke.py` (raw-wire client: registry, surface, sync, fd passing,
   shm, two concurrent clients, protocol-error drops, a 2x2 coloured shm commit
   checked pixel-for-pixel in the PPM snapshot including a clipped attach, two

@@ -13,7 +13,7 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 56 tests in `native/` |
+| 3. Wire codec + object table | done, 59 tests in `native/` |
 | 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
 | 5. Core protocols | done: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done`, `wl_output` info, `wl_seat` capabilities/name, `xdg_wm_base` + `xdg_surface`/`xdg_toplevel`/`xdg_popup`/`xdg_positioner`, `zwlr_layer_shell_v1` + `zwlr_layer_surface_v1` |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; DRM/KMS, GBM/EGL and hardware damage blocked (no DRM node here) |
@@ -172,16 +172,22 @@ Implemented so far:
   validates buffer bounds, format and pool lifetime, and drops a client that
   names a destroyed object or sends a malformed request. Pools keep their mapping
   alive while buffers created from them exist, even after the pool object is
-  destroyed.
-- `native/shell.blood`: placement policy as pure geometry. Toplevels split the
-  output into equal columns (the last column takes the rounding remainder); a
-  created toplevel is configured with its column size and tiled states
-  (tiled_left/right/top/bottom). Layer surfaces follow wlr-layer-shell anchoring:
-  anchors on both sides fill between margins, one side pins to that edge,
-  neither centers, and top/left/right/top+left/right combinations are honoured.
-  Not yet done: exclusive zones do not reserve space from toplevels, toplevels
-  are not re-configured when a new window appears, and there are no floating,
-  focus or popup placement rules.
+  destroyed. Toplevels are re-tiled and re-configured (`xdg_toplevel.configure` +
+  `xdg_surface.configure` with a new serial) when another toplevel is created or
+  destroyed, and when a mapped layer surface changes its exclusive zone or is
+  destroyed; the built-in bar counts as a 32-pixel top reservation.
+- `native/shell.blood`: placement policy as pure geometry. Toplevels tile the
+  usable area in equal columns (the last column takes the rounding remainder);
+  each toplevel is configured with its column size and tiled states
+  (tiled_left/right/top/bottom) and re-configured whenever the window set
+  changes, a layer reserves or releases space, or the bar appears. Mapped layer
+  surfaces with a positive exclusive zone reserve that many pixels along the
+  anchored edge (top, else bottom, else left, else right); reservations merge to
+  the largest per edge and the usable area clamps at zero. Layer surfaces follow
+  wlr-layer-shell anchoring: anchors on both sides fill between margins, one side
+  pins to that edge, neither centers, and top/left/right/top+left/right
+  combinations are honoured. Not yet done: there are no floating, focus or popup
+  placement rules, and tiling is per client (not yet global across clients).
 - `native/render.blood`: the software compositing path, pure functions over byte
   buffers: clear a 1280x720 RGB canvas to the backdrop (#0a0a0d), blit an
   ARGB8888/XRGB8888 shm buffer at an integer offset with edge clipping, and
@@ -243,9 +249,9 @@ lint findings, and confirming `ldd hyprblood` has no `liblua` entry. wlroots,
 `libwayland-server` and `bridge.c` are still linked; the rest of phase 9 stays
 gated on phases 6-7.
 
-Tests: 50 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
-over a socket pair, the software renderer's blit/clip/PPM rules, the column and
-layer placement geometry, evdev record decoding, key/modifier state, button
+Tests: 59 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
+over a socket pair, the software renderer's blit/clip/PPM rules, the exclusive
+zone/tiling/column and layer placement geometry, evdev record decoding, key/modifier state, button
 mapping and pointer motion, font glyph rows and text fitting, and the bar,
 launcher, notification and screenshot-crop pixels), plus
 `native/test/protocol_smoke.py`, a client written against the wire protocol
@@ -322,7 +328,7 @@ target once real outputs and damage tracking exist.
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-sh test/run.sh          # check, 50 unit tests, lint, build, then the socket client
+sh test/run.sh          # check, 59 unit tests, lint, build, then the socket client
 python3 test/benchmark.py   # headless memory, idle CPU and commit throughput
 ```
 

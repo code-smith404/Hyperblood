@@ -21,20 +21,6 @@ pub struct Geo {
     h: i64,
 }
 
-/// The rectangle of the `index`-th column when `count` toplevels share the
-/// output width. Column widths are equal; the last column takes the rounding
-/// remainder so the row always ends exactly at `out_w`.
-pub fn column(index: u64, count: u64, out_w: u32, out_h: u32) -> Geo {
-    if count == 0 { return Geo { x: 0, y: 0, w: out_w.to_i64(), h: out_h.to_i64() } }
-    let total = out_w.to_i64()
-    let n = count.to_i64()
-    let base = total / n
-    let at = if index.to_i64() >= n { n - 1 } else { index.to_i64() }
-    let x = at * base
-    let w = if at == n - 1 { total - x } else { base }
-    Geo { x: x, y: 0, w: w, h: out_h.to_i64() }
-}
-
 /// Placement of a layer surface. Anchoring follows wlr-layer-shell: an edge
 /// anchored on both sides stretches the surface across the space between its
 /// margins (a zero size along that axis means fill); an edge anchored on one
@@ -103,22 +89,70 @@ pub fn layer_placement(
     Geo { x: x, y: y, w: w, h: h }
 }
 
-test "toplevels split the output into equal columns" {
-    let one = column(0, 1, 1280, 720)
-    assert one.x == 0 && one.w == 1280 && one.h == 720
-    let a = column(0, 3, 1280, 720)
-    assert a.x == 0 && a.w == 426
-    let b = column(1, 3, 1280, 720)
-    assert b.x == 426 && b.w == 426
-    // The last column takes the remainder: 1280 - 852 = 428.
-    let c = column(2, 3, 1280, 720)
-    assert c.x == 852 && c.w == 428
-    // An out-of-range index clamps to the last column.
-    let d = column(9, 3, 1280, 720)
-    assert d.x == 852 && d.w == 428
-    // No toplevels leaves the whole output to the backdrop.
-    let none = column(0, 0, 1280, 720)
-    assert none.w == 1280
+
+/// Reserved space along the four output edges, in pixels.
+@derive(Copy)
+pub struct Insets {
+    top: i64,
+    right: i64,
+    bottom: i64,
+    left: i64,
+}
+
+/// What a layer surface's exclusive zone reserves. A positive exclusive zone
+/// on an anchored surface takes that many pixels from the edge it is anchored
+/// to (top, else bottom, else left, else right); zero or negative reserves
+/// nothing, and so does an unanchored surface.
+pub fn exclusive_edge(anchor: u32, exclusive: i32) -> Insets {
+    let none = Insets { top: 0, right: 0, bottom: 0, left: 0 }
+    if exclusive <= 0 { return none }
+    let px = exclusive.to_i64()
+    if anchor & ANCHOR_TOP != 0 {
+        Insets { top: px, right: 0, bottom: 0, left: 0 }
+    } else if anchor & ANCHOR_BOTTOM != 0 {
+        Insets { top: 0, right: 0, bottom: px, left: 0 }
+    } else if anchor & ANCHOR_LEFT != 0 {
+        Insets { top: 0, right: 0, bottom: 0, left: px }
+    } else if anchor & ANCHOR_RIGHT != 0 {
+        Insets { top: 0, right: px, bottom: 0, left: 0 }
+    } else {
+        none
+    }
+}
+
+/// The larger reservation on each edge, so stacked bars only reserve once.
+pub fn merge_insets(a: Insets, b: Insets) -> Insets {
+    Insets {
+        top: if a.top > b.top { a.top } else { b.top },
+        right: if a.right > b.right { a.right } else { b.right },
+        bottom: if a.bottom > b.bottom { a.bottom } else { b.bottom },
+        left: if a.left > b.left { a.left } else { b.left },
+    }
+}
+
+/// The area left for toplevels once the edges are reserved. Never negative.
+pub fn usable(out_w: u32, out_h: u32, ins: Insets) -> Geo {
+    let w = out_w.to_i64() - ins.left - ins.right
+    let h = out_h.to_i64() - ins.top - ins.bottom
+    Geo {
+        x: ins.left,
+        y: ins.top,
+        w: if w < 0 { 0 } else { w },
+        h: if h < 0 { 0 } else { h },
+    }
+}
+
+/// The rectangle of the `index`-th column inside a usable area when `count`
+/// toplevels share it. Columns are equal; the last takes the rounding
+/// remainder so the row ends exactly at the right edge of `area`.
+pub fn tile_rect(index: u64, count: u64, area: Geo) -> Geo {
+    if count == 0 { return area }
+    let n = count.to_i64()
+    let base = area.w / n
+    let at = if index.to_i64() >= n { n - 1 } else { index.to_i64() }
+    let x = area.x + at * base
+    let w = if at == n - 1 { area.w - at * base } else { base }
+    Geo { x: x, y: area.y, w: if w < 0 { 0 } else { w }, h: area.h }
 }
 
 test "a top bar spans the output width" {
@@ -149,4 +183,55 @@ test "both vertical anchors fill between the margins" {
 test "an unanchored layer is centered" {
     let g = layer_placement(0, 0, 0, 0, 0, 400, 200, 1280, 720)
     assert g.x == 440 && g.y == 260 && g.w == 400 && g.h == 200
+}
+
+test "exclusive zones reserve the anchored edge" {
+    let top = exclusive_edge(ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT, 32)
+    assert top.top == 32 && top.bottom == 0 && top.left == 0 && top.right == 0
+    let bottom = exclusive_edge(ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT, 40)
+    assert bottom.bottom == 40 && bottom.top == 0
+    let left = exclusive_edge(ANCHOR_LEFT | ANCHOR_TOP, 50)
+    assert left.top == 50 // top wins when a surface is anchored to both
+    let side = exclusive_edge(ANCHOR_LEFT, 12)
+    assert side.left == 12
+    let right = exclusive_edge(ANCHOR_RIGHT, 24)
+    assert right.right == 24
+    // Zero, negative and unanchored zones reserve nothing.
+    let zero = exclusive_edge(ANCHOR_TOP, 0)
+    assert zero.top == 0
+    let neg = exclusive_edge(ANCHOR_TOP, -1)
+    assert neg.top == 0
+    let loose = exclusive_edge(0, 30)
+    assert loose.top == 0 && loose.left == 0 && loose.right == 0 && loose.bottom == 0
+}
+
+test "stacked reservations merge to the largest on each edge" {
+    let a = Insets { top: 32, right: 0, bottom: 0, left: 0 }
+    let b = Insets { top: 24, right: 0, bottom: 40, left: 10 }
+    let m = merge_insets(a, b)
+    assert m.top == 32 && m.bottom == 40 && m.left == 10 && m.right == 0
+    let area = usable(1280, 720, m)
+    assert area.x == 10 && area.y == 32 && area.w == 1270 && area.h == 648
+}
+
+test "usable area clamps to nothing when reservations exceed the output" {
+    let ins = Insets { top: 400, right: 500, bottom: 400, left: 500 }
+    let area = usable(1280, 720, ins)
+    assert area.w == 280 && area.h == 0
+    let too_much = usable(100, 100, Insets { top: 60, right: 60, bottom: 60, left: 60 })
+    assert too_much.w == 0 && too_much.h == 0
+}
+
+test "tile rectangles fill the usable area including the remainder" {
+    let area = usable(1280, 720, Insets { top: 32, right: 0, bottom: 40, left: 10 })
+    assert area.x == 10 && area.y == 32 && area.w == 1270 && area.h == 648
+    let a = tile_rect(0, 3, area)
+    assert a.x == 10 && a.y == 32 && a.w == 423 && a.h == 648
+    let b = tile_rect(1, 3, area)
+    assert b.x == 433 && b.w == 423
+    let c = tile_rect(2, 3, area)
+    assert c.x == 856 && c.w == 424 && c.x + c.w == area.x + area.w
+    // One toplevel takes the whole usable area; none leaves it empty-handed.
+    let one = tile_rect(0, 1, area)
+    assert one.x == 10 && one.w == 1270
 }

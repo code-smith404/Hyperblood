@@ -206,6 +206,8 @@ struct LayerSurface {
     ml: i32,
     serial: u32,
     configured: bool,
+    mapped: bool,
+    exclusive: i32,
     x: i64,
     y: i64,
 }
@@ -614,10 +616,10 @@ pub fn dispatch(
         .XdgWmBase => wm_base_request(mut objects, fd, object_id, opcode, body, mut sh, mut out),
         .XdgPositioner => positioner_request(mut objects, object_id, opcode, body, mut sh),
         .XdgSurface => xdg_surface_request(mut objects, fd, object_id, opcode, body, mut sh, surfaces, mut out)?,
-        .XdgToplevel => toplevel_request(mut objects, fd, object_id, opcode, body, mut sh),
+        .XdgToplevel => toplevel_request(mut objects, fd, object_id, opcode, body, mut sh, mut out)?,
         .XdgPopup => popup_request(mut objects, object_id, opcode, body, mut sh),
         .LayerShell => layer_shell_request(mut objects, fd, object_id, opcode, body, mut sh, surfaces),
-        .LayerSurface => layer_surface_request(mut objects, object_id, opcode, body, mut sh),
+        .LayerSurface => layer_surface_request(mut objects, fd, object_id, opcode, body, mut sh, mut out)?,
         _ => true,
     }
 }
@@ -971,6 +973,86 @@ priv fn write_snapshot(mut out: Output) needs { std.sys.Fs } {
     let _ = std.sys.Fs.write(out.snapshot, image) ?? ()
 }
 
+/// The area toplevels tile inside: the output minus the built-in bar (when
+/// enabled) and the exclusive zones of every mapped layer surface.
+fn tile_area(sh: Shell, out: Output) -> shell.Geo {
+    let ins = if out.desktop & DESKTOP_BAR != 0 {
+        shell.Insets { top: desktop.BAR_HEIGHT.to_i64(), right: 0, bottom: 0, left: 0 }
+    } else {
+        shell.Insets { top: 0, right: 0, bottom: 0, left: 0 }
+    }
+    let merged = ins
+    for i in 0..sh.layers.len() {
+        let l = sh.layers[i]
+        if l.mapped {
+            merged = shell.merge_insets(merged, shell.exclusive_edge(l.anchor, l.exclusive))
+        }
+    }
+    shell.usable(out.width, out.height, merged)
+}
+
+/// Re-configure one toplevel to `geo`: bump its xdg_surface serial, store the
+/// new rectangle and send xdg_toplevel.configure + xdg_surface.configure.
+fn configure_toplevel(fd: std.os.Fd, mut sh: Shell, ti: u64, geo: shell.Geo) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let t = sh.toplevels[ti]
+    let .Some(xi) = find_xdg_surface(sh.xdg_surfaces, t.xdg_surface) else { return false }
+    let x = sh.xdg_surfaces[xi]
+    let serial = x.serial + 1
+    sh.xdg_surfaces.set(xi, XdgSurface {
+        id: x.id,
+        surface: x.surface,
+        serial: serial,
+        toplevel: x.toplevel,
+        popup: x.popup,
+        gx: x.gx,
+        gy: x.gy,
+        gw: x.gw,
+        gh: x.gh,
+    }) ?? ()
+    sh.toplevels.set(ti, Toplevel {
+        id: t.id,
+        xdg_surface: t.xdg_surface,
+        surface: t.surface,
+        x: geo.x,
+        y: geo.y,
+        width: geo.w.to_u32(),
+        height: geo.h.to_u32(),
+        mapped: t.mapped,
+        title: t.title,
+        title_len: t.title_len,
+    }) ?? ()
+    let configure: Vec<u8> = []
+    wire.put_u32(mut configure, geo.w.to_u32())
+    wire.put_u32(mut configure, geo.h.to_u32())
+    wire.put_u32(mut configure, 4)
+    for st in [5u32, 6, 7, 8] {
+        wire.put_u32(mut configure, st)
+    }
+    send_event(fd, t.id, 0, configure)?
+    let done: Vec<u8> = []
+    wire.put_u32(mut done, serial)
+    send_event(fd, t.xdg_surface, 0, done)?
+    true
+}
+
+/// Give every toplevel its column of the current tile area, re-configuring
+/// the ones whose rectangle changed (a new window, a window closing, a layer
+/// mapping or unmapping, a bar appearing). Returns false on a bad surface.
+fn relayout_toplevels(mut sh: Shell, fd: std.os.Fd, out: Output) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let area = tile_area(sh, out)
+    let count = sh.toplevels.len()
+    for i in 0..count {
+        let t = sh.toplevels[i]
+        let geo = shell.tile_rect(i, count, area)
+        let gw = if geo.w < 0 { 0 } else { geo.w.to_u32() }
+        let gh = if geo.h < 0 { 0 } else { geo.h.to_u32() }
+        if t.x != geo.x || t.y != geo.y || t.width != gw || t.height != gh {
+            if !configure_toplevel(fd, mut sh, i, geo)? { return false }
+        }
+    }
+    true
+}
+
 fn surface_request(
     mut objects: object.Table,
     fd: std.os.Fd,
@@ -1001,6 +1083,7 @@ fn surface_request(
         }
         shell_drop_surface(mut objects, mut sh, object_id)
         object.release(mut objects, object_id)
+        let _ = relayout_toplevels(mut sh, fd, out)?
         return true
     }
     if opcode == OP_SURFACE_ATTACH {
@@ -1055,10 +1138,13 @@ fn surface_request(
         deliver_focus(fd, objects, object_id, mut out)?
     }
 
-    // A layer surface's first commit asks for its configure: remember the
-    // requested anchor, margins and size, choose a rectangle and answer.
+    // A layer surface maps when its surface commits a buffer. Its first
+    // commit also asks for its configure: remember the requested anchor,
+    // margins and size, choose a rectangle and answer. Mapping, unmapping or
+    // a new exclusive zone re-tiles the toplevels.
     if find_layer_by_wl_surface(sh.layers, object_id) is .Some(li) {
         let l = sh.layers[li]
+        let now_mapped = committed.buffer != 0
         if !l.configured {
             let geo = shell.layer_placement(
                 l.anchor,
@@ -1074,8 +1160,7 @@ fn surface_request(
             let cw: u32 = if geo.w < 0 { 0 } else { geo.w.to_u32() }
             let ch: u32 = if geo.h < 0 { 0 } else { geo.h.to_u32() }
             let serial = l.serial + 1
-            let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
-            sh.layers.push(LayerSurface {
+            sh.layers.set(li, LayerSurface {
                 id: l.id,
                 surface: l.surface,
                 width: l.width,
@@ -1087,14 +1172,36 @@ fn surface_request(
                 ml: l.ml,
                 serial: serial,
                 configured: true,
+                mapped: now_mapped,
+                exclusive: l.exclusive,
                 x: geo.x,
                 y: geo.y,
-            })
+            }) ?? ()
             let configure: Vec<u8> = []
             wire.put_u32(mut configure, serial)
             wire.put_u32(mut configure, cw)
             wire.put_u32(mut configure, ch)
             send_event(fd, l.id, 0, configure)?
+            let _ = relayout_toplevels(mut sh, fd, out)?
+        } else if l.mapped != now_mapped {
+            sh.layers.set(li, LayerSurface {
+                id: l.id,
+                surface: l.surface,
+                width: l.width,
+                height: l.height,
+                anchor: l.anchor,
+                mt: l.mt,
+                mr: l.mr,
+                mb: l.mb,
+                ml: l.ml,
+                serial: l.serial,
+                configured: true,
+                mapped: now_mapped,
+                exclusive: l.exclusive,
+                x: l.x,
+                y: l.y,
+            }) ?? ()
+            let _ = relayout_toplevels(mut sh, fd, out)?
         }
     }
 
@@ -1395,6 +1502,7 @@ fn xdg_surface_request(
             }
         }
         object.release(mut objects, object_id)
+        let _ = relayout_toplevels(mut sh, fd, out)?
         return true
     }
     if opcode == OP_XDG_SURFACE_GET_TOPLEVEL {
@@ -1403,22 +1511,23 @@ fn xdg_surface_request(
         let x = sh.xdg_surfaces[xi]
         if x.toplevel != 0 { return false }
         if !object.insert(mut objects, new_id, object.Kind.XdgToplevel) { return false }
-        // Same-column tiling: the new toplevel takes the next column among
-        // the toplevels this client created so far.
+        // Same-column tiling inside the usable area: the new toplevel takes
+        // the next column among the toplevels created so far, and the older
+        // ones are re-configured below for the new column count.
         let index = sh.toplevels.len()
         let count = index + 1
-        let geo = shell.column(index, count, out.width, out.height)
-        // With the built-in bar enabled, toplevels tile the area below it.
-        let tile_y = if out.desktop & DESKTOP_BAR != 0 { desktop.BAR_HEIGHT.to_i64() } else { 0 }
-        let tile_h = if geo.h > tile_y { geo.h - tile_y } else { geo.h }
+        let area = tile_area(sh, out)
+        let geo = shell.tile_rect(index, count, area)
+        let geo_w = if geo.w < 0 { 0 } else { geo.w.to_u32() }
+        let geo_h = if geo.h < 0 { 0 } else { geo.h.to_u32() }
         sh.toplevels.push(Toplevel {
             id: new_id,
             xdg_surface: object_id,
             surface: x.surface,
             x: geo.x,
-            y: geo.y + tile_y,
-            width: geo.w.to_u32(),
-            height: tile_h.to_u32(),
+            y: geo.y,
+            width: geo_w,
+            height: geo_h,
             mapped: false,
             title: [0; 40],
             title_len: 0,
@@ -1439,8 +1548,8 @@ fn xdg_surface_request(
 
         // xdg_toplevel.configure(width, height, states[tiled_*])
         let configure: Vec<u8> = []
-        wire.put_u32(mut configure, geo.w.to_u32())
-        wire.put_u32(mut configure, tile_h.to_u32())
+        wire.put_u32(mut configure, geo_w)
+        wire.put_u32(mut configure, geo_h)
         wire.put_u32(mut configure, 4)
         for st in [5u32, 6, 7, 8] {
             wire.put_u32(mut configure, st)
@@ -1451,6 +1560,9 @@ fn xdg_surface_request(
         let done: Vec<u8> = []
         wire.put_u32(mut done, serial)
         send_event(fd, object_id, 0, done)?
+
+        // The window set changed: older toplevels get their new column.
+        let _ = relayout_toplevels(mut sh, fd, out)?
         return true
     }
     if opcode == OP_XDG_SURFACE_GET_POPUP {
@@ -1542,7 +1654,8 @@ fn toplevel_request(
     opcode: u16,
     body: Vec<u8>,
     mut sh: Shell,
-) -> bool {
+    mut out: Output,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let _ = fd
     if opcode == 2 {
         // xdg_toplevel.set_title(title): keep the first TITLE_MAX bytes so
@@ -1581,6 +1694,7 @@ fn toplevel_request(
             let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false, title: [0; 40], title_len: 0 } }
         }
         object.release(mut objects, object_id)
+        let _ = relayout_toplevels(mut sh, fd, out)?
         return true
     }
     // set_parent, set_title, set_app_id, show_window_menu, move, resize,
@@ -1649,6 +1763,8 @@ fn layer_shell_request(
         ml: 0,
         serial: 0,
         configured: false,
+        mapped: false,
+        exclusive: 0,
         x: 0,
         y: 0,
     })
@@ -1657,16 +1773,19 @@ fn layer_shell_request(
 
 fn layer_surface_request(
     mut objects: object.Table,
+    fd: std.os.Fd,
     object_id: u32,
     opcode: u16,
     body: Vec<u8>,
     mut sh: Shell,
-) -> bool {
+    mut out: Output,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     if opcode == OP_LAYER_SURFACE_DESTROY {
-        if find_layer_by_wl_surface(sh.layers, object_id) is .Some(li) {
+        if find_layer_surface(sh.layers, object_id) is .Some(li) {
             let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
         }
         object.release(mut objects, object_id)
+        let _ = relayout_toplevels(mut sh, fd, out)?
         return true
     }
     if opcode == OP_LAYER_SURFACE_ACK_CONFIGURE {
@@ -1684,7 +1803,8 @@ fn layer_surface_request(
         sh.layers.push(LayerSurface {
             id: l.id, surface: l.surface, width: w, height: h, anchor: l.anchor,
             mt: l.mt, mr: l.mr, mb: l.mb, ml: l.ml, serial: l.serial,
-            configured: l.configured, x: l.x, y: l.y,
+            configured: l.configured, mapped: l.mapped, exclusive: l.exclusive,
+            x: l.x, y: l.y,
         })
         return true
     }
@@ -1695,14 +1815,27 @@ fn layer_surface_request(
         sh.layers.push(LayerSurface {
             id: l.id, surface: l.surface, width: l.width, height: l.height,
             anchor: anchor, mt: l.mt, mr: l.mr, mb: l.mb, ml: l.ml,
-            serial: l.serial, configured: l.configured, x: l.x, y: l.y,
+            serial: l.serial, configured: l.configured, mapped: l.mapped,
+            exclusive: l.exclusive, x: l.x, y: l.y,
         })
         return true
     }
     if opcode == OP_LAYER_SURFACE_SET_EXCLUSIVE_ZONE {
-        // Exclusive zones are recorded as accepted but do not yet reserve
-        // space from toplevel tiling.
-        return wire.read_u32(body, 0) is .Some(_)
+        // A positive zone reserves space on the anchored edge; 0 means the
+        // surface reserves nothing, -1 asks to be ignored by the compositor
+        // (treated like 0 here). Toplevels are re-tiled after the layer maps.
+        let .Some(zone) = wire.read_u32(body, 0) else { return false }
+        let _ = sh.layers.swap_remove(li) catch { std.NotFound {} => return false }
+        sh.layers.push(LayerSurface {
+            id: l.id, surface: l.surface, width: l.width, height: l.height,
+            anchor: l.anchor, mt: l.mt, mr: l.mr, mb: l.mb, ml: l.ml,
+            serial: l.serial, configured: l.configured, mapped: l.mapped,
+            exclusive: zone.to_i32(), x: l.x, y: l.y,
+        })
+        if l.mapped && l.exclusive != zone.to_i32() {
+            let _ = relayout_toplevels(mut sh, fd, out)?
+        }
+        return true
     }
     if opcode == OP_LAYER_SURFACE_SET_MARGIN {
         let .Some(a) = wire.read_u32(body, 0) else { return false }
@@ -1713,7 +1846,8 @@ fn layer_surface_request(
         sh.layers.push(LayerSurface {
             id: l.id, surface: l.surface, width: l.width, height: l.height,
             anchor: l.anchor, mt: a.to_i32(), mr: b.to_i32(), mb: c.to_i32(),
-            ml: d.to_i32(), serial: l.serial, configured: l.configured, x: l.x, y: l.y,
+            ml: d.to_i32(), serial: l.serial, configured: l.configured,
+            mapped: l.mapped, exclusive: l.exclusive, x: l.x, y: l.y,
         })
         return true
     }
