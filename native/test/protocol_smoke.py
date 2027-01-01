@@ -402,10 +402,10 @@ def run_shell(path, snapshot, failures):
         if ops != [0, 1, 3, 2]:
             failures.append(f"shell: output event order {ops} != [0, 1, 3, 2]")
 
-        # wl_seat 7: capabilities (0, no input devices yet), name.
+        # wl_seat 7: capabilities (pointer | keyboard), name.
         bind(sock, 3, "wl_seat", 7, 21)
         obj, opcode, body = read_msg(sock)
-        if (obj, opcode) != (21, 0) or struct.unpack_from("<I", body, 0)[0] != 0:
+        if (obj, opcode) != (21, 0) or struct.unpack_from("<I", body, 0)[0] != 3:
             failures.append(f"shell: seat capabilities event {obj}.{opcode}")
         obj, opcode, body = read_msg(sock)
         if (obj, opcode) != (21, 1):
@@ -559,6 +559,8 @@ def run_input(binary, failures):
     # Super down opens the launcher, Super+3 switches workspace, then "edit"
     # types into the query while Super is still held.
     records = [
+        input_event(2, 0, 500),   # REL_X -> pointer x
+        input_event(2, 1, 400),   # REL_Y -> pointer y
         input_event(1, 125, 1),   # KEY_LEFTMETA press
         input_event(1, 4, 1),     # KEY_3 with Super held
         input_event(1, 18, 1),    # e
@@ -580,6 +582,13 @@ def run_input(binary, failures):
         try:
             bind_registry(sock, failures, "client I")
             bind(sock, 1, "wl_compositor", 4, 3)
+            bind(sock, 3, "wl_seat", 7, 20)
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (20, 0) or struct.unpack_from("<I", body, 0)[0] != 3:
+                failures.append(f"input: seat capabilities {obj}.{opcode}")
+            read_msg(sock)  # seat name
+            sock.sendall(pack_msg(20, 0, struct.pack("<I", 21)))  # get_pointer
+            sock.sendall(pack_msg(20, 1, struct.pack("<I", 22)))  # get_keyboard
             sock.sendall(pack_msg(3, 0, struct.pack("<I", 4)))
             bind_shm(sock, 2, 5, failures, "client I")
             fd = make_pool(1024)
@@ -593,11 +602,34 @@ def run_input(binary, failures):
             sock.sendall(pack_msg(4, 1, struct.pack("<Iii", 7, 0, 0)))
             sock.sendall(pack_msg(4, 2, struct.pack("<iiii", 0, 0, 16, 16)))
             sock.sendall(pack_msg(4, 6))
-            # The commit releases the buffer first, then the sync answers.
-            obj, opcode, _ = read_msg(sock)
-            if (obj, opcode) != (7, 0):
-                failures.append(f"input: first event {obj}.{opcode}, expected buffer release on 7")
-            sync(sock, 8, failures, "input after commit")
+            sock.sendall(pack_msg(1, 0, struct.pack("<I", 8)))
+            # Focus, the buffer release and the sync answer all arrive here.
+            seen = {}
+            for _ in range(8):
+                obj, opcode, body = read_msg(sock)
+                seen[(obj, opcode)] = body
+                if (obj, opcode) == (8, 0):
+                    break
+            if (7, 0) not in seen:
+                failures.append("input: no buffer release on 7")
+            if (8, 0) not in seen:
+                failures.append("input: no sync answer on 8")
+            if (21, 0) not in seen:
+                failures.append("input: no wl_pointer.enter on 21")
+            else:
+                serial, surface, fx, fy = struct.unpack_from("<IIii", seen[(21, 0)], 0)
+                if surface != 4:
+                    failures.append(f"input: pointer entered surface {surface}, expected 4")
+                if (fx, fy) != (500 << 8, 400 << 8):
+                    failures.append(f"input: pointer entered at {(fx, fy)}, expected {(500 << 8, 400 << 8)}")
+            if (22, 1) not in seen:
+                failures.append("input: no wl_keyboard.enter on 22")
+            if (22, 3) not in seen:
+                failures.append("input: no wl_keyboard.modifiers on 22")
+            else:
+                depressed = struct.unpack_from("<I", seen[(22, 3)], 4)[0]
+                if depressed != 0:
+                    failures.append(f"input: modifiers {depressed}, expected 0 after Super release")
         finally:
             sock.close()
 

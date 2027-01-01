@@ -57,6 +57,10 @@ pub const GLOBAL_OUTPUT: u32 = 4
 pub const GLOBAL_XDG_SHELL: u32 = 5
 pub const GLOBAL_LAYER_SHELL: u32 = 6
 
+// wl_seat capability bits.
+pub const CAP_POINTER: u32 = 1
+pub const CAP_KEYBOARD: u32 = 2
+
 // xdg_wm_base requests and events
 const OP_WM_DESTROY: u16 = 0
 const OP_WM_CREATE_POSITIONER: u16 = 1
@@ -242,6 +246,7 @@ pub struct Output {
     pixels: Vec<u8>,
     snapshot: str,
     commits: u64,
+    serial: u32,
     desktop: u32,
     sess: session.State,
     notice_ttl: u64,
@@ -326,6 +331,7 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         pixels: render.canvas(OUTPUT_WIDTH, OUTPUT_HEIGHT),
         snapshot: snapshot.clone(),
         commits: 0,
+        serial: 1,
         desktop: desktop_mask,
         sess: session.state(),
         notice_ttl: 0,
@@ -601,6 +607,7 @@ pub fn dispatch(
             mut out,
         )?,
         .Callback => callback_request(mut objects, object_id, opcode),
+        .Seat => seat_request(mut objects, object_id, opcode, body),
         .Shm => shm_request(mut objects, object_id, opcode, body, mut fds, mut pools),
         .ShmPool => pool_request(mut objects, object_id, opcode, body, mut pools, mut buffers),
         .Buffer => buffer_request(mut objects, object_id, opcode, mut pools, mut buffers),
@@ -708,16 +715,27 @@ fn send_output_info(fd: std.os.Fd, output_id: u32) -> bool needs { std.os.Libc }
     true
 }
 
-/// wl_seat events: no input devices are wired yet, so capabilities is 0, then
-/// the seat name.
+/// wl_seat events: the headless backend has no devices of its own, but the
+/// seat offers a pointer and a keyboard so a client can ask for them.
 fn send_seat_info(fd: std.os.Fd, seat_id: u32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let caps: Vec<u8> = []
-    wire.put_u32(mut caps, 0)
+    wire.put_u32(mut caps, CAP_POINTER | CAP_KEYBOARD)
     send_event(fd, seat_id, 0, caps)?
     let name: Vec<u8> = []
     wire.put_string(mut name, "seat0")
     send_event(fd, seat_id, 1, name)?
     true
+}
+
+/// wl_seat requests. The touch device is refused: this backend has none.
+fn seat_request(mut objects: object.Table, object_id: u32, opcode: u16, body: Vec<u8>) -> bool {
+    if object_id == 0 { return false }
+    if opcode == 0 || opcode == 1 {
+        let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+        let kind = if opcode == 0 { object.Kind.Pointer } else { object.Kind.Keyboard }
+        return object.insert(mut objects, new_id, kind)
+    }
+    opcode == 2
 }
 
 fn compositor_request(
@@ -903,6 +921,40 @@ priv fn apply_input(mut out: Output, path: str) needs { std.sys.Fs } {
     }
 }
 
+/// Give `surface_id` focus: every pointer the client created learns where the
+/// pointer is, every keyboard learns which modifiers are held. This is the same
+/// pair of events a real device would produce, so wiring evdev later only has
+/// to call this again.
+fn deliver_focus(fd: std.os.Fd, objects: object.Table, surface_id: u32, mut out: Output) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let serial = out.serial
+    out.serial = out.serial + 1
+    let (px, py) = session.pointer(out.sess)
+    let mods = session.modifiers(out.sess)
+    for id in object.ids_of_kind(objects, object.Kind.Pointer) {
+        let enter: Vec<u8> = []
+        wire.put_u32(mut enter, serial)
+        wire.put_u32(mut enter, surface_id)
+        wire.put_u32(mut enter, (px * 256).to_u32())
+        wire.put_u32(mut enter, (py * 256).to_u32())
+        send_event(fd, id, 0, enter)?
+    }
+    for id in object.ids_of_kind(objects, object.Kind.Keyboard) {
+        let enter: Vec<u8> = []
+        wire.put_u32(mut enter, serial)
+        wire.put_u32(mut enter, surface_id)
+        wire.put_u32(mut enter, 0)
+        send_event(fd, id, 1, enter)?
+        let state: Vec<u8> = []
+        wire.put_u32(mut state, serial)
+        wire.put_u32(mut state, mods)
+        wire.put_u32(mut state, 0)
+        wire.put_u32(mut state, 0)
+        wire.put_u32(mut state, 0)
+        send_event(fd, id, 3, state)?
+    }
+    true
+}
+
 priv fn write_snapshot(mut out: Output) needs { std.sys.Fs } {
     if out.snapshot.len() == 0 { return }
     if out.shot.w > 0 && out.shot.h > 0 {
@@ -999,6 +1051,9 @@ fn surface_request(
         y: if old.attached { old.pending_y } else { old.y },
     }
     surfaces.push(committed)
+    if committed.buffer != 0 {
+        deliver_focus(fd, objects, object_id, mut out)?
+    }
 
     // A layer surface's first commit asks for its configure: remember the
     // requested anchor, margins and size, choose a rectangle and answer.

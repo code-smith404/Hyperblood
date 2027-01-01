@@ -66,8 +66,8 @@ pub fn active(s: State) -> u64 { s.active }
 pub fn launcher_open(s: State) -> bool { s.open }
 pub fn selected(s: State) -> u64 { s.selected }
 pub fn query(s: State) -> str { s.query.clone().into_str_lossy() }
-priv fn pointer(s: State) -> (i64, i64) { (s.px, s.py) }
-priv fn modifiers(s: State) -> u32 { s.mods }
+pub fn pointer(s: State) -> (i64, i64) { (s.px, s.py) }
+pub fn modifiers(s: State) -> u32 { s.mods }
 
 /// Output size, so pointer motion clamps to the real frame.
 pub fn set_output(mut s: State, width: u32, height: u32) {
