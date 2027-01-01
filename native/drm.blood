@@ -1,0 +1,564 @@
+// DRM/KMS backend: probe a card, allocate a dumb scanout buffer, map it, and
+// present composited frames with page flips.
+//
+// The kernel's ioctl structs are built and read byte-by-byte in a mapped
+// scratch region, so the layout matches the C ABI (offsets and request
+// numbers verified against libdrm's drm.h and drm_mode.h) without a C helper.
+// Everything that can be proven without a card -- the request encoding and
+// the parsing of resource, connector, encoder and mode records -- is unit
+// tested below against synthetic bytes. Opening a card, modesetting and page
+// flips need real hardware: when the node is absent or the probe fails, the
+// server keeps its headless software output.
+
+namespace drm
+
+extern service Control {
+    fn ioctl(fd: i32, request: u64, arg: std.ffi.MutPtr<u8>) -> i32 = "ioctl"
+}
+
+// DRM_IOCTL_MODE_* request numbers for 64-bit: _IOC(dir, 'd', nr, size) with
+// 'd' = 0x64, dir 3 = read|write, 1 = write.
+const IOCTL_RESOURCES: u64 = 0xc04064a0
+const IOCTL_CONNECTOR: u64 = 0xc05064a7
+const IOCTL_ENCODER: u64 = 0xc01464a6
+const IOCTL_CREATE_DUMB: u64 = 0xc02064b2
+const IOCTL_MAP_DUMB: u64 = 0xc01064b3
+const IOCTL_ADDFB: u64 = 0xc01c64ae
+const IOCTL_SETCRTC: u64 = 0xc06864a2
+const IOCTL_PAGE_FLIP: u64 = 0xc01864b0
+
+const MODE_BYTES: u64 = 68
+const CONNECTOR_BYTES: u64 = 80
+const ENCODER_BYTES: u64 = 20
+const MAX_MODES: u64 = 64
+const MAX_CRTCS: u64 = 32
+const MAX_CONNECTORS: u64 = 64
+const MAX_ENCODERS: u64 = 64
+
+// Scratch region layout. Every slot is aligned for the typed reads it feeds.
+const OFF_RES: u64 = 0
+const OFF_CRTCS: u64 = 256
+const OFF_CONNS: u64 = 512
+const OFF_ENCS: u64 = 1024
+const OFF_CONN: u64 = 2048
+const OFF_ENC: u64 = 2304
+const OFF_MODES: u64 = 4096
+const OFF_CRTC: u64 = 16384
+const OFF_DUMB: u64 = 16640
+const OFF_MAP: u64 = 16704
+const OFF_FB: u64 = 16768
+const OFF_FLIP: u64 = 16832
+const OFF_ONE_CONN: u64 = 24576
+const SCRATCH_LEN: u64 = 32768
+
+const PROT_READ_WRITE: i32 = 3
+const MAP_SHARED: i32 = 1
+const MAP_PRIVATE_ANON: i32 = 0x22
+
+// DRM_MODE_TYPE_PREFERRED in a mode's `type` field.
+const TYPE_PREFERRED: u32 = 8
+// DRM_MODE_CONNECTED in a connector's `connection` field.
+const CONNECTED: u32 = 1
+
+/// A connector record parsed from a drm_mode_get_connector reply.
+@derive(Copy)
+pub struct Conn {
+    pub id: u32,
+    pub encoder: u32,
+    pub kind: u32,
+    pub connected: bool,
+    pub modes: u32,
+}
+
+/// An encoder record parsed from a drm_mode_get_encoder reply.
+@derive(Copy)
+pub struct Enc {
+    pub id: u32,
+    pub crtc: u32,
+    pub possible: u32,
+}
+
+/// One display mode parsed from a drm_mode_modeinfo record.
+@derive(Copy)
+pub struct Mode {
+    pub clock: u32,
+    pub w: u32,
+    pub h: u32,
+    pub refresh: u32,
+    pub preferred: bool,
+}
+
+/// An open, modeset card with one mapped scanout buffer. `ready` is false for
+/// a dead Kms (no card, probe failed); every entry point treats that as "use
+/// the headless output instead". Everything is plain integers so an Output
+/// holding one stays copyable and owns no linear handle.
+@derive(Copy)
+pub struct Kms {
+    ready: bool,
+    raw: i32,
+    crtc: u32,
+    fb: u32,
+    handle: u32,
+    map: u64,
+    map_len: u64,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    scratch: u64,
+}
+
+pub fn dead() -> Kms {
+    Kms {
+        ready: false,
+        raw: -1,
+        crtc: 0,
+        fb: 0,
+        handle: 0,
+        map: 0,
+        map_len: 0,
+        pitch: 0,
+        width: 0,
+        height: 0,
+        scratch: 0,
+    }
+}
+
+// ---- ioctl request encoding (pure) ----
+
+priv fn iowr(nr: u32, size: u32) -> u64 {
+    (3u64 << 30) | (size.to_u64() << 16) | (0x64u64 << 8) | nr.to_u64()
+}
+
+priv fn iow(nr: u32, size: u32) -> u64 {
+    (1u64 << 30) | (size.to_u64() << 16) | (0x64u64 << 8) | nr.to_u64()
+}
+
+// ---- little-endian field helpers over raw pointers ----
+
+priv fn put32(p: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    p.write_at(off, (v & 0xff).to_u8())
+    p.write_at(off + 1, ((v >> 8) & 0xff).to_u8())
+    p.write_at(off + 2, ((v >> 16) & 0xff).to_u8())
+    p.write_at(off + 3, ((v >> 24) & 0xff).to_u8())
+}
+
+priv fn put64(p: std.ffi.MutPtr<u8>, off: u64, v: u64) needs { std.Unsafe } {
+    put32(p, off, v.to_u32())
+    put32(p, off + 4, (v >> 32).to_u32())
+}
+
+priv fn zero(p: std.ffi.MutPtr<u8>, off: u64, len: u64) needs { std.Unsafe } {
+    for i in 0..len {
+        p.write_at(off + i, 0)
+    }
+}
+
+priv fn raw32(p: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    p.read_at(off).to_u32()
+        | (p.read_at(off + 1).to_u32() << 8)
+        | (p.read_at(off + 2).to_u32() << 16)
+        | (p.read_at(off + 3).to_u32() << 24)
+}
+
+priv fn raw64(p: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
+    raw32(p, off).to_u64() | (raw32(p, off + 4).to_u64() << 32)
+}
+
+priv fn raw_copy(p: std.ffi.Ptr<u8>, off: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    for i in 0..len {
+        out.push(p.read_at(off + i))
+    }
+    out
+}
+
+// ---- parsing over plain byte slices (pure, unit tested) ----
+
+priv fn le32(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0 }
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn le16(b: [u8], off: u64) -> u32 {
+    if off + 2 > b.len() { return 0 }
+    b[off].to_u32() | (b[off + 1].to_u32() << 8)
+}
+
+/// Counts from a drm_mode_card_res reply: (fbs, crtcs, connectors, encoders).
+pub fn parse_resources(b: [u8]) -> (u32, u32, u32, u32) {
+    (le32(b, 32), le32(b, 36), le32(b, 40), le32(b, 44))
+}
+
+/// A connector from a drm_mode_get_connector reply.
+pub fn parse_connector(b: [u8]) -> Conn {
+    Conn {
+        id: le32(b, 48),
+        encoder: le32(b, 44),
+        kind: le32(b, 52),
+        connected: le32(b, 60) == CONNECTED,
+        modes: le32(b, 32),
+    }
+}
+
+/// An encoder from a drm_mode_get_encoder reply.
+pub fn parse_encoder(b: [u8]) -> Enc {
+    Enc { id: le32(b, 0), crtc: le32(b, 8), possible: le32(b, 12) }
+}
+
+/// One drm_mode_modeinfo record at `at` inside a modes array.
+pub fn parse_mode(b: [u8], at: u64) -> Mode {
+    Mode {
+        clock: le32(b, at),
+        w: le16(b, at + 4),
+        h: le16(b, at + 14),
+        refresh: le32(b, at + 24),
+        preferred: (le32(b, at + 32) & TYPE_PREFERRED) != 0,
+    }
+}
+
+/// Pick a mode index: the preferred mode when one is flagged, otherwise the
+/// largest mode, ties broken by higher refresh. Returns .None for no modes.
+pub fn pick_mode(b: [u8], count: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_pref = false
+    let best_area: u64 = 0
+    let best_ref: u32 = 0
+    for i in 0..count {
+        let at = i * MODE_BYTES
+        if at + MODE_BYTES > b.len() { break }
+        let m = parse_mode(b, at)
+        let area = m.w.to_u64() * m.h.to_u64()
+        let take = match best {
+            .None => true,
+            .Some(_) => {
+                if m.preferred != best_pref {
+                    m.preferred
+                } else if area != best_area {
+                    area > best_area
+                } else {
+                    m.refresh > best_ref
+                }
+            },
+        }
+        if take {
+            best = .Some(i)
+            best_pref = m.preferred
+            best_area = area
+            best_ref = m.refresh
+        }
+    }
+    best
+}
+
+// ---- device side ----
+
+/// Open `path` (normally `/dev/dri/card0`) and set up a KMS output. Returns a
+/// dead Kms on any failure so the caller falls back to the headless output.
+pub fn open(path: str) -> Kms needs { std.os.Libc, std.Unsafe, Control, transport.Memory } {
+    if path.len() == 0 { return dead() }
+    let opened = std.os.open(path, std.os.O_RDWR | std.os.O_CLOEXEC, 0) catch {
+        std.os.Errno { code: _ } => return dead(),
+    }
+    let raw = std.os.into_raw(move opened)
+    let scratch = transport.Memory.mmap(0, SCRATCH_LEN, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0)
+    if scratch == 0 || scratch > 0x7FFF_FFFF_FFFF_FFFF {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return dead()
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(scratch)
+    let kms = probe(raw, scratch, p)
+    if !kms.ready {
+        let _ = transport.Memory.munmap(scratch, SCRATCH_LEN) ?? 0
+        std.os.close_quiet(std.os.from_raw(raw))
+        return dead()
+    }
+    kms
+}
+
+priv fn probe(raw: i32, scratch: u64, p: std.ffi.MutPtr<u8>) -> Kms
+    needs { std.Unsafe, Control, transport.Memory } {
+    zero(p, OFF_RES, 64)
+    if Control.ioctl(raw, IOCTL_RESOURCES, p) < 0 { return dead() }
+    let res = raw_copy(std.ffi.Ptr.as_const(p), OFF_RES, 64)
+    let (_, n_crtcs, n_conns, n_encs) = parse_resources(res)
+    if n_crtcs == 0 || n_conns == 0 || n_crtcs.to_u64() > MAX_CRTCS
+        || n_conns.to_u64() > MAX_CONNECTORS || n_encs.to_u64() > MAX_ENCODERS {
+        return dead()
+    }
+    put64(p, OFF_RES + 8, scratch + OFF_CRTCS)
+    put64(p, OFF_RES + 16, scratch + OFF_CONNS)
+    put64(p, OFF_RES + 24, scratch + OFF_ENCS)
+    put32(p, OFF_RES + 36, n_crtcs)
+    put32(p, OFF_RES + 40, n_conns)
+    put32(p, OFF_RES + 44, n_encs)
+    if Control.ioctl(raw, IOCTL_RESOURCES, p) < 0 { return dead() }
+
+    let chosen = false
+    let conn_id: u32 = 0
+    let crtc_id: u32 = 0
+    let width: u32 = 0
+    let height: u32 = 0
+    let mode: Vec<u8> = []
+    for i in 0..n_conns.to_u64() {
+        if chosen { break }
+        let cid = raw32(p, OFF_CONNS + i * 4)
+        zero(p, OFF_CONN, CONNECTOR_BYTES)
+        put32(p, OFF_CONN + 48, cid)
+        if Control.ioctl(raw, IOCTL_CONNECTOR, p) < 0 { continue }
+        let conn = parse_connector(raw_copy(std.ffi.Ptr.as_const(p), OFF_CONN, CONNECTOR_BYTES))
+        if !conn.connected || conn.modes == 0 || conn.encoder == 0 { continue }
+        let cap = if conn.modes.to_u64() > MAX_MODES { MAX_MODES } else { conn.modes.to_u64() }
+        put64(p, OFF_CONN + 8, scratch + OFF_MODES)
+        put32(p, OFF_CONN + 32, cap.to_u32())
+        if Control.ioctl(raw, IOCTL_CONNECTOR, p) < 0 { continue }
+        let modes = raw_copy(std.ffi.Ptr.as_const(p), OFF_MODES, cap * MODE_BYTES)
+        let .Some(mi) = pick_mode(modes, cap) else { continue }
+        zero(p, OFF_ENC, ENCODER_BYTES)
+        put32(p, OFF_ENC, conn.encoder)
+        if Control.ioctl(raw, IOCTL_ENCODER, p) < 0 { continue }
+        let enc = parse_encoder(raw_copy(std.ffi.Ptr.as_const(p), OFF_ENC, ENCODER_BYTES))
+        if enc.crtc == 0 { continue }
+        let m = parse_mode(modes, mi * MODE_BYTES)
+        let picked: Vec<u8> = []
+        for j in 0..MODE_BYTES { picked.push(modes[mi * MODE_BYTES + j]) }
+        conn_id = conn.id
+        crtc_id = enc.crtc
+        width = m.w
+        height = m.h
+        mode = picked
+        chosen = true
+    }
+    if !chosen || width == 0 || height == 0 { return dead() }
+
+    // Dumb scanout buffer, then map it.
+    zero(p, OFF_DUMB, 32)
+    put32(p, OFF_DUMB + 0, height)
+    put32(p, OFF_DUMB + 4, width)
+    put32(p, OFF_DUMB + 8, 32)
+    if Control.ioctl(raw, IOCTL_CREATE_DUMB, p) < 0 { return dead() }
+    let handle = raw32(p, OFF_DUMB + 16)
+    let pitch = raw32(p, OFF_DUMB + 20)
+    let size = raw64(p, OFF_DUMB + 24)
+    if handle == 0 || size == 0 || pitch.to_u64() < width.to_u64() * 4 { return dead() }
+    zero(p, OFF_MAP, 16)
+    put32(p, OFF_MAP, handle)
+    if Control.ioctl(raw, IOCTL_MAP_DUMB, p) < 0 { return dead() }
+    let offset = raw64(p, OFF_MAP + 8)
+    let map = transport.Memory.mmap(0, size, PROT_READ_WRITE, MAP_SHARED, raw, offset.to_i64())
+    if map == 0 || map > 0x7FFF_FFFF_FFFF_FFFF { return dead() }
+
+    zero(p, OFF_FB, 28)
+    put32(p, OFF_FB + 4, width)
+    put32(p, OFF_FB + 8, height)
+    put32(p, OFF_FB + 12, pitch)
+    put32(p, OFF_FB + 16, 32)
+    put32(p, OFF_FB + 20, 24)
+    put32(p, OFF_FB + 24, handle)
+    if Control.ioctl(raw, IOCTL_ADDFB, p) < 0 {
+        let _ = transport.Memory.munmap(map, size) ?? 0
+        return dead()
+    }
+    let fb = raw32(p, OFF_FB)
+    if fb == 0 {
+        let _ = transport.Memory.munmap(map, size) ?? 0
+        return dead()
+    }
+
+    zero(p, OFF_CRTC, 104)
+    put64(p, OFF_CRTC + 0, scratch + OFF_ONE_CONN)
+    put32(p, OFF_CRTC + 8, 1)
+    put32(p, OFF_CRTC + 12, crtc_id)
+    put32(p, OFF_CRTC + 16, fb)
+    put32(p, OFF_CRTC + 32, 1)
+    for j in 0..MODE_BYTES { p.write_at(OFF_CRTC + 36 + j, mode[j]) }
+    put32(p, OFF_ONE_CONN, conn_id)
+    if Control.ioctl(raw, IOCTL_SETCRTC, p) < 0 {
+        let _ = transport.Memory.munmap(map, size) ?? 0
+        return dead()
+    }
+    Kms {
+        ready: true,
+        raw: raw,
+        crtc: crtc_id,
+        fb: fb,
+        handle: handle,
+        map: map,
+        map_len: size,
+        pitch: pitch,
+        width: width,
+        height: height,
+        scratch: scratch,
+    }
+}
+
+/// Close the card and release its mappings. Safe on a dead Kms.
+pub fn close(mut k: Kms) needs { std.os.Libc, transport.Memory } {
+    if k.ready {
+        let _ = transport.Memory.munmap(k.map, k.map_len) ?? 0
+    }
+    if k.scratch != 0 {
+        let _ = transport.Memory.munmap(k.scratch, SCRATCH_LEN) ?? 0
+    }
+    if k.raw >= 0 {
+        std.os.close_quiet(std.os.from_raw(k.raw))
+    }
+    k.ready = false
+    k.raw = -1
+    k.map = 0
+    k.scratch = 0
+}
+
+/// Copy one composited frame (RGB triples, `width` x `height`) into the mapped
+/// XRGB8888 dumb buffer as rows of B, G, R, 0xff and ask for a page flip. A
+/// mode mismatch or a dead card does nothing. Failures are ignored: the next
+/// commit presents the newer frame again.
+pub fn present(mut k: Kms, rgb: [u8], width: u32, height: u32) needs { std.Unsafe, Control } {
+    if !k.ready || k.map == 0 { return }
+    if width != k.width || height != k.height { return }
+    if rgb.len() < width.to_u64() * height.to_u64() * 3 { return }
+    let dst = std.ffi.MutPtr<u8>.from_raw(k.map)
+    let row: u32 = 0
+    loop {
+        if row >= height { break }
+        let dst_row = row.to_u64() * k.pitch.to_u64()
+        let col: u32 = 0
+        loop {
+            if col >= width { break }
+            let s = (row.to_u64() * width.to_u64() + col.to_u64()) * 3
+            let d = dst_row + col.to_u64() * 4
+            dst.write_at(d, rgb[s + 2])
+            dst.write_at(d + 1, rgb[s + 1])
+            dst.write_at(d + 2, rgb[s])
+            dst.write_at(d + 3, 255u8)
+            col = col + 1
+        }
+        row = row + 1
+    }
+    let p = std.ffi.MutPtr<u8>.from_raw(k.scratch)
+    zero(p, OFF_FLIP, 24)
+    put32(p, OFF_FLIP + 0, k.crtc)
+    put32(p, OFF_FLIP + 4, k.fb)
+    let _ = Control.ioctl(k.raw, IOCTL_PAGE_FLIP, p)
+}
+
+// ---- tests ----
+
+/// Build a synthetic mode record: clock, hdisplay, htotal, vdisplay, vtotal,
+/// refresh, flags, type (all little endian at their kernel offsets).
+priv fn mode_record(w: u16, h: u16, refresh: u32, mtype: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..MODE_BYTES { b.push(0) }
+    b.set(0, 148500u32.to_u8()) ?? ()
+    b.set(1, (148500u32 >> 8).to_u8()) ?? ()
+    b.set(2, (148500u32 >> 16).to_u8()) ?? ()
+    b.set(4, (w & 0xff).to_u8()) ?? ()
+    b.set(5, (w >> 8).to_u8()) ?? ()
+    b.set(14, (h & 0xff).to_u8()) ?? ()
+    b.set(15, (h >> 8).to_u8()) ?? ()
+    b.set(24, (refresh & 0xff).to_u8()) ?? ()
+    b.set(25, ((refresh >> 8) & 0xff).to_u8()) ?? ()
+    b.set(32, (mtype & 0xff).to_u8()) ?? ()
+    b
+}
+
+test "ioctl request numbers match the kernel headers" {
+    assert IOCTL_RESOURCES == iowr(0xa0, 64)
+    assert IOCTL_CONNECTOR == iowr(0xa7, 80)
+    assert IOCTL_ENCODER == iowr(0xa6, 20)
+    assert IOCTL_CREATE_DUMB == iowr(0xb2, 32)
+    assert IOCTL_MAP_DUMB == iowr(0xb3, 16)
+    assert IOCTL_ADDFB == iowr(0xae, 28)
+    assert IOCTL_SETCRTC == iowr(0xa2, 104)
+    assert IOCTL_PAGE_FLIP == iowr(0xb0, 24)
+}
+
+test "resources reply carries the four object counts" {
+    let b: Vec<u8> = []
+    for _ in 0..64 { b.push(0) }
+    b.set(32, 1) ?? ()            // count_fbs
+    b.set(36, 2) ?? ()            // count_crtcs
+    b.set(40, 3) ?? ()            // count_connectors
+    b.set(44, 4) ?? ()            // count_encoders
+    let (fbs, crtcs, conns, encs) = parse_resources(b)
+    assert fbs == 1 && crtcs == 2 && conns == 3 && encs == 4
+}
+
+test "a connector reply reports connection, encoder and mode count" {
+    let b: Vec<u8> = []
+    for _ in 0..CONNECTOR_BYTES { b.push(0) }
+    b.set(32, 7) ?? ()            // count_modes
+    b.set(44, 31) ?? ()           // encoder_id
+    b.set(48, 93) ?? ()           // connector_id
+    b.set(52, 11) ?? ()           // connector_type: HDMI-A
+    b.set(60, 1) ?? ()            // connection: connected
+    let c = parse_connector(b)
+    assert c.id == 93
+    assert c.encoder == 31
+    assert c.kind == 11
+    assert c.connected
+    assert c.modes == 7
+    b.set(60, 2) ?? ()            // disconnected
+    assert !parse_connector(b).connected
+}
+
+test "an encoder reply reports its crtc" {
+    let b: Vec<u8> = []
+    for _ in 0..ENCODER_BYTES { b.push(0) }
+    b.set(0, 31) ?? ()
+    b.set(8, 62) ?? ()            // crtc_id
+    b.set(12, 3) ?? ()            // possible_crtcs
+    let e = parse_encoder(b)
+    assert e.id == 31 && e.crtc == 62 && e.possible == 3
+}
+
+test "a mode record decodes size, refresh and the preferred flag" {
+    let m = parse_mode(mode_record(1920, 1080, 60, 8), 0)
+    assert m.w == 1920 && m.h == 1080 && m.refresh == 60 && m.preferred
+    assert m.clock == 148500
+    assert !parse_mode(mode_record(640, 480, 60, 0), 0).preferred
+}
+
+test "mode selection prefers the flagged mode, else the largest, else faster" {
+    // 640x480 plain, 1920x1080 plain, 1280x720 preferred.
+    let small = mode_record(640, 480, 60, 0)
+    let big = mode_record(1920, 1080, 60, 0)
+    let pref = mode_record(1280, 720, 60, 8)
+    let all: Vec<u8> = []
+    for i in 0..MODE_BYTES { all.push(small[i]) }
+    for i in 0..MODE_BYTES { all.push(big[i]) }
+    for i in 0..MODE_BYTES { all.push(pref[i]) }
+    assert pick_mode(all, 3) == .Some(2)
+    // Without a preferred flag the largest wins.
+    let plain: Vec<u8> = []
+    for i in 0..MODE_BYTES { plain.push(small[i]) }
+    for i in 0..MODE_BYTES { plain.push(big[i]) }
+    assert pick_mode(plain, 2) == .Some(1)
+    // Equal areas: the higher refresh wins.
+    let a = mode_record(1280, 720, 60, 0)
+    let b = mode_record(1280, 720, 120, 0)
+    let pair: Vec<u8> = []
+    for i in 0..MODE_BYTES { pair.push(a[i]) }
+    for i in 0..MODE_BYTES { pair.push(b[i]) }
+    assert pick_mode(pair, 2) == .Some(1)
+    assert pick_mode(pair, 0) == .None
+}
+
+test "a short modes buffer never reads past its end" {
+    let half = mode_record(800, 600, 60, 0)
+    assert pick_mode(half, 4) == .Some(0)
+    let empty: Vec<u8> = []
+    assert pick_mode(empty, 4) == .None
+}
+
+test "a dead Kms is inert" {
+    let k = dead()
+    assert !k.ready
+    assert k.raw == -1
+    provide { Control, std.Unsafe } {
+        present(mut k, [0u8, 1, 2], 1, 1)
+    }
+    assert !k.ready
+}

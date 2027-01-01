@@ -21,6 +21,7 @@ namespace display
 pub const DISPLAY_OBJECT: u32 = 1
 pub const MAX_CLIENTS: u64 = 16
 const LISTENER_TOKEN: u64 = 0x8000_0000_0000_0000
+const DEVICE_TOKEN: u64 = 0x4000_0000_0000_0000
 const MAX_PENDING_FDS: u64 = 64
 
 pub const OUTPUT_WIDTH: u32 = 1280
@@ -262,6 +263,11 @@ pub struct Output {
     focus_req_raw: i32,
     focus_req_surface: u32,
     layout: bool,
+    focus_x: i64,
+    focus_y: i64,
+    mods_sent: u32,
+    locked_sent: u32,
+    kms: drm.Kms,
 }
 
 struct Client {
@@ -283,11 +289,20 @@ struct Server {
     next_seq: u64,
 }
 
+/// One evdev stream the loop reads from: an event device node (or a FIFO in
+/// tests). Records are 24-byte `struct input_event`; a short read is kept in
+/// `pending` until the rest of the record arrives.
+struct Device {
+    fd: std.os.Fd,
+    raw: i32,
+    pending: Vec<u8>,
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm] [bar,launcher,notices] [x,y,w,h] [input-script]\n")?
+        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm] [bar,launcher,notices] [x,y,w,h] [input-script] [input-device] [drm-card]\n")?
         return 2
     }
     let snapshot = if args.len() >= 2 { args[1] } else { "" }
@@ -299,8 +314,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Pol
     // Optional fifth argument: a file of 24-byte input_event records replayed
     // into the desktop state at startup, so a headless run can be scripted.
     let keys = if args.len() >= 5 { args[4].clone() } else { "" }
-    provide { transport.Socket, transport.Memory, std.Unsafe } {
-        serve(args[0], snapshot, desktop_mask, shot, keys)?
+    // Optional sixth argument: an evdev device node (or a FIFO carrying
+    // input_event records) read live by the event loop.
+    let device = if args.len() >= 6 { args[5].clone() } else { "" }
+    // Optional seventh argument: a DRM card node (normally /dev/dri/card0).
+    // When it opens and modesets, commits are presented there; otherwise the
+    // output stays headless.
+    let card = if args.len() >= 7 { args[6].clone() } else { "" }
+    provide { transport.Socket, transport.Memory, drm.Control, std.Unsafe } {
+        serve(args[0], snapshot, desktop_mask, shot, keys, device, card)?
     }
     0
 }
@@ -317,14 +339,14 @@ fn watch(mut poll: std.sys.Poller, raw: i32, token: u64) -> bool needs { std.sys
 /// Listen on `path` and serve every client at once. A readiness queue carries
 /// the listener and each client socket; accepted sockets are non-blocking and
 /// read with MSG_DONTWAIT, so one slow client never stalls the others.
-pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe }
+pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str, device: str, card: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, drm.Control, std.Unsafe }
     fails { std.sys.IoError, std.os.Errno } {
     let listener = std.os.unix_listen(path, 16)?
     defer std.os.close_quiet(move listener)
     let poll = std.sys.Poll.open()?
     let buffer = transport.buffer()?
     defer transport.close_buffer(move buffer)
-    let stopped = run(listener, mut poll, mut buffer, snapshot, desktop_mask, shot, keys)
+    let stopped = run(listener, mut poll, mut buffer, snapshot, desktop_mask, shot, keys, device, card)
     let _ = std.sys.Poll.close(mut poll) ?? ()
     match stopped {
         .None => (),
@@ -332,14 +354,19 @@ pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, ke
     }
 }
 
-fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str) -> Option<std.sys.IoError>
-    needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } {
+fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str, device: str, card: str) -> Option<std.sys.IoError>
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, drm.Control, std.Unsafe } {
     let s = Server { clients: Vec.new_linear<Client>(), next_seq: 1 }
     defer close_server(move s)
+    // A card that probes and modesets decides the output size; anything else
+    // keeps the 1280x720 headless canvas.
+    let kms = drm.open(card)
+    let out_w: u32 = if kms.ready { kms.width } else { OUTPUT_WIDTH }
+    let out_h: u32 = if kms.ready { kms.height } else { OUTPUT_HEIGHT }
     let out = Output {
-        width: OUTPUT_WIDTH,
-        height: OUTPUT_HEIGHT,
-        pixels: render.canvas(OUTPUT_WIDTH, OUTPUT_HEIGHT),
+        width: out_w,
+        height: out_h,
+        pixels: render.canvas(out_w, out_h),
         snapshot: snapshot.clone(),
         commits: 0,
         serial: 1,
@@ -355,21 +382,36 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         focus_req_raw: 0,
         focus_req_surface: 0,
         layout: false,
+        focus_x: 0,
+        focus_y: 0,
+        mods_sent: 0,
+        locked_sent: 0,
+        kms: kms,
     }
-    session.set_output(mut out.sess, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    session.set_output(mut out.sess, out_w, out_h)
     apply_input(mut out, keys)
     let listener_raw = listener.borrow().raw_fd()
     if !watch(mut poll, listener_raw, LISTENER_TOKEN) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
     }
+    let dev = open_device(device)
+    if dev.raw >= 0 && !watch(mut poll, dev.raw, DEVICE_TOKEN) {
+        stop_device(mut dev, mut poll)
+    }
     std.sys.Stdio.write_out("native wayland server ready\n") ?? ()
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
-    loop {
+    let stopped: Option<std.sys.IoError> = loop {
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
             for i in 0..ready.len() {
                 let ev = ready[i]
-                if ev.token.raw == LISTENER_TOKEN {
+                if ev.token.raw == DEVICE_TOKEN {
+                    if ev.hangup || ev.error {
+                        stop_device(mut dev, mut poll)
+                    } else if dev.raw >= 0 {
+                        on_device(mut s, mut out, mut dev)
+                    }
+                } else if ev.token.raw == LISTENER_TOKEN {
                     accept_all(mut s, mut poll, listener)
                 } else {
                     let raw = ev.token.raw.to_i32() - 1
@@ -389,6 +431,9 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
             .None => continue,
         }
     }
+    std.os.close_quiet(move dev.fd)
+    drm.close(mut out.kms)
+    stopped
 }
 
 /// Accept one connection per readiness event. The listener is blocking, so we
@@ -442,6 +487,184 @@ fn take_client(mut s: Server, raw: i32) -> Option<Client> {
     try { .Some(s.clients.swap_remove(idx)?) } catch { std.NotFound {} => .None }
 }
 
+/// Open the input device named on the command line. Returns a dead Device
+/// (raw -1, an invalid placeholder descriptor) when the path is empty or
+/// cannot be opened, so a headless run without a device still serves clients.
+fn open_device(path: str) -> Device needs { std.os.Libc } {
+    if path.len() == 0 {
+        return Device { fd: std.os.from_raw(-1), raw: -1, pending: Vec.new() }
+    }
+    let opened = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0) catch {
+        std.os.Errno { code: _ } => return Device { fd: std.os.from_raw(-1), raw: -1, pending: Vec.new() },
+    }
+    let raw = opened.borrow().raw_fd()
+    Device { fd: move opened, raw: raw, pending: Vec.new() }
+}
+
+/// Stop watching a device that hung up (unplugged, or the writer end of a
+/// test FIFO closed). The descriptor closes when the loop ends.
+fn stop_device(mut dev: Device, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    if dev.raw < 0 { return }
+    let raw = dev.raw
+    dev.raw = -1
+    let _ = std.sys.Poll.deregister(mut poll, raw) ?? ()
+}
+
+/// Read whatever the device has ready, keep any partial record, and route
+/// every complete 24-byte input_event into the seat.
+fn on_device(mut s: Server, mut out: Output, mut dev: Device) needs { std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
+    let chunk: [u8; 384] = [0; 384]
+    loop {
+        let got = std.os.BorrowedFd.read(dev.fd.borrow(), mut chunk) catch { std.os.Errno { code: _ } => break }
+        if got == 0 { break }
+        for i in 0..got { dev.pending.push_byte(chunk[i]) }
+        if got < 384 { break }
+    }
+    let off: u64 = 0
+    loop {
+        if off + input.RECORD_LEN > dev.pending.len() { break }
+        let record: Vec<u8> = []
+        for i in 0..input.RECORD_LEN { record.push_byte(dev.pending[off + i]) }
+        let .Some(e) = input.decode_event(record, 0) else { break }
+        route_input(mut s, mut out, e)
+        off = off + input.RECORD_LEN
+    }
+    if off > 0 {
+        let rest: Vec<u8> = []
+        for i in off..dev.pending.len() { rest.push_byte(dev.pending[i]) }
+        dev.pending = rest
+    }
+}
+
+/// Route one decoded device event. The desktop session sees every event first
+/// (workspaces, launcher, pointer position, held modifiers); what is left is
+/// delivered to the focused client the way wl_seat specifies: wl_keyboard.key
+/// (press, repeat and release), wl_keyboard.modifiers when the mask changes,
+/// wl_pointer.button, wl_pointer.motion at surface-local coordinates, and
+/// wl_pointer.axis for wheel steps, each pointer event followed by
+/// wl_pointer.frame.
+fn route_input(mut s: Server, mut out: Output, e: input.Event) needs { std.os.Libc } {
+    let kind = input.kind(e)
+    let code = input.code(e)
+    let _ = session.feed(mut out.sess, e)
+    let mods = session.modifiers(out.sess)
+    let locked: u32 = if session.locked(out.sess) { input.MOD_CAPS } else { 0 }
+    if kind == input.EV_KEY {
+        if input.pointer_button(code) is .Some(btn) {
+            let what = input.key_action(e)
+            if what is .Ignored { return }
+            let state: u32 = if what is .Release { 0 } else { 1 }
+            let serial = out.serial
+            out.serial = out.serial + 1
+            let body: Vec<u8> = []
+            wire.put_u32(mut body, serial)
+            wire.put_u32(mut body, 0)
+            wire.put_u32(mut body, btn)
+            wire.put_u32(mut body, state)
+            send_focus_event(mut s, out, object.Kind.Pointer, 3, body)
+            send_frame(mut s, out)
+            return
+        }
+        let what = input.key_action(e)
+        if !(what is .Ignored) {
+            let state: u32 = if what is .Release { 0 } else { 1 }
+            let serial = out.serial
+            out.serial = out.serial + 1
+            let body: Vec<u8> = []
+            wire.put_u32(mut body, serial)
+            wire.put_u32(mut body, 0)
+            wire.put_u32(mut body, input.xkb_keycode(code))
+            wire.put_u32(mut body, state)
+            send_focus_event(mut s, out, object.Kind.Keyboard, 3, body)
+        }
+        if mods != out.mods_sent || locked != out.locked_sent {
+            send_modifiers(mut s, mut out, mods, locked)
+        }
+        return
+    }
+    if kind == input.EV_REL {
+        if code == input.REL_X || code == input.REL_Y {
+            let (px, py) = session.pointer(out.sess)
+            let sx = (px - out.focus_x).to_i32()
+            let sy = (py - out.focus_y).to_i32()
+            let serial = out.serial
+            out.serial = out.serial + 1
+            let body: Vec<u8> = []
+            wire.put_u32(mut body, serial)
+            wire.put_fixed(mut body, sx * 256)
+            wire.put_fixed(mut body, sy * 256)
+            send_focus_event(mut s, out, object.Kind.Pointer, 2, body)
+            send_frame(mut s, out)
+            return
+        }
+        if input.is_wheel(e) {
+            let axis: u32 = if code == input.REL_WHEEL { 0 } else { 1 }
+            let value = -input.axis_fixed(input.value(e))
+            let body: Vec<u8> = []
+            wire.put_u32(mut body, 0)
+            wire.put_u32(mut body, axis)
+            wire.put_fixed(mut body, value)
+            send_focus_event(mut s, out, object.Kind.Pointer, 4, body)
+            send_frame(mut s, out)
+        }
+    }
+}
+
+/// wl_pointer.frame: marks the end of one pointer event burst.
+fn send_frame(mut s: Server, out: Output) needs { std.os.Libc } {
+    let body: Vec<u8> = []
+    send_focus_event(mut s, out, object.Kind.Pointer, 5, body)
+}
+
+/// wl_keyboard.modifiers(serial, depressed, locked, group) after the mask
+/// changed, and remember what the focused client was last told.
+fn send_modifiers(mut s: Server, mut out: Output, mods: u32, locked: u32) needs { std.os.Libc } {
+    let serial = out.serial
+    out.serial = out.serial + 1
+    let body: Vec<u8> = []
+    wire.put_u32(mut body, serial)
+    wire.put_u32(mut body, mods)
+    wire.put_u32(mut body, locked)
+    wire.put_u32(mut body, 0)
+    send_focus_event(mut s, out, object.Kind.Keyboard, 4, body)
+    out.mods_sent = mods
+    out.locked_sent = locked
+}
+
+/// Send one event to every object of `kind` owned by the focused client.
+/// The client is taken out of the server list while it is written to and put
+/// back afterwards, the same way focus changes deliver enter/leave.
+fn send_focus_event(mut s: Server, out: Output, kind: object.Kind, opcode: u16, body: Vec<u8>) needs { std.os.Libc } {
+    if out.focus_raw == 0 { return }
+    let raw = out.focus_raw
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, seq, fd, objects, pending, fds, pools, buffers, surfaces, frames, sh } = move cl
+    for id in object.ids_of_kind(objects, kind) {
+        let copy: Vec<u8> = []
+        for i in 0..body.len() { copy.push_byte(body[i]) }
+        let ok = try {
+            send_event(fd, id, opcode, copy)?
+            true
+        } catch {
+            std.os.Errno { code: _ } => false
+        }
+        let _ = ok
+    }
+    s.clients.push_linear(Client {
+        raw: client_raw,
+        seq: seq,
+        fd: move fd,
+        objects: move objects,
+        pending: move pending,
+        fds: move fds,
+        pools: move pools,
+        buffers: move buffers,
+        surfaces: move surfaces,
+        frames: move frames,
+        sh: move sh,
+    })
+}
+
 /// Close everything a client owned: its descriptors, its pools' mappings and
 /// descriptors, and any received descriptor still queued for a message.
 fn release_client(move c: Client) needs { std.os.Libc, transport.Memory } {
@@ -481,7 +704,7 @@ fn on_client(
     raw: i32,
     mut buffer: transport.Buffer,
     mut out: Output,
-) needs { std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } {
+) needs { drm.Control, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } {
     let .Some(cl) = take_client(mut s, raw) else { return }
     let Client {
         raw: client_raw,
@@ -558,7 +781,7 @@ pub fn pump(
     mut frames: Vec<Frame>,
     mut sh: Shell,
     mut out: Output,
-) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } fails { std.os.Errno } {
+) -> bool needs { drm.Control, std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let off: u64 = 0
     let alive: bool = true
     loop (k: u64 = 0) {
@@ -613,7 +836,7 @@ pub fn dispatch(
     mut frames: Vec<Frame>,
     mut sh: Shell,
     mut out: Output,
-) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } fails { std.os.Errno } {
+) -> bool needs { drm.Control, std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let found = object.find(objects, object_id)
     let .Some(kind) = found else { return false }
     match kind {
@@ -1006,13 +1229,15 @@ fn deliver_focus(fd: std.os.Fd, objects: object.Table, surface_id: u32, ox: i64,
         wire.put_u32(mut enter, surface_id)
         wire.put_u32(mut enter, 0)
         send_event(fd, id, 1, enter)?
+        let locked: u32 = if session.locked(out.sess) { input.MOD_CAPS } else { 0 }
         let state: Vec<u8> = []
         wire.put_u32(mut state, serial)
         wire.put_u32(mut state, mods)
-        wire.put_u32(mut state, 0)
-        wire.put_u32(mut state, 0)
+        wire.put_u32(mut state, locked)
         wire.put_u32(mut state, 0)
         send_event(fd, id, 4, state)?
+        out.mods_sent = mods
+        out.locked_sent = locked
     }
     true
 }
@@ -1104,6 +1329,10 @@ priv fn settle_focus(mut s: Server, mut out: Output) needs { std.os.Libc } {
     let old_surf = out.focus_surface
     out.focus_raw = raw
     out.focus_surface = surf
+    if raw == 0 {
+        out.focus_x = 0
+        out.focus_y = 0
+    }
     if old_raw != 0 {
         focus_leave(mut s, old_raw, old_surf, mut out)
     }
@@ -1143,6 +1372,8 @@ priv fn focus_enter(mut s: Server, raw: i32, surface: u32, mut out: Output) need
         .Some(ti) => sh.toplevels[ti].y,
         .None => 0,
     }
+    out.focus_x = ox
+    out.focus_y = oy
     let ok = try { deliver_focus(fd, objects, surface, ox, oy, mut out)? } catch { std.os.Errno { code: _ } => false }
     let _ = ok
     s.clients.push_linear(Client {
@@ -1336,7 +1567,7 @@ fn surface_request(
     buffers: Vec<Buffer>,
     mut sh: Shell,
     mut out: Output,
-) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Memory, std.Unsafe } fails { std.os.Errno } {
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Memory, drm.Control, std.Unsafe } fails { std.os.Errno } {
     if opcode == OP_SURFACE_DESTROY {
         if find_surface(surfaces, object_id) is .Some(si) {
             let _ = surfaces.swap_remove(si) catch { std.NotFound {} => Surface { id: 0, pending_buffer: 0, pending_x: 0, pending_y: 0, attached: false, buffer: 0, x: 0, y: 0 } }
@@ -1577,6 +1808,7 @@ fn surface_request(
     }
 
     desktop_paint(mut out, sh)
+    drm.present(mut out.kms, out.pixels, out.width, out.height)
     out.commits = out.commits + 1
     write_snapshot(mut out)
     true

@@ -949,6 +949,201 @@ def run_input(binary, failures):
             server.communicate()
 
 
+def run_device(binary, failures):
+    """Feed live 24-byte input_event records through a FIFO device node.
+
+    The server opens the FIFO as its sixth argument and watches it in the
+    event loop. A client maps a surface, receives focus, and then the test
+    writes motion, pointer buttons, keys, modifiers and a wheel step; the
+    focused client must receive the matching wl_pointer / wl_keyboard events
+    at those objects.
+    """
+    runtime = tempfile.mkdtemp(prefix="hyperblood-device-")
+    path = os.path.join(runtime, "wayland-8")
+    fifo = os.path.join(runtime, "input.fifo")
+    os.mkfifo(fifo)
+    # Hold the write end open from the start so the FIFO never reports hangup
+    # before the test begins writing records.
+    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    server = subprocess.Popen([binary, path, "", "", "0,0,0,0", "", fifo],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        if not wait_for_socket(path):
+            failures.append("device: server never created its socket")
+            return
+        sock = connect(path)
+        try:
+            bind_registry(sock, failures, "client D")
+            bind(sock, 1, "wl_compositor", 4, 3)
+            bind(sock, 3, "wl_seat", 7, 20)
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (20, 0) or struct.unpack_from("<I", body, 0)[0] != 3:
+                failures.append(f"device: seat capabilities {obj}.{opcode}")
+            read_msg(sock)  # seat name
+            sock.sendall(pack_msg(3, 0, struct.pack("<I", 4)))
+            bind_shm(sock, 2, 5, failures, "client D")
+            sock.sendall(pack_msg(20, 0, struct.pack("<I", 21)))  # get_pointer
+            sock.sendall(pack_msg(20, 1, struct.pack("<I", 22)))  # get_keyboard
+            obj, opcode, body, fds = read_msg_fd(sock)
+            for fd in fds:
+                os.close(fd)
+            if (obj, opcode) != (22, 0) or struct.unpack_from("<I", body, 0)[0] != 1:
+                failures.append(f"device: expected wl_keyboard.keymap on 22, got {obj}.{opcode}")
+            fd = make_pool(1024)
+            try:
+                os.pwrite(fd, bytes([0, 0, 255, 0xFF]) * 256, 0)
+                pool = struct.pack("<I", 6) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+                send_with_fd(sock, pack_msg(5, 0, pool), fd)
+            finally:
+                os.close(fd)
+            sock.sendall(pack_msg(6, 0, struct.pack("<IiiiiI", 7, 0, 16, 16, 64, 0)))
+            sock.sendall(pack_msg(4, 1, struct.pack("<Iii", 7, 0, 0)))
+            sock.sendall(pack_msg(4, 2, struct.pack("<iiii", 0, 0, 16, 16)))
+            sock.sendall(pack_msg(4, 6))
+            sock.sendall(pack_msg(1, 0, struct.pack("<I", 8)))
+            seen = {}
+            sock.settimeout(1.5)
+            for _ in range(16):
+                try:
+                    obj, opcode, body = read_msg(sock)
+                except (TimeoutError, socket.timeout):
+                    failures.append(f"device: timed out waiting for focus, saw {sorted(seen)}")
+                    break
+                seen[(obj, opcode)] = body
+                if (8, 0) in seen and (21, 0) in seen and (22, 1) in seen:
+                    break
+            sock.settimeout(5.0)
+            for need, label in [((7, 0), "buffer release"), ((8, 0), "sync answer"),
+                                ((21, 0), "pointer enter"), ((22, 1), "keyboard enter")]:
+                if need not in seen:
+                    failures.append(f"device: no {label} ({need[0]}.{need[1]})")
+
+            def drain(seconds=0.35):
+                """Collect events until the server goes quiet for `seconds`."""
+                out = []
+                sock.settimeout(seconds)
+                while True:
+                    try:
+                        out.append(read_msg(sock))
+                    except (TimeoutError, socket.timeout):
+                        break
+                sock.settimeout(5.0)
+                return out
+
+            def send_records(records):
+                os.write(writer, b"".join(records))
+                return drain()
+
+            def fields(events, key):
+                return [body for (o, op, body) in events if (o, op) == key]
+
+            # Relative motion: the pointer moves to (120, 80) in output space
+            # and the focused surface sits at 0,0, so surface-local matches.
+            evs = send_records([input_event(2, 0, 120), input_event(2, 1, 80)])
+            motions = fields(evs, (21, 2))
+            if not motions:
+                failures.append("device: no wl_pointer.motion after REL_X/REL_Y")
+            else:
+                serial, fx, fy = struct.unpack_from("<Iii", motions[-1], 0)
+                if (fx, fy) != (120 << 8, 80 << 8):
+                    failures.append(f"device: motion at {(fx, fy)}, expected {(120 << 8, 80 << 8)}")
+            if not fields(evs, (21, 5)):
+                failures.append("device: no wl_pointer.frame after motion")
+
+            # Left button press and release.
+            evs = send_records([input_event(1, 272, 1)])
+            buttons = fields(evs, (21, 3))
+            if not buttons:
+                failures.append("device: no wl_pointer.button on press")
+            else:
+                serial, t, btn, state = struct.unpack_from("<IIII", buttons[-1], 0)
+                if (btn, state) != (272, 1):
+                    failures.append(f"device: button press was ({btn}, {state}), expected (272, 1)")
+            if not fields(evs, (21, 5)):
+                failures.append("device: no wl_pointer.frame after button press")
+            evs = send_records([input_event(1, 272, 0)])
+            buttons = fields(evs, (21, 3))
+            if not buttons:
+                failures.append("device: no wl_pointer.button on release")
+            else:
+                serial, t, btn, state = struct.unpack_from("<IIII", buttons[-1], 0)
+                if (btn, state) != (272, 0):
+                    failures.append(f"device: button release was ({btn}, {state}), expected (272, 0)")
+
+            # KEY_A (30) -> xkb keycode 38, no modifier change.
+            evs = send_records([input_event(1, 30, 1)])
+            keys = fields(evs, (22, 3))
+            if not keys:
+                failures.append("device: no wl_keyboard.key for KEY_A")
+            else:
+                serial, t, key, state = struct.unpack_from("<IIII", keys[-1], 0)
+                if (key, state) != (38, 1):
+                    failures.append(f"device: KEY_A was ({key}, {state}), expected (38, 1)")
+            if fields(evs, (22, 4)):
+                failures.append("device: modifiers sent for a key that changed no modifier")
+            evs = send_records([input_event(1, 30, 2), input_event(1, 30, 0)])
+            keys = fields(evs, (22, 3))
+            if len(keys) < 2:
+                failures.append(f"device: KEY_A repeat/release produced {len(keys)} key events")
+            else:
+                repeat = struct.unpack_from("<IIII", keys[0], 0)
+                release = struct.unpack_from("<IIII", keys[1], 0)
+                if (repeat[2], repeat[3]) != (38, 1):
+                    failures.append(f"device: KEY_A repeat was {(repeat[2], repeat[3])}, expected (38, 1)")
+                if (release[2], release[3]) != (38, 0):
+                    failures.append(f"device: KEY_A release was {(release[2], release[3])}, expected (38, 0)")
+
+            # Left Shift (42) -> keycode 50 and depressed modifier 1.
+            evs = send_records([input_event(1, 42, 1)])
+            keys = fields(evs, (22, 3))
+            mods = fields(evs, (22, 4))
+            if not keys or struct.unpack_from("<IIII", keys[-1], 0)[2:] != (50, 1):
+                failures.append("device: missing Shift press keycode 50")
+            if not mods:
+                failures.append("device: no wl_keyboard.modifiers on Shift press")
+            else:
+                serial, depressed, locked, group = struct.unpack_from("<IIII", mods[-1], 0)
+                if (depressed, locked) != (1, 0):
+                    failures.append(f"device: Shift modifiers {(depressed, locked)}, expected (1, 0)")
+            evs = send_records([input_event(1, 42, 0)])
+            mods = fields(evs, (22, 4))
+            if not mods or struct.unpack_from("<IIII", mods[-1], 0)[1] != 0:
+                failures.append("device: Shift release did not clear the depressed modifier")
+
+            # Caps Lock (58) -> keycode 66, locked mask 2; a repeat must not toggle again.
+            evs = send_records([input_event(1, 58, 1), input_event(1, 58, 2), input_event(1, 58, 0)])
+            mods = fields(evs, (22, 4))
+            if not mods:
+                failures.append("device: no modifiers on Caps Lock")
+            else:
+                serial, depressed, locked, group = struct.unpack_from("<IIII", mods[-1], 0)
+                if (depressed, locked) != (0, 2):
+                    failures.append(f"device: Caps Lock modifiers {(depressed, locked)}, expected (0, 2)")
+
+            # Wheel up (REL_WHEEL -1) -> wl_pointer.axis vertical, value +2560.
+            evs = send_records([input_event(2, 8, -1)])
+            axes = fields(evs, (21, 4))
+            if not axes:
+                failures.append("device: no wl_pointer.axis on REL_WHEEL")
+            else:
+                t, axis, value = struct.unpack_from("<IIi", axes[-1], 0)
+                if (axis, value) != (0, 2560):
+                    failures.append(f"device: wheel axis {(axis, value)}, expected (0, 2560)")
+            if not fields(evs, (21, 5)):
+                failures.append("device: no wl_pointer.frame after axis")
+        finally:
+            sock.close()
+    finally:
+        os.close(writer)
+        time.sleep(0.05)
+        server.terminate()
+        try:
+            server.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.communicate()
+
+
 def run_desktop(binary, failures):
     """The built-in desktop layer: bar, launcher and notifications."""
     runtime = tempfile.mkdtemp(prefix="hyperblood-desktop-")
@@ -1187,6 +1382,7 @@ def main():
         time.sleep(0.05)
         run_desktop(binary, failures)
         run_input(binary, failures)
+        run_device(binary, failures)
         time.sleep(0.05)
         run_screenshot(binary, failures)
     finally:
@@ -1210,7 +1406,7 @@ def main():
           " exclusive zones + toplevel re-tiling, keymap fd, focus enter/leave,"
           " cross-client tiling,"
           " desktop bar/launcher/notifications, screenshot region,"
-          " scripted input replay")
+          " scripted input replay, live evdev device routing")
     return 0
 
 

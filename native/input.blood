@@ -92,7 +92,7 @@ pub fn key_action(e: Event) -> KeyAction {
 }
 
 /// evdev key codes start at 1; xkb key codes are offset by 8.
-priv fn xkb_keycode(code: u16) -> u32 {
+pub fn xkb_keycode(code: u16) -> u32 {
     code.to_u32() + 8
 }
 
@@ -169,11 +169,11 @@ pub fn move_axis(pos: i64, delta: i32, max: i64) -> i64 {
 /// Wheel steps (REL_WHEEL / REL_HWHEEL value, usually -1..1) in Wayland axis
 /// fixed point. Positive is away from the user for vertical, right for
 /// horizontal; callers negate where the compositor convention differs.
-priv fn axis_fixed(value: i32) -> i32 {
+pub fn axis_fixed(value: i32) -> i32 {
     value * WHEEL_STEP_FIXED
 }
 
-priv fn is_wheel(e: Event) -> bool {
+pub fn is_wheel(e: Event) -> bool {
     e.type_ == EV_REL && (e.code == REL_WHEEL || e.code == REL_HWHEEL)
 }
 
