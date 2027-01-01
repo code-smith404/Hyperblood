@@ -1,0 +1,128 @@
+// Client object table.
+//
+// A Wayland client refers to server-side objects by 32-bit ids it allocates
+// itself; the server keeps one table per client and looks the id up on every
+// request. Ids are never reused by the client, so a destroyed id stays dead
+// until the client disconnects: a request naming it is a protocol error, not a
+// fresh object.
+//
+// The table is a flat, bounded array so allocation never touches the heap
+// during a session.
+
+namespace object
+
+pub const MAX_OBJECTS: u64 = 256
+pub const DISPLAY_ID: u32 = 1
+
+@derive(Copy)
+pub enum Kind {
+    Display,
+    Registry,
+    Compositor,
+    Surface,
+    XdgSurface,
+    Seat,
+    Output,
+    Shm,
+}
+
+@derive(Copy)
+pub struct Entry {
+    id: u32,
+    kind: Kind,
+    alive: bool,
+}
+
+pub struct Table {
+    slots: Vec<Entry>,
+    live: u64,
+}
+
+pub fn table() -> Table {
+    Table { slots: Vec.filled(MAX_OBJECTS, Entry { id: 0, kind: Kind.Display, alive: false }), live: 0 }
+}
+
+/// Register `id` for `kind`. Fails when the id is already live (a duplicate
+/// new_id is a client bug) or when the table is full.
+pub fn insert(mut t: Table, id: u32, kind: Kind) -> bool {
+    let free: u64 = MAX_OBJECTS
+    loop (i: u64 = 0) {
+        if i >= MAX_OBJECTS { break }
+        let e = t.slots[i]
+        if e.alive && e.id == id { return false }
+        if !e.alive && free == MAX_OBJECTS { free = i }
+        continue(i + 1)
+    }
+    if free == MAX_OBJECTS { return false }
+    t.slots[free] = Entry { id: id, kind: kind, alive: true }
+    t.live = t.live + 1
+    true
+}
+
+pub fn find(t: Table, id: u32) -> Option<Kind> {
+    loop (i: u64 = 0) {
+        if i >= MAX_OBJECTS { return .None }
+        let e = t.slots[i]
+        if e.alive && e.id == id { return .Some(e.kind) }
+        continue(i + 1)
+    }
+}
+
+pub fn release(mut t: Table, id: u32) -> bool {
+    loop (i: u64 = 0) {
+        if i >= MAX_OBJECTS { return false }
+        let e = t.slots[i]
+        if e.alive && e.id == id {
+            t.slots[i] = Entry { id: id, kind: e.kind, alive: false }
+            t.live = t.live - 1
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn live_count(t: Table) -> u64 {
+    t.live
+}
+
+test "objects are looked up by id" {
+    let t = table()
+    assert insert(mut t, 2, Kind.Surface)
+    assert find(t, 2) is .Some(Kind.Surface)
+    assert find(t, 3) is .None
+}
+
+test "a duplicate id is refused" {
+    let t = table()
+    assert insert(mut t, 4, Kind.Surface)
+    assert !insert(mut t, 4, Kind.Seat)
+    assert live_count(t) == 1
+}
+
+test "a released id is gone and its slot comes back" {
+    let t = table()
+    assert insert(mut t, 5, Kind.Output)
+    assert release(mut t, 5)
+    assert find(t, 5) is .None
+    assert live_count(t) == 0
+    assert insert(mut t, 6, Kind.Shm)
+    assert live_count(t) == 1
+}
+
+test "releasing an unknown id changes nothing" {
+    let t = table()
+    assert insert(mut t, 7, Kind.Registry)
+    assert !release(mut t, 8)
+    assert live_count(t) == 1
+}
+
+test "the table fills up and then refuses new ids" {
+    let t = table()
+    loop (i: u64 = 0) {
+        if i >= MAX_OBJECTS { break }
+        assert insert(mut t, (i + 2).to_u32(), Kind.Surface)
+        continue(i + 1)
+    }
+    assert live_count(t) == MAX_OBJECTS
+    assert !insert(mut t, 9999, Kind.Surface)
+}

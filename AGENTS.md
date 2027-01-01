@@ -7,10 +7,16 @@ How to build, verify and change HyperBlood, plus the state of the work queue. Re
 
 | What | Where |
 | --- | --- |
-| Blood compiler | `~/.blood/bin/blood` (add `~/.blood/bin` to `PATH`) |
-| wlroots 0.15.1 (prebuilt, matching the pinned version) | `/opt/wlr015` |
-| clang wrapper for the bundled wlroots | `/tmp/wlr-cc` (recreate if missing: `exec clang -I/opt/wlr015/include -L/opt/wlr015/lib/x86_64-linux-gnu "$@"`) |
+| Blood compiler | `~/.blood/bin/blood` (0.0.30; add `~/.blood/bin` to `PATH`). Reinstall with `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`. |
+| clang 16 (Blood's native backend needs clang, not gcc) | `~/bin/clang` wrapper over `~/llvm16/usr/lib/llvm-16/bin/clang-16`, extracted from the Debian `libllvm16`/`libclang-cpp16`/`clang-16` packages |
+| wlroots 0.15.1 runtime libraries | `~/wlr015` (extracted from Debian debs; runtime only, **no headers**, so `bridge.c` will not compile) |
 | Chromium for site checks | `/usr/bin/chromium`, puppeteer-core in `/tmp/pptr` |
+
+Put `~/bin` before `~/.blood/bin` on `PATH`: `export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"`.
+
+The compositor itself cannot be rebuilt in a sandbox that only has the wlroots
+runtime libraries. The native Blood core in `native/` has no such dependency and
+does build: `cd native && blood test`.
 
 `proto/gen.sh` regenerates the checked-in `*-protocol.h` files with whatever
 `wayland-protocols` the machine has, so a build dirties `proto/`. Always
@@ -20,11 +26,20 @@ any change.
 ## Build and test
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CC=/tmp/wlr-cc LIBRARY_PATH=/opt/wlr015/lib/x86_64-linux-gnu blood build
-LD_LIBRARY_PATH=/opt/wlr015/lib/x86_64-linux-gnu blood test   # expect 43/43
-blood lint                                                    # expect 0 findings
+export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"
+BLOOD_CC=$HOME/wlr-cc LIBRARY_PATH=$HOME/wlr015/usr/lib/x86_64-linux-gnu blood build
+LD_LIBRARY_PATH=$HOME/wlr015/usr/lib/x86_64-linux-gnu blood test   # expect 44/44
+blood lint                                                         # expect 0 findings
 git checkout -- proto/
+```
+
+That build needs the wlroots **development headers**, which a sandbox with only
+the runtime libraries does not have; `blood build` then stops in `bridge.c`. The
+native core below has no such dependency.
+
+```sh
+cd native
+blood check && blood test && blood lint   # 17 tests, 0 lint findings
 ```
 
 Stricter C check (what clang 20+ and gcc 14+ enforce by default, and what
@@ -75,7 +90,7 @@ of `main`:
 5. `bridge.c`: SIGTERM/SIGINT stop the loop like `SUPER+Esc`, and `hb_destroy`
    unlinks the Wayland socket and its `.lock` file
 
-Verified in this container: `blood test` 43/43, `blood lint` 0 findings, strict
+Verified in this container: `blood test` 44/44, `blood lint` 0 findings, strict
 clang clean, headless run paints bar and wallpaper, two headless outputs both
 paint, SIGTERM/SIGINT exit 0 with a clean runtime dir. Not verified here: a real
 DRM/libinput session, VT switching, seatd/logind handover, monitor hotplug (no

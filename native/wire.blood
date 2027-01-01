@@ -1,0 +1,108 @@
+// Wayland wire protocol: headers, argument encoding, and a bounds-checked
+// reader.
+//
+// The wire format is little-endian. Every message starts with an 8-byte header:
+// an object id (u32), then the opcode (u16) and the total message size in bytes
+// (u16) packed into one u32. `size` counts the header itself and is always a
+// multiple of four, because every argument is padded to a 32-bit boundary.
+//
+// Strings and arrays are length-prefixed with a u32 that counts the bytes
+// including the string's trailing NUL, and the payload is padded with NULs to a
+// four-byte boundary. File descriptors never appear in the byte stream: they
+// arrive out of band through SCM_RIGHTS ancillary data and the message carries
+// only their index.
+//
+// This is the foundation of the native server: HyperBlood owns these bytes
+// instead of delegating to libwayland-server.
+
+namespace wire
+
+pub const HEADER_SIZE: u64 = 8
+pub const MAX_MESSAGE_SIZE: u16 = 4096
+
+@derive(Copy)
+pub struct Header {
+    object: u32,
+    opcode: u16,
+    size: u16,
+}
+
+pub fn header(object: u32, opcode: u16, size: u16) -> Header {
+    Header { object: object, opcode: opcode, size: size }
+}
+
+fn pad4(n: u64) -> u64 {
+    (n + 3) / 4 * 4
+}
+
+/// Little-endian header bytes, ready to write to the socket.
+pub fn encode_header(h: Header) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_u32(mut out, h.object)
+    put_u16(mut out, h.opcode)
+    put_u16(mut out, h.size)
+    out
+}
+
+/// Split a header off the front of `buf`. Rejects a message whose size is
+/// smaller than the header, not a multiple of four, or larger than the bytes
+/// actually available.
+pub fn decode_header(buf: Vec<u8>) -> Header fails { std.Malformed } {
+    if buf.len() < HEADER_SIZE { fail std.Malformed { at: 0 } }
+    let object = get_u32(buf, 0)?
+    let opcode = get_u16(buf, 4)?
+    let size = get_u16(buf, 6)?
+    if size.to_u64() < HEADER_SIZE { fail std.Malformed { at: 6 } }
+    if size.to_u64() % 4 != 0 { fail std.Malformed { at: 6 } }
+    if size.to_u64() > buf.len() { fail std.Malformed { at: 6 } }
+    Header { object: object, opcode: opcode, size: size }
+}
+
+pub fn put_u16(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+}
+
+pub fn put_u32(mut v: Vec<u8>, x: u32) {
+    put_u16(mut v, (x & 0xFFFF).to_u16())
+    put_u16(mut v, ((x >> 16) & 0xFFFF).to_u16())
+}
+
+pub fn get_u16(buf: Vec<u8>, off: u64) -> u16 fails { std.Malformed } {
+    if off + 2 > buf.len() { fail std.Malformed { at: off } }
+    let lo: u16 = buf[off].to_u16()
+    let hi: u16 = buf[off + 1].to_u16()
+    lo | (hi << 8)
+}
+
+pub fn get_u32(buf: Vec<u8>, off: u64) -> u32 fails { std.Malformed } {
+    let lo: u32 = get_u16(buf, off)?.to_u32()
+    let hi: u32 = get_u16(buf, off + 2)?.to_u32()
+    lo | (hi << 16)
+}
+
+/// A string argument: u32 length counting the NUL, the bytes, NUL padding to a
+/// four-byte boundary.
+pub fn put_string(mut v: Vec<u8>, s: str) {
+    let n: u64 = s.len() + 1
+    put_u32(mut v, n.to_u32())
+    for i in 0..s.len() {
+        v.push(s.byte(i))
+    }
+    v.push(0)
+    let padded: u64 = pad4(n)
+    loop (k: u64 = n) {
+        if k >= padded { break }
+        v.push(0)
+        continue(k + 1)
+    }
+}
+
+/// Fixed-point argument: signed 24.8, stored as i32 hundredths.
+pub fn put_fixed(mut v: Vec<u8>, hundredths: i32) {
+    put_u32(mut v, hundredths.to_u32())
+}
+
+pub fn fixed_to_milli(hundredths: i32) -> i64 {
+    hundredths.to_i64() * 1000 / 256
+}
