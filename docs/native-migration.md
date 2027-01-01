@@ -13,12 +13,12 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 40 tests in `native/` |
+| 3. Wire codec + object table | done, 50 tests in `native/` |
 | 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
 | 5. Core protocols | done: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done`, `wl_output` info, `wl_seat` capabilities/name, `xdg_wm_base` + `xdg_surface`/`xdg_toplevel`/`xdg_popup`/`xdg_positioner`, `zwlr_layer_shell_v1` + `zwlr_layer_surface_v1` |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; DRM/KMS, GBM/EGL and hardware damage blocked (no DRM node here) |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); device loop blocked (no `/dev/input` here) |
-| 8. Desktop components: bar, launcher, notifications, screenshots | pending |
+| 8. Desktop components: bar, launcher, notifications, screenshots | bar, launcher, notifications and screenshot regions drawn into the output and pixel-checked (`native/font.blood`, `native/desktop.blood`); no input to open the launcher or switch workspaces yet |
 | 9. Remove wlroots, Lua and `bridge.c` | pending, gated on 4-7 |
 | 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); hardware paths and tuning pending |
 
@@ -197,15 +197,40 @@ Implemented so far:
   Wayland 24.8 fixed point. The functions stay module-private until the device
   loop in `display.blood` calls them.
 
+- `native/font.blood`: a 5x7 bitmap font (digits, uppercase letters, a few
+  punctuation marks; lowercase folds to uppercase) with `text_width`,
+  `fit_chars` and `draw_text` into the RGB canvas. It replaces libfreetype,
+  pango and cairo for the built-in components.
+- `native/desktop.blood`: the desktop components as pure functions over the
+  canvas. The bar is a 32px strip with five workspace pills (the active one
+  lit and numbered from 1), the active window title clipped to the room left
+  before a right-aligned `HH:MM:SS` clock. The launcher is a centred panel,
+  filtered case-insensitively by query, capped at eight rows, with the
+  selected row highlighted. Notifications stack top-right below the bar, each
+  with an accent stripe, title and body. `crop` produces a clipped screenshot
+  region, padding anything outside the output with the backdrop.
+
+`display.blood` wires the components in behind an optional third argument:
+`hyperblood-native <socket> [snapshot.ppm] [bar,launcher,notices|all]
+[x,y,w,h]`. With `bar` enabled, toplevels tile the area below the bar
+(1280x688 instead of 1280x720) and the bar shows the title of the first mapped
+toplevel (`xdg_toplevel.set_title` is now stored, up to 40 bytes). The
+launcher lists those titles, and a notification titled with the window name
+appears when a toplevel maps and expires after 24 commits. The optional
+fourth argument writes `x,y,w,h` as the snapshot (a screenshot of that region)
+instead of the full frame. Without the desktop argument the server behaves
+exactly as before.
+
 The output exists only in software: there is no DRM/KMS device, GBM/EGL renderer
 or evdev input yet (see the blockers below). A client can walk the registry,
 create a surface, attach a shm buffer, commit and see its pixels in the
 snapshot, but nothing is presented on real hardware.
 
-Tests: 40 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
+Tests: 50 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
 over a socket pair, the software renderer's blit/clip/PPM rules, the column and
-layer placement geometry, and evdev record decoding, key/modifier state,
-button mapping and pointer motion), plus
+layer placement geometry, evdev record decoding, key/modifier state, button
+mapping and pointer motion, font glyph rows and text fitting, and the bar,
+launcher, notification and screenshot-crop pixels), plus
 `native/test/protocol_smoke.py`, a client written against the wire protocol
 itself. It connects, walks the registry, binds `wl_compositor`, creates and
 commits a surface, round-trips a sync, destroys the surface, passes a
@@ -219,7 +244,12 @@ A shell client checks `wl_output` geometry/mode/scale/done, `wl_seat`
 capabilities/name, the full xdg_surface configure/ack_configure handshake for
 two toplevels (1280x720 then 640x720 in the second column), title/app-id and
 toplevel pixels in their columns, and a top-anchored 1280x32 layer-shell bar
-with its configure/ack, release and pixels.
+with its configure/ack, release and pixels. A desktop client starts a second
+server with `all` and checks the bar strip, workspace pills, title and clock
+pixels, the toplevel tiled below the bar, the launcher panel, the notification
+and its expiry state; a screenshot client checks that a `100,40,320,180`
+region snapshot is exactly that size and that a region crossing the output
+edge is padded with the backdrop.
 
 ## Native benchmark (phase 10)
 
@@ -259,6 +289,11 @@ target once real outputs and damage tracking exist.
   libinput/libudev/libseat acquisition and real keymaps (libxkbcommon) cannot
   be exercised here. The decoding and state logic in `native/input.blood` is
   tested against synthetic records instead.
+- **No input means the desktop layer is driven by flags, not gestures.** The
+  launcher cannot be opened from a keyboard yet, workspaces cannot be
+  switched, notifications come only from toplevel mapping rather than a
+  notification bus, and the screenshot region is a command-line argument
+  rather than an interactive selection.
 - **XWayland** stays an external integration. It is an X server, not part of the
   compositor.
 - **`libxkbcommon`** stays, for the reason given above.
@@ -268,7 +303,7 @@ target once real outputs and damage tracking exist.
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-sh test/run.sh          # check, 40 unit tests, lint, build, then the socket client
+sh test/run.sh          # check, 50 unit tests, lint, build, then the socket client
 python3 test/benchmark.py   # headless memory, idle CPU and commit throughput
 ```
 

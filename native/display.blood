@@ -171,6 +171,8 @@ struct Toplevel {
     width: u32,
     height: u32,
     mapped: bool,
+    title: [u8; 40],
+    title_len: u32,
 }
 
 @derive(Copy)
@@ -223,6 +225,15 @@ fn new_shell() -> Shell {
     }
 }
 
+/// Which built-in desktop components draw over the output. Selected on the
+/// command line: `bar`, `launcher`, `notices` (comma separated) or `all`.
+pub const DESKTOP_BAR: u32 = 1
+pub const DESKTOP_LAUNCHER: u32 = 2
+pub const DESKTOP_NOTICES: u32 = 4
+
+/// Longest toplevel title kept for the bar/launcher/notifications.
+pub const TITLE_MAX: u64 = 40
+
 /// The software output every committed surface is composited into. With a
 /// snapshot path set, each commit rewrites a binary PPM of the canvas.
 pub struct Output {
@@ -231,6 +242,12 @@ pub struct Output {
     pixels: Vec<u8>,
     snapshot: str,
     commits: u64,
+    desktop: u32,
+    active: u64,
+    notice_ttl: u64,
+    notice_title: [u8; 40],
+    notice_title_len: u32,
+    shot: desktop.Rect,
 }
 
 struct Client {
@@ -250,17 +267,21 @@ struct Server {
     clients: Vec<Client>,
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Fs }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm]\n")?
+        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm] [bar,launcher,notices] [x,y,w,h]\n")?
         return 2
     }
     let snapshot = if args.len() >= 2 { args[1] } else { "" }
     let snapshot = snapshot.clone()
+    let desktop_mask = if args.len() >= 3 { parse_desktop(args[2]) } else { 0 }
+    // Optional fourth argument: screenshot region x,y,w,h written instead of
+    // the whole output (empty or zero size writes the full frame).
+    let shot = if args.len() >= 4 { parse_region(args[3]) } else { desktop.Rect { x: 0, y: 0, w: 0, h: 0 } }
     provide { transport.Socket, transport.Memory, std.Unsafe } {
-        serve(args[0], snapshot)?
+        serve(args[0], snapshot, desktop_mask, shot)?
     }
     0
 }
@@ -277,14 +298,14 @@ fn watch(mut poll: std.sys.Poller, raw: i32, token: u64) -> bool needs { std.sys
 /// Listen on `path` and serve every client at once. A readiness queue carries
 /// the listener and each client socket; accepted sockets are non-blocking and
 /// read with MSG_DONTWAIT, so one slow client never stalls the others.
-pub fn serve(path: str, snapshot: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, transport.Socket, transport.Memory, std.Unsafe }
+pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe }
     fails { std.sys.IoError, std.os.Errno } {
     let listener = std.os.unix_listen(path, 16)?
     defer std.os.close_quiet(move listener)
     let poll = std.sys.Poll.open()?
     let buffer = transport.buffer()?
     defer transport.close_buffer(move buffer)
-    let stopped = run(listener, mut poll, mut buffer, snapshot)
+    let stopped = run(listener, mut poll, mut buffer, snapshot, desktop_mask, shot)
     let _ = std.sys.Poll.close(mut poll) ?? ()
     match stopped {
         .None => (),
@@ -292,8 +313,8 @@ pub fn serve(path: str, snapshot: str) needs { std.sys.Stdio, std.os.Libc, std.s
     }
 }
 
-fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str) -> Option<std.sys.IoError>
-    needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, transport.Socket, transport.Memory, std.Unsafe } {
+fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect) -> Option<std.sys.IoError>
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } {
     let s = Server { clients: Vec.new_linear<Client>() }
     defer close_server(move s)
     let out = Output {
@@ -302,6 +323,12 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         pixels: render.canvas(OUTPUT_WIDTH, OUTPUT_HEIGHT),
         snapshot: snapshot.clone(),
         commits: 0,
+        desktop: desktop_mask,
+        active: 0,
+        notice_ttl: 0,
+        notice_title: [0; 40],
+        notice_title_len: 0,
+        shot: shot,
     }
     let listener_raw = listener.borrow().raw_fd()
     if !watch(mut poll, listener_raw, LISTENER_TOKEN) {
@@ -421,7 +448,7 @@ fn on_client(
     raw: i32,
     mut buffer: transport.Buffer,
     mut out: Output,
-) needs { std.sys.Poll, std.os.Libc, std.sys.Fs, transport.Socket, transport.Memory, std.Unsafe } {
+) needs { std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, std.Unsafe } {
     let .Some(cl) = take_client(mut s, raw) else { return }
     let Client {
         raw: client_raw,
@@ -493,7 +520,7 @@ pub fn pump(
     mut frames: Vec<Frame>,
     mut sh: Shell,
     mut out: Output,
-) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let off: u64 = 0
     let alive: bool = true
     loop (k: u64 = 0) {
@@ -548,7 +575,7 @@ pub fn dispatch(
     mut frames: Vec<Frame>,
     mut sh: Shell,
     mut out: Output,
-) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     let found = object.find(objects, object_id)
     let .Some(kind) = found else { return false }
     match kind {
@@ -741,8 +768,127 @@ fn copy_from(addr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
     out
 }
 
+/// Parse the third CLI argument: comma-separated `bar`, `launcher`,
+/// `notices`, or `all`/`none`. Unknown words are ignored.
+fn parse_desktop(spec: str) -> u32 {
+    let mask: u32 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        let at_end = i >= spec.len()
+        if at_end || spec.byte(i) == 44 {
+            let word: Vec<u8> = []
+            for k in start..i {
+                word.push_byte(spec.byte(k))
+            }
+            let w = word.into_str_lossy()
+            if w == "bar" || w == "all" { mask = mask | DESKTOP_BAR }
+            if w == "launcher" || w == "all" { mask = mask | DESKTOP_LAUNCHER }
+            if w == "notices" || w == "all" { mask = mask | DESKTOP_NOTICES }
+            start = i + 1
+        }
+        if at_end { break }
+        i = i + 1
+    }
+    mask
+}
+
+/// Parse a screenshot region "x,y,w,h" (four decimal integers). A malformed
+/// value or non-positive size means "whole output".
+fn parse_region(spec: str) -> desktop.Rect {
+    let full = desktop.Rect { x: 0, y: 0, w: 0, h: 0 }
+    let nums: [i64; 4] = [0; 4]
+    let count: u64 = 0
+    let neg: bool = false
+    let cur: i64 = 0
+    let i: u64 = 0
+    loop {
+        let at_end = i >= spec.len()
+        let c = if at_end { 0 } else { spec.byte(i) }
+        if !at_end && c == 45 && cur == 0 {
+            neg = true
+        } else if !at_end && c >= 48 && c <= 57 {
+            cur = cur * 10 + (c - 48).to_i64()
+        } else if at_end || c == 44 {
+            if count >= 4 {
+                // Too many fields.
+                return full
+            }
+            nums[count] = if neg { -cur } else { cur }
+            count = count + 1
+            cur = 0
+            neg = false
+        } else {
+            return full
+        }
+        if at_end { break }
+        i = i + 1
+    }
+    if count != 4 || nums[2] <= 0 || nums[3] <= 0 { return full }
+    desktop.Rect { x: nums[0], y: nums[1], w: nums[2], h: nums[3] }
+}
+
+/// A title kept as a fixed byte array, as an owned string.
+fn title_str(bytes: [u8; 40], len: u64) -> str {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        if i >= len || i >= TITLE_MAX { break }
+        v.push_byte(bytes[i])
+        i = i + 1
+    }
+    v.into_str_lossy()
+}
+
+/// The active window title for the bar: the first mapped toplevel with a
+/// title, otherwise the first mapped one by its window count.
+fn bar_title(sh: Shell) -> str {
+    for i in 0..sh.toplevels.len() {
+        let t = sh.toplevels[i]
+        if t.mapped && t.title_len > 0 {
+            return title_str(t.title, t.title_len.to_u64())
+        }
+    }
+    ""
+}
+
+/// Draw whichever native desktop components are enabled over the newly
+/// composited canvas, just before the snapshot is written. The notification
+/// expires after a fixed number of commits.
+priv fn desktop_paint(mut out: Output, sh: Shell) needs { std.sys.Clock } {
+    if out.desktop == 0 { return }
+    if out.desktop & DESKTOP_BAR != 0 {
+        let now = std.time.utc(std.sys.Clock.wall())
+        let clock = std.time.format_time(now.time)
+        desktop.draw_bar(mut out.pixels, out.width, out.height, out.active, bar_title(sh), clock)
+    }
+    if out.desktop & DESKTOP_LAUNCHER != 0 {
+        let items: Vec<str> = []
+        for i in 0..sh.toplevels.len() {
+            let t = sh.toplevels[i]
+            if t.title_len > 0 { items.push(title_str(t.title, t.title_len.to_u64())) }
+        }
+        let _ = desktop.draw_launcher(mut out.pixels, out.width, out.height, items, 0, "")
+    }
+    if out.desktop & DESKTOP_NOTICES != 0 && out.notice_ttl > 0 {
+        let t = title_str(out.notice_title, out.notice_title_len.to_u64())
+        desktop.draw_notice(mut out.pixels, out.width, out.height, 0, t, "NEW WINDOW")
+        out.notice_ttl = out.notice_ttl - 1
+    }
+}
+
 priv fn write_snapshot(mut out: Output) needs { std.sys.Fs } {
     if out.snapshot.len() == 0 { return }
+    if out.shot.w > 0 && out.shot.h > 0 {
+        // Screenshot of a region: the crop is clipped to the output and
+        // padded with the backdrop, so the image is always w x h.
+        let w = out.shot.w.to_u32()
+        let h = out.shot.h.to_u32()
+        let rgb = desktop.crop(out.pixels, out.width, out.height, out.shot.x, out.shot.y, w, h)
+        let image = render.ppm(w, h, rgb)
+        let _ = std.sys.Fs.write(out.snapshot, image) ?? ()
+        return
+    }
     let image = render.ppm(out.width, out.height, out.pixels)
     let _ = std.sys.Fs.write(out.snapshot, image) ?? ()
 }
@@ -759,7 +905,7 @@ fn surface_request(
     buffers: Vec<Buffer>,
     mut sh: Shell,
     mut out: Output,
-) -> bool needs { std.os.Libc, std.sys.Fs, transport.Memory, std.Unsafe } fails { std.os.Errno } {
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, transport.Memory, std.Unsafe } fails { std.os.Errno } {
     if opcode == OP_SURFACE_DESTROY {
         if find_surface(surfaces, object_id) is .Some(si) {
             let _ = surfaces.swap_remove(si) catch { std.NotFound {} => Surface { id: 0, pending_buffer: 0, pending_x: 0, pending_y: 0, attached: false, buffer: 0, x: 0, y: 0 } }
@@ -887,7 +1033,16 @@ fn surface_request(
                 width: t.width,
                 height: t.height,
                 mapped: now_mapped,
+                title: t.title,
+                title_len: t.title_len,
             })
+            // A window that just mapped raises a notification (for the
+            // built-in notification component, drawn for a few commits).
+            if now_mapped {
+                out.notice_title = t.title
+                out.notice_title_len = t.title_len
+                out.notice_ttl = 24
+            }
         }
     }
 
@@ -949,6 +1104,7 @@ fn surface_request(
         frames.push(f)
     }
 
+    desktop_paint(mut out, sh)
     out.commits = out.commits + 1
     write_snapshot(mut out)
     true
@@ -1171,15 +1327,20 @@ fn xdg_surface_request(
         let index = sh.toplevels.len()
         let count = index + 1
         let geo = shell.column(index, count, out.width, out.height)
+        // With the built-in bar enabled, toplevels tile the area below it.
+        let tile_y = if out.desktop & DESKTOP_BAR != 0 { desktop.BAR_HEIGHT.to_i64() } else { 0 }
+        let tile_h = if geo.h > tile_y { geo.h - tile_y } else { geo.h }
         sh.toplevels.push(Toplevel {
             id: new_id,
             xdg_surface: object_id,
             surface: x.surface,
             x: geo.x,
-            y: geo.y,
+            y: geo.y + tile_y,
             width: geo.w.to_u32(),
-            height: geo.h.to_u32(),
+            height: tile_h.to_u32(),
             mapped: false,
+            title: [0; 40],
+            title_len: 0,
         })
         let serial = x.serial + 1
         let _ = sh.xdg_surfaces.swap_remove(xi) catch { std.NotFound {} => return false }
@@ -1198,7 +1359,7 @@ fn xdg_surface_request(
         // xdg_toplevel.configure(width, height, states[tiled_*])
         let configure: Vec<u8> = []
         wire.put_u32(mut configure, geo.w.to_u32())
-        wire.put_u32(mut configure, geo.h.to_u32())
+        wire.put_u32(mut configure, tile_h.to_u32())
         wire.put_u32(mut configure, 4)
         for st in [5u32, 6, 7, 8] {
             wire.put_u32(mut configure, st)
@@ -1302,10 +1463,41 @@ fn toplevel_request(
     mut sh: Shell,
 ) -> bool {
     let _ = fd
+    if opcode == 2 {
+        // xdg_toplevel.set_title(title): keep the first TITLE_MAX bytes so
+        // the bar, launcher and notifications can show the window name.
+        let .Some(slen) = wire.read_u32(body, 0) else { return true }
+        let .Some(ti) = find_toplevel(sh.toplevels, object_id) else { return true }
+        let t = sh.toplevels[ti]
+        let raw = if slen == 0 { 0 } else { slen - 1 }
+        let count = if raw.to_u64() > TITLE_MAX { TITLE_MAX } else { raw.to_u64() }
+        let title: [u8; 40] = [0; 40]
+        let i: u64 = 0
+        loop {
+            if i >= count { break }
+            let at = 4 + i
+            if at < body.len() { title[i] = body[at] }
+            i = i + 1
+        }
+        let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => return true }
+        sh.toplevels.push(Toplevel {
+            id: t.id,
+            xdg_surface: t.xdg_surface,
+            surface: t.surface,
+            x: t.x,
+            y: t.y,
+            width: t.width,
+            height: t.height,
+            mapped: t.mapped,
+            title: title,
+            title_len: count.to_u32(),
+        })
+        return true
+    }
     let _ = body
     if opcode == OP_TOPLEVEL_DESTROY {
         if find_toplevel(sh.toplevels, object_id) is .Some(ti) {
-            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false } }
+            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false, title: [0; 40], title_len: 0 } }
         }
         object.release(mut objects, object_id)
         return true
@@ -1657,4 +1849,17 @@ fn send_global(fd: std.os.Fd, registry_id: u32, name: u32, iface: str, version: 
     wire.put_string(mut body, iface)
     wire.put_u32(mut body, version)
     send_event(fd, registry_id, 0, body)?
+}
+
+test "screenshot regions parse and reject malformed values" {
+    let r = parse_region("100,40,320,180")
+    assert r.x == 100 && r.y == 40 && r.w == 320 && r.h == 180
+    let neg = parse_region("1200,-10,160,60")
+    assert neg.x == 1200 && neg.y == -10 && neg.w == 160 && neg.h == 60
+    // Malformed or non-positive sizes mean the whole output.
+    assert parse_region("").w == 0
+    assert parse_region("1,2,3").w == 0
+    assert parse_region("1,2,0,4").w == 0
+    assert parse_region("1,2,3,4,5").w == 0
+    assert parse_region("a,b,c,d").w == 0
 }

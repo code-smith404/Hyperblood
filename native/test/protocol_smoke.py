@@ -545,6 +545,222 @@ def run_shell(path, snapshot, failures):
         sock.close()
 
 
+def run_desktop(binary, failures):
+    """The built-in desktop layer: bar, launcher and notifications."""
+    runtime = tempfile.mkdtemp(prefix="hyperblood-desktop-")
+    path = os.path.join(runtime, "wayland-8")
+    snapshot = os.path.join(runtime, "desktop.ppm")
+    server = subprocess.Popen([binary, path, snapshot, "all"], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+    try:
+        if not wait_for_socket(path):
+            failures.append("desktop: server never created its socket")
+            return
+        sock = connect(path)
+        try:
+            bind_registry(sock, failures, "client D")
+            bind(sock, 1, "wl_compositor", 4, 3)
+            bind(sock, 5, "xdg_wm_base", 6, 4)
+            bind_shm(sock, 2, 5, failures, "client D")
+            # surface 6, xdg_surface 7, toplevel 8 titled "Editor".
+            sock.sendall(pack_msg(3, 0, struct.pack("<I", 6)))
+            sock.sendall(pack_msg(4, 2, struct.pack("<II", 7, 6)))
+            sock.sendall(pack_msg(7, 1, struct.pack("<I", 8)))
+            sock.sendall(pack_msg(8, 2, pack_string("Editor")))
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (8, 0):
+                failures.append(f"desktop: expected toplevel configure on 8, got {obj}.{opcode}")
+                return
+            w, h, n = struct.unpack_from("<III", body, 0)
+            # The bar takes the top 32 pixels, so the toplevel tiles below it.
+            if (w, h) != (1280, 688):
+                failures.append(f"desktop: toplevel configure {(w, h)} != (1280, 688)")
+            obj, opcode, body = read_msg(sock)
+            if (obj, opcode) != (7, 0):
+                failures.append(f"desktop: expected xdg_surface configure on 7, got {obj}.{opcode}")
+                return
+            serial = struct.unpack_from("<I", body, 0)[0]
+            sock.sendall(pack_msg(7, 4, struct.pack("<I", serial)))
+            fd = make_pool(1280 * 688 * 4)
+            try:
+                os.pwrite(fd, bytes([0, 0, 255, 0xFF]) * (1280 * 688), 0)
+                pool = struct.pack("<I", 9) + struct.pack("<i", fd) + struct.pack("<i", 1280 * 688 * 4)
+                send_with_fd(sock, pack_msg(5, 0, pool), fd)
+            finally:
+                os.close(fd)
+            sock.sendall(pack_msg(9, 0, struct.pack("<IiiiiI", 10, 0, 1280, 688, 1280 * 4, 0)))
+            sock.sendall(pack_msg(6, 1, struct.pack("<Iii", 10, 0, 0)))
+            sock.sendall(pack_msg(6, 2, struct.pack("<iiii", 0, 0, 1280, 688)))
+            sock.sendall(pack_msg(6, 6))
+            obj, opcode, _ = read_msg(sock)
+            if (obj, opcode) != (10, 0):
+                failures.append(f"desktop: buffer release {obj}.{opcode} != 10.0")
+            sync(sock, 11, failures, "desktop after commit")
+        finally:
+            sock.close()
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+        except (OSError, ValueError) as err:
+            failures.append(f"desktop: cannot read snapshot: {err}")
+            return
+        if (width, height) != (1280, 720):
+            failures.append(f"desktop: snapshot is {width}x{height}")
+            return
+
+        def expect(x, y, want, label):
+            got = pixel_at(pixels, width, x, y)
+            if got != want:
+                failures.append(f"desktop: {label} at ({x},{y}) is {got}, expected {want}")
+
+        # Bar strip across the top, hairline, then the red toplevel below it.
+        expect(0, 0, (24, 24, 37), "bar background")
+        expect(1279, 0, (24, 24, 37), "bar background right edge")
+        expect(0, 31, (49, 50, 68), "bar hairline")
+        expect(0, 32, (255, 0, 0), "toplevel below bar")
+        expect(700, 700, (255, 0, 0), "toplevel fills its column")
+        # Workspace pills: workspace 1 active, the rest inactive.
+        expect(14, 8, (137, 180, 250), "active workspace pill")
+        expect(42, 8, (69, 71, 90), "inactive workspace pill")
+        # The active pill is labelled "1" in the bar colour.
+        if not any(pixel_at(pixels, width, xx, yy) == (24, 24, 37)
+                   for yy in range(6, 24) for xx in range(12, 34)):
+            failures.append("desktop: active workspace pill has no number")
+
+        def lit(x0, x1, y0, y1, rgb):
+            count = 0
+            for yy in range(y0, y1):
+                for xx in range(x0, x1):
+                    if pixel_at(pixels, width, xx, yy) == rgb:
+                        count += 1
+            return count
+
+        text = (205, 214, 244)
+        # Title starts after the pills (12 + 5*28 + 6 = 158 in title_x).
+        tx = 12 + 5 * 28 + 6
+        if lit(tx, tx + 50, 12, 19, text) == 0:
+            failures.append("desktop: no title pixels in the bar")
+        # Clock is right aligned in the bar; 8 characters of "HH:MM:SS".
+        clock_x = 1280 - 12 - (8 * 6 - 1)
+        if lit(clock_x, 1280 - 8, 12, 19, text) == 0:
+            failures.append("desktop: no clock pixels in the bar")
+
+        # Launcher panel: 420 wide, centred, one row for "Editor".
+        px = (1280 - 420) // 2
+        ph = 30 + 30 + 12
+        py = (720 - ph) // 2
+        expect(px, py + 4, (137, 180, 250), "launcher accent stripe")
+        expect(px + 10, py + 40 - 32, (32, 32, 44), "launcher panel body")
+        # Selected row (row 0) is highlighted.
+        expect(px + 10, py + 30 + 4, (49, 50, 68), "launcher selected row")
+        if lit(px + 14, px + 120, py + 11, py + 18, (166, 173, 200)) == 0:
+            failures.append("desktop: no launcher header pixels")
+        if lit(px + 20, px + 120, py + 40, py + 47, (137, 180, 250)) == 0:
+            failures.append("desktop: no launcher item pixels")
+
+        # Notification: top right below the bar, accent stripe then panel.
+        nx = 1280 - 12 - 300
+        ny = 32 + 10
+        expect(nx, ny + 4, (137, 180, 250), "notification accent stripe")
+        expect(nx + 8, ny + 4, (32, 32, 44), "notification body")
+        expect(nx - 2, ny + 4, (255, 0, 0), "toplevel left of notification")
+        if lit(nx + 14, nx + 120, ny + 12, ny + 19, text) == 0:
+            failures.append("desktop: no notification title pixels")
+        if lit(nx + 14, nx + 140, ny + 30, ny + 37, (166, 173, 200)) == 0:
+            failures.append("desktop: no notification body pixels")
+    finally:
+        time.sleep(0.05)
+        server.terminate()
+        try:
+            server.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.communicate()
+
+
+def run_screenshot(binary, failures):
+    """Screenshot region: the snapshot is only the requested crop."""
+    runtime = tempfile.mkdtemp(prefix="hyperblood-shot-")
+    path = os.path.join(runtime, "wayland-7")
+    snapshot = os.path.join(runtime, "region.ppm")
+    server = subprocess.Popen([binary, path, snapshot, "bar", "100,40,320,180"],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        if not wait_for_socket(path):
+            failures.append("shot: server never created its socket")
+            return
+        sock = connect(path)
+        try:
+            bind_registry(sock, failures, "client P")
+            bind(sock, 1, "wl_compositor", 4, 3)
+            sock.sendall(pack_msg(3, 0, struct.pack("<I", 4)))
+            sock.sendall(pack_msg(4, 6))
+            sync(sock, 5, failures, "shot after empty commit")
+        finally:
+            sock.close()
+        try:
+            width, height, pixels = parse_ppm(snapshot)
+        except (OSError, ValueError) as err:
+            failures.append(f"shot: cannot read snapshot: {err}")
+            return
+        if (width, height) != (320, 180):
+            failures.append(f"shot: region snapshot is {width}x{height}, expected 320x180")
+            return
+        # The crop starts at y=40, below the 32px bar, so it is all backdrop.
+        got = pixel_at(pixels, width, 0, 0)
+        if got != (10, 10, 13):
+            failures.append(f"shot: crop pixel (0,0) is {got}, expected backdrop")
+        got = pixel_at(pixels, width, 319, 179)
+        if got != (10, 10, 13):
+            failures.append(f"shot: crop pixel (319,179) is {got}, expected backdrop")
+        # A region that clips past the output edge is padded with backdrop
+        # and keeps the bar pixels it does include.
+        snapshot2 = os.path.join(runtime, "edge.ppm")
+        path2 = os.path.join(runtime, "wayland-6")
+        server2 = subprocess.Popen([binary, path2, snapshot2, "bar", "1200,-10,160,60"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            if not wait_for_socket(path2):
+                failures.append("shot: second server never created its socket")
+                return
+            s2 = connect(path2)
+            try:
+                bind_registry(s2, failures, "client P2")
+                bind(s2, 1, "wl_compositor", 4, 3)
+                s2.sendall(pack_msg(3, 0, struct.pack("<I", 4)))
+                s2.sendall(pack_msg(4, 6))
+                sync(s2, 5, failures, "shot2 after empty commit")
+            finally:
+                s2.close()
+            w2, h2, p2 = parse_ppm(snapshot2)
+            if (w2, h2) != (160, 60):
+                failures.append(f"shot: edge snapshot is {w2}x{h2}, expected 160x60")
+                return
+            # Row 50 of the crop is output y = 40, which is below the bar.
+            got = pixel_at(p2, w2, 10, 50)
+            if got != (10, 10, 13):
+                failures.append(f"shot: edge crop (10,50) is {got}, expected backdrop")
+            # The top 10 rows are above the output, so backdrop.
+            got = pixel_at(p2, w2, 10, 2)
+            if got != (10, 10, 13):
+                failures.append(f"shot: edge crop (10,2) is {got}, expected backdrop")
+        finally:
+            time.sleep(0.05)
+            server2.terminate()
+            try:
+                server2.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                server2.kill()
+                server2.communicate()
+    finally:
+        time.sleep(0.05)
+        server.terminate()
+        try:
+            server.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.communicate()
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "display")
@@ -563,6 +779,10 @@ def main():
         run_concurrent(path, failures)
         run_render(path, snapshot, failures)
         run_shell(path, snapshot, failures)
+        time.sleep(0.05)
+        run_desktop(binary, failures)
+        time.sleep(0.05)
+        run_screenshot(binary, failures)
     finally:
         time.sleep(0.05)
         server.terminate()
@@ -580,7 +800,8 @@ def main():
         print(output)
         return 1
     print("ok: registry, bind, surface, commit, sync, shm pool/buffer, two clients,"
-          " shm render + snapshot, xdg_shell toplevels, layer_shell bar")
+          " shm render + snapshot, xdg_shell toplevels, layer_shell bar,"
+          " desktop bar/launcher/notifications, screenshot region")
     return 0
 
 

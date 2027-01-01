@@ -1,0 +1,303 @@
+// A 5x7 bitmap font for the native desktop layer.
+//
+// There is no font library and no text shaping in the native stack: the bar,
+// launcher and notifications draw their labels with this table so a headless
+// snapshot can show real words without libfreetype, pango or cairo. Each
+// glyph is seven rows of five bits (bit 4 is the leftmost pixel). Lowercase
+// ASCII folds to uppercase; anything unknown renders as blank.
+
+namespace font
+
+pub const GLYPH_W: u64 = 5
+pub const GLYPH_H: u64 = 7
+/// Pixels from one character's left edge to the next: 5 glyph columns plus
+/// one column of spacing.
+pub const ADVANCE: u64 = 6
+
+/// Bitmap row `row` (0 = top, 6 = bottom) of character `c`, bit 4 leftmost.
+/// Returns 0 outside the glyph box and for characters without a glyph.
+pub fn glyph_row(c: u8, row: u64) -> u8 {
+    if row >= GLYPH_H { return 0 }
+    let upper = if c >= 97 && c <= 122 { c - 32 } else { c }
+    if upper == 33 {
+        let rows: [u8; 7] = [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100]
+        return rows[row]
+    }
+    if upper == 37 {
+        let rows: [u8; 7] = [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011]
+        return rows[row]
+    }
+    if upper == 45 {
+        let rows: [u8; 7] = [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000]
+        return rows[row]
+    }
+    if upper == 46 {
+        let rows: [u8; 7] = [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100]
+        return rows[row]
+    }
+    if upper == 47 {
+        let rows: [u8; 7] = [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000]
+        return rows[row]
+    }
+    if upper == 48 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 49 {
+        let rows: [u8; 7] = [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]
+        return rows[row]
+    }
+    if upper == 50 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111]
+        return rows[row]
+    }
+    if upper == 51 {
+        let rows: [u8; 7] = [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 52 {
+        let rows: [u8; 7] = [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010]
+        return rows[row]
+    }
+    if upper == 53 {
+        let rows: [u8; 7] = [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 54 {
+        let rows: [u8; 7] = [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 55 {
+        let rows: [u8; 7] = [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]
+        return rows[row]
+    }
+    if upper == 56 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 57 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100]
+        return rows[row]
+    }
+    if upper == 58 {
+        let rows: [u8; 7] = [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000]
+        return rows[row]
+    }
+    if upper == 63 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100]
+        return rows[row]
+    }
+    if upper == 65 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]
+        return rows[row]
+    }
+    if upper == 66 {
+        let rows: [u8; 7] = [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110]
+        return rows[row]
+    }
+    if upper == 67 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 68 {
+        let rows: [u8; 7] = [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110]
+        return rows[row]
+    }
+    if upper == 69 {
+        let rows: [u8; 7] = [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111]
+        return rows[row]
+    }
+    if upper == 70 {
+        let rows: [u8; 7] = [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000]
+        return rows[row]
+    }
+    if upper == 71 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111]
+        return rows[row]
+    }
+    if upper == 72 {
+        let rows: [u8; 7] = [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001]
+        return rows[row]
+    }
+    if upper == 73 {
+        let rows: [u8; 7] = [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]
+        return rows[row]
+    }
+    if upper == 74 {
+        let rows: [u8; 7] = [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100]
+        return rows[row]
+    }
+    if upper == 75 {
+        let rows: [u8; 7] = [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001]
+        return rows[row]
+    }
+    if upper == 76 {
+        let rows: [u8; 7] = [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111]
+        return rows[row]
+    }
+    if upper == 77 {
+        let rows: [u8; 7] = [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001]
+        return rows[row]
+    }
+    if upper == 78 {
+        let rows: [u8; 7] = [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001]
+        return rows[row]
+    }
+    if upper == 79 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 80 {
+        let rows: [u8; 7] = [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000]
+        return rows[row]
+    }
+    if upper == 81 {
+        let rows: [u8; 7] = [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101]
+        return rows[row]
+    }
+    if upper == 82 {
+        let rows: [u8; 7] = [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001]
+        return rows[row]
+    }
+    if upper == 83 {
+        let rows: [u8; 7] = [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110]
+        return rows[row]
+    }
+    if upper == 84 {
+        let rows: [u8; 7] = [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100]
+        return rows[row]
+    }
+    if upper == 85 {
+        let rows: [u8; 7] = [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110]
+        return rows[row]
+    }
+    if upper == 86 {
+        let rows: [u8; 7] = [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100]
+        return rows[row]
+    }
+    if upper == 87 {
+        let rows: [u8; 7] = [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010]
+        return rows[row]
+    }
+    if upper == 88 {
+        let rows: [u8; 7] = [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001]
+        return rows[row]
+    }
+    if upper == 89 {
+        let rows: [u8; 7] = [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100]
+        return rows[row]
+    }
+    if upper == 90 {
+        let rows: [u8; 7] = [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111]
+        return rows[row]
+    }
+    0
+}
+
+/// Pixel width of `text` set at scale 1 with one column of spacing between
+/// characters and none after the last.
+pub fn text_width(text: str) -> i64 {
+    let n = text.len()
+    if n == 0 { return 0 }
+    (n * ADVANCE - 1).to_i64()
+}
+
+/// Number of characters of `text` that fit in `limit` pixels. Used to clip a
+/// long window title to the space the bar has for it.
+pub fn fit_chars(text: str, limit: i64) -> u64 {
+    if limit <= 0 { return 0 }
+    let n: u64 = 0
+    loop {
+        if (n * ADVANCE).to_i64() + 5 > limit { break }
+        if n >= text.len() { break }
+        n = n + 1
+    }
+    n
+}
+
+/// Set `text` into the RGB canvas (`cw` x `ch`, three bytes per pixel) with
+/// its top-left at (`x`, `y`). Pixels outside the canvas are dropped.
+pub fn draw_text(
+    mut canvas: Vec<u8>,
+    cw: u32,
+    ch: u32,
+    x: i64,
+    y: i64,
+    text: str,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let cw_i = cw.to_i64()
+    let ch_i = ch.to_i64()
+    let n = text.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let c = text.byte(i)
+        let gx = x + (i * ADVANCE).to_i64()
+        let row: u64 = 0
+        loop {
+            if row >= GLYPH_H { break }
+            let bits = glyph_row(c, row)
+            if bits != 0 {
+                let col: u64 = 0
+                loop {
+                    if col >= GLYPH_W { break }
+                    let on = (bits.to_u64() >> (4 - col)) & 1 != 0
+                    if on {
+                        let px = gx + col.to_i64()
+                        let py = y + row.to_i64()
+                        if px >= 0 && px < cw_i && py >= 0 && py < ch_i {
+                            let at = (py.to_u64() * cw.to_u64() + px.to_u64()) * 3
+                            if at + 2 < canvas.len() {
+                                canvas.set(at, r) ?? ()
+                                canvas.set(at + 1, g) ?? ()
+                                canvas.set(at + 2, b) ?? ()
+                            }
+                        }
+                    }
+                    col = col + 1
+                }
+            }
+            row = row + 1
+        }
+        i = i + 1
+    }
+}
+
+test "glyph rows encode the letter shapes" {
+    // 'I' is a 3px stem in the middle with bars top and bottom.
+    assert glyph_row(73, 0) == 0b01110
+    assert glyph_row(73, 1) == 0b00100
+    assert glyph_row(73, 6) == 0b01110
+    // Lowercase folds to the same glyph.
+    assert glyph_row(105, 0) == glyph_row(73, 0)
+    // 'O' and '0' are the same width, and an unknown byte is blank.
+    assert glyph_row(48, 0) == 0b01110
+    assert glyph_row(64, 3) == 0
+    assert glyph_row(65, 7) == 0
+}
+
+test "text width and fitting" {
+    assert text_width("") == 0
+    assert text_width("A") == 5
+    assert text_width("AB") == 11
+    // 40 pixels hold 6 characters (6*6-1 = 35) but not 7 (41).
+    assert fit_chars("ABCDEFGHIJ", 40) == 6
+    assert fit_chars("ABC", 40) == 3
+    assert fit_chars("ABC", 0) == 0
+}
+
+test "drawing text touches only glyph pixels" {
+    let canvas = render.canvas(32, 16)
+    font.draw_text(mut canvas, 32, 16, 2, 2, "I", 255, 255, 255)
+    // Stem column at x = 2+2 = 4, y = 3..8.
+    let at = (3 * 32 + 4) * 3
+    assert canvas[at] == 255 && canvas[at + 1] == 255 && canvas[at + 2] == 255
+    // The corner of the glyph box is empty.
+    let corner = (2 * 32 + 2) * 3
+    assert canvas[corner] == render.BG_R
+    // Drawing off-canvas clips instead of failing.
+    font.draw_text(mut canvas, 32, 16, -3, -3, "HELLO", 1, 2, 3)
+}

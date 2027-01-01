@@ -1,0 +1,500 @@
+// The native desktop layer: bar, launcher, notifications and screenshots.
+//
+// These are the components that would otherwise be separate wlroots modules
+// or external programs. They live in-process on top of the software output,
+// as pure functions over the RGB canvas, so each one is unit-tested without
+// a screen: the bar strip with workspace pills, active window title and
+// clock; the launcher panel filtered by query; the notification stack in the
+// top-right corner; and a clipped screenshot crop of the composited canvas.
+
+namespace desktop
+
+pub const BAR_HEIGHT: u32 = 32
+pub const WORKSPACES: u64 = 5
+pub const PILL_W: i64 = 22
+pub const PILL_H: i64 = 18
+pub const PILL_GAP: i64 = 6
+pub const PILL_LEFT: i64 = 12
+
+pub const LAUNCHER_W: i64 = 420
+pub const LAUNCHER_ROW: i64 = 30
+pub const LAUNCHER_HEADER: i64 = 30
+pub const LAUNCHER_PAD: i64 = 12
+pub const LAUNCHER_MAX_ITEMS: u64 = 8
+
+pub const NOTICE_W: i64 = 300
+pub const NOTICE_H: i64 = 56
+pub const NOTICE_GAP: i64 = 8
+pub const NOTICE_RIGHT: i64 = 12
+
+// Palette (Catppuccin Mocha): bar, pills, text, panels and notice accent.
+const BAR_R: u8 = 24
+const BAR_G: u8 = 24
+const BAR_B: u8 = 37
+const LINE_R: u8 = 49
+const LINE_G: u8 = 50
+const LINE_B: u8 = 68
+const PILL_R: u8 = 69
+const PILL_G: u8 = 71
+const PILL_B: u8 = 90
+const ACTIVE_R: u8 = 137
+const ACTIVE_G: u8 = 180
+const ACTIVE_B: u8 = 250
+const TEXT_R: u8 = 205
+const TEXT_G: u8 = 214
+const TEXT_B: u8 = 244
+const DIM_R: u8 = 166
+const DIM_G: u8 = 173
+const DIM_B: u8 = 200
+const PANEL_R: u8 = 32
+const PANEL_G: u8 = 32
+const PANEL_B: u8 = 44
+const SELECT_R: u8 = 49
+const SELECT_G: u8 = 50
+const SELECT_B: u8 = 68
+const CONTENT_R: u8 = 205
+const CONTENT_G: u8 = 214
+const CONTENT_B: u8 = 244
+const ACCENT_R: u8 = 137
+const ACCENT_G: u8 = 180
+const ACCENT_B: u8 = 250
+
+@derive(Copy)
+pub struct Rect {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+/// Solid rectangle into the RGB canvas, clipped to its bounds.
+priv fn fill(mut canvas: Vec<u8>, cw: u32, ch: u32, r: Rect, red: u8, green: u8, blue: u8) {
+    let cw_i = cw.to_i64()
+    let ch_i = ch.to_i64()
+    let x0 = if r.x < 0 { 0 } else { r.x }
+    let y0 = if r.y < 0 { 0 } else { r.y }
+    let x1 = if r.x + r.w > cw_i { cw_i } else { r.x + r.w }
+    let y1 = if r.y + r.h > ch_i { ch_i } else { r.y + r.h }
+    if x1 <= x0 || y1 <= y0 { return }
+    let y = y0
+    loop {
+        if y >= y1 { break }
+        let x = x0
+        loop {
+            if x >= x1 { break }
+            let at = (y.to_u64() * cw.to_u64() + x.to_u64()) * 3
+            if at + 2 < canvas.len() {
+                canvas.set(at, red) ?? ()
+                canvas.set(at + 1, green) ?? ()
+                canvas.set(at + 2, blue) ?? ()
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+/// The first `n` characters of `text` as a string of its own.
+priv fn prefix(text: str, n: u64) -> str {
+    let out: Vec<u8> = []
+    let take = if n > text.len() { text.len() } else { n }
+    let i: u64 = 0
+    loop {
+        if i >= take { break }
+        out.push_byte(text.byte(i))
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+/// Case-insensitive byte substring: does `text` contain `needle`? An empty
+/// needle matches everything, which is what an empty launcher query shows.
+pub fn contains_ci(text: str, needle: str) -> bool {
+    let n = needle.len()
+    if n == 0 { return true }
+    let t = text.len()
+    if n > t { return false }
+    let start: u64 = 0
+    loop {
+        if start + n > t { break }
+        let i: u64 = 0
+        let same: bool = true
+        loop {
+            if i >= n { break }
+            if lower(text.byte(start + i)) != lower(needle.byte(i)) {
+                same = false
+                break
+            }
+            i = i + 1
+        }
+        if same { return true }
+        start = start + 1
+    }
+    false
+}
+
+/// Launcher filter: the items that match `query`, in their original order.
+pub fn filter(items: Vec<str>, query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if contains_ci(items[i], query) { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// The rectangle of workspace pill `index` (0-based) in the bar.
+pub fn workspace_pill(index: u64) -> Rect {
+    Rect {
+        x: PILL_LEFT + index.to_i64() * (PILL_W + PILL_GAP),
+        y: 6,
+        w: PILL_W,
+        h: PILL_H,
+    }
+}
+
+/// The x coordinate where the active window title starts: after the last
+/// workspace pill, with one pill gap of padding.
+pub fn title_x() -> i64 {
+    PILL_LEFT + WORKSPACES.to_i64() * (PILL_W + PILL_GAP) + 6
+}
+
+/// Draw the bar strip: background, bottom hairline, workspace pills with the
+/// active one lit and numbered, the active window title clipped to the room
+/// left before the clock, and the clock right-aligned.
+pub fn draw_bar(mut canvas: Vec<u8>, cw: u32, ch: u32, active: u64, title: str, clock: str) {
+    fill(mut canvas, cw, ch, Rect { x: 0, y: 0, w: cw.to_i64(), h: BAR_HEIGHT.to_i64() }, BAR_R, BAR_G, BAR_B)
+    fill(mut canvas, cw, ch, Rect { x: 0, y: BAR_HEIGHT.to_i64() - 1, w: cw.to_i64(), h: 1 }, LINE_R, LINE_G, LINE_B)
+    let at = if active >= WORKSPACES { WORKSPACES - 1 } else { active }
+    let i: u64 = 0
+    loop {
+        if i >= WORKSPACES { break }
+        let p = workspace_pill(i)
+        if i == at {
+            fill(mut canvas, cw, ch, p, ACTIVE_R, ACTIVE_G, ACTIVE_B)
+            // Workspaces are numbered from 1; the glyph is 5x7.
+            let digit = "123456789".byte(i)
+            let label: Vec<u8> = []
+            label.push_byte(digit)
+            font.draw_text(mut canvas, cw, ch, p.x + 8, p.y + 5, label.into_str_lossy(), BAR_R, BAR_G, BAR_B)
+        } else {
+            fill(mut canvas, cw, ch, p, PILL_R, PILL_G, PILL_B)
+        }
+        i = i + 1
+    }
+    let clock_w = font.text_width(clock)
+    let clock_x = cw.to_i64() - 12 - clock_w
+    if clock.len() > 0 && clock_x > title_x() {
+        let cy: i64 = 12
+        font.draw_text(mut canvas, cw, ch, clock_x, cy, clock, TEXT_R, TEXT_G, TEXT_B)
+        let avail = clock_x - title_x() - 16
+        let n = font.fit_chars(title, avail)
+        if n > 0 {
+            font.draw_text(mut canvas, cw, ch, title_x(), cy, prefix(title, n), CONTENT_R, CONTENT_G, CONTENT_B)
+        }
+    } else {
+        let avail = clock_x - title_x() - 16
+        let n = font.fit_chars(title, avail)
+        if n > 0 {
+            font.draw_text(mut canvas, cw, ch, title_x(), 12, prefix(title, n), CONTENT_R, CONTENT_G, CONTENT_B)
+        }
+    }
+}
+
+/// Geometry of the launcher panel for `rows` visible entries: centred on the
+/// output, header on top, one row per entry, padding below.
+pub fn launcher_rect(cw: u32, ch: u32, rows: u64) -> Rect {
+    let shown = if rows > LAUNCHER_MAX_ITEMS { LAUNCHER_MAX_ITEMS } else { rows }
+    let h = LAUNCHER_HEADER + shown.to_i64() * LAUNCHER_ROW + LAUNCHER_PAD
+    Rect {
+        x: (cw.to_i64() - LAUNCHER_W) / 2,
+        y: (ch.to_i64() - h) / 2,
+        w: LAUNCHER_W,
+        h: h,
+    }
+}
+
+/// The row rectangle of visible entry `row` inside `panel`.
+pub fn launcher_row(panel: Rect, row: u64) -> Rect {
+    Rect {
+        x: panel.x + 8,
+        y: panel.y + LAUNCHER_HEADER + row.to_i64() * LAUNCHER_ROW,
+        w: panel.w - 16,
+        h: LAUNCHER_ROW - 4,
+    }
+}
+
+/// Draw the launcher panel for the items matching `query`, with `selected`
+/// highlighted. The header shows the query, or "LAUNCHER" when it is empty.
+/// Returns the number of rows visible (already capped at LAUNCHER_MAX_ITEMS).
+pub fn draw_launcher(mut canvas: Vec<u8>, cw: u32, ch: u32, items: Vec<str>, selected: u64, query: str) -> u64 {
+    let matched = filter(items, query)
+    let rows = if matched.len() > LAUNCHER_MAX_ITEMS { LAUNCHER_MAX_ITEMS } else { matched.len() }
+    let panel = launcher_rect(cw, ch, rows)
+    // Panel body, a one-pixel accent edge on the left, and the header rule.
+    fill(mut canvas, cw, ch, panel, PANEL_R, PANEL_G, PANEL_B)
+    fill(mut canvas, cw, ch, Rect { x: panel.x, y: panel.y, w: 3, h: panel.h }, ACCENT_R, ACCENT_G, ACCENT_B)
+    fill(
+        mut canvas,
+        cw,
+        ch,
+        Rect { x: panel.x, y: panel.y + LAUNCHER_HEADER - 1, w: panel.w, h: 1 },
+        SELECT_R,
+        SELECT_G,
+        SELECT_B,
+    )
+    let header = if query.len() == 0 { "LAUNCHER" } else { query }
+    let hn = font.fit_chars(header, panel.w - 28)
+    font.draw_text(
+        mut canvas,
+        cw,
+        ch,
+        panel.x + 14,
+        panel.y + 11,
+        prefix(header, hn),
+        DIM_R,
+        DIM_G,
+        DIM_B,
+    )
+    let sel = if rows == 0 { 0 } else if selected >= rows { rows - 1 } else { selected }
+    let row: u64 = 0
+    loop {
+        if row >= rows { break }
+        let r = launcher_row(panel, row)
+        if row == sel {
+            fill(mut canvas, cw, ch, r, SELECT_R, SELECT_G, SELECT_B)
+        }
+        let n = font.fit_chars(matched[row], r.w - 28)
+        font.draw_text(
+            mut canvas,
+            cw,
+            ch,
+            r.x + 12,
+            r.y + 10,
+            prefix(matched[row], n),
+            if row == sel { ACTIVE_R } else { TEXT_R },
+            if row == sel { ACTIVE_G } else { TEXT_G },
+            if row == sel { ACTIVE_B } else { TEXT_B },
+        )
+        row = row + 1
+    }
+    rows
+}
+
+/// The rectangle of notification `index` (0 = newest): stacked from the top
+/// right corner, below the bar, with NOTICE_GAP between entries.
+pub fn notice_rect(index: u64, cw: u32) -> Rect {
+    Rect {
+        x: cw.to_i64() - NOTICE_RIGHT - NOTICE_W,
+        y: BAR_HEIGHT.to_i64() + 10 + index.to_i64() * (NOTICE_H + NOTICE_GAP),
+        w: NOTICE_W,
+        h: NOTICE_H,
+    }
+}
+
+/// Draw one notification: panel background, accent stripe on the left, a
+/// title line and a dimmer body line, both clipped to the panel width.
+pub fn draw_notice(mut canvas: Vec<u8>, cw: u32, ch: u32, index: u64, title: str, body: str) {
+    let r = notice_rect(index, cw)
+    fill(mut canvas, cw, ch, r, PANEL_R, PANEL_G, PANEL_B)
+    fill(mut canvas, cw, ch, Rect { x: r.x, y: r.y, w: 4, h: r.h }, ACCENT_R, ACCENT_G, ACCENT_B)
+    let inner = r.w - 24
+    let tn = font.fit_chars(title, inner)
+    font.draw_text(mut canvas, cw, ch, r.x + 14, r.y + 12, prefix(title, tn), TEXT_R, TEXT_G, TEXT_B)
+    let bn = font.fit_chars(body, inner)
+    font.draw_text(mut canvas, cw, ch, r.x + 14, r.y + 30, prefix(body, bn), DIM_R, DIM_G, DIM_B)
+}
+
+/// Screenshot: copy the `w` x `h` region with its top-left at (`x`, `y`) of
+/// the `cw` x `ch` RGB canvas into a new RGB buffer. Parts outside the canvas
+/// come back as the compositor backdrop, so the result is always `w` x `h`.
+pub fn crop(rgb: Vec<u8>, cw: u32, ch: u32, x: i64, y: i64, w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let row: u64 = 0
+    loop {
+        if row >= h.to_u64() { break }
+        let col: u64 = 0
+        loop {
+            if col >= w.to_u64() { break }
+            let sx = x + col.to_i64()
+            let sy = y + row.to_i64()
+            if sx >= 0 && sx < cw.to_i64() && sy >= 0 && sy < ch.to_i64() {
+                let at = (sy.to_u64() * cw.to_u64() + sx.to_u64()) * 3
+                if at + 2 < rgb.len() {
+                    out.push_byte(rgb[at])
+                    out.push_byte(rgb[at + 1])
+                    out.push_byte(rgb[at + 2])
+                } else {
+                    out.push_byte(render.BG_R)
+                    out.push_byte(render.BG_G)
+                    out.push_byte(render.BG_B)
+                }
+            } else {
+                out.push_byte(render.BG_R)
+                out.push_byte(render.BG_G)
+                out.push_byte(render.BG_B)
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    out
+}
+
+priv fn pixel(canvas: Vec<u8>, cw: u32, x: u32, y: u32) -> (u8, u8, u8) {
+    let at = (y.to_u64() * cw.to_u64() + x.to_u64()) * 3
+    (canvas[at], canvas[at + 1], canvas[at + 2])
+}
+
+test "workspace pills line up inside the bar" {
+    let first = workspace_pill(0)
+    assert first.x == 12 && first.y == 6 && first.w == 22 && first.h == 18
+    let third = workspace_pill(2)
+    assert third.x == 12 + 2 * 28
+    // The title starts after the last pill and keeps a gap.
+    assert title_x() == 12 + 5 * 28 + 6
+    assert title_x() > workspace_pill(WORKSPACES - 1).x + PILL_W
+}
+
+test "bar draws background, pills and the active number" {
+    let canvas = render.canvas(1280, 720)
+    desktop.draw_bar(mut canvas, 1280, 720, 2, "EDITOR", "12:30")
+    // Bar background at the far left edge, backdrop below the bar.
+    assert pixel(canvas, 1280, 0, 0) == (24, 24, 37)
+    assert pixel(canvas, 1280, 0, 40) == (render.BG_R, render.BG_G, render.BG_B)
+    // Pill 2 is active; pill 0 is not.
+    let p2 = workspace_pill(2)
+    assert pixel(canvas, 1280, (p2.x + 1).to_u32(), (p2.y + 1).to_u32()) == (ACTIVE_R, ACTIVE_G, ACTIVE_B)
+    let p0 = workspace_pill(0)
+    assert pixel(canvas, 1280, (p0.x + 1).to_u32(), (p0.y + 1).to_u32()) == (PILL_R, PILL_G, PILL_B)
+    // The active pill carries the digit "2"; the inactive ones are blank.
+    let active_lit: u64 = 0
+    let inactive_lit: u64 = 0
+    for dy in 0..PILL_H.to_u64() {
+        for dx in 0..PILL_W.to_u64() {
+            if pixel(canvas, 1280, (p2.x + dx.to_i64()).to_u32(), (p2.y + dy.to_i64()).to_u32()) == (BAR_R, BAR_G, BAR_B) {
+                active_lit = active_lit + 1
+            }
+            if pixel(canvas, 1280, (p0.x + dx.to_i64()).to_u32(), (p0.y + dy.to_i64()).to_u32()) == (BAR_R, BAR_G, BAR_B) {
+                inactive_lit = inactive_lit + 1
+            }
+        }
+    }
+    assert active_lit > 0 && inactive_lit == 0
+    // Title and clock leave text pixels in the bar.
+    let title_lit: u64 = 0
+    for x in title_x().to_u64()..(title_x() + 40).to_u64() {
+        for y in 12..19 {
+            if pixel(canvas, 1280, x.to_u32(), y.to_u32()) == (CONTENT_R, CONTENT_G, CONTENT_B) { title_lit = title_lit + 1 }
+        }
+    }
+    assert title_lit > 0
+    // An out-of-range active index clamps to the last pill.
+    let clamped = render.canvas(1280, 720)
+    desktop.draw_bar(mut clamped, 1280, 720, 99, "", "")
+    let last = workspace_pill(WORKSPACES - 1)
+    assert pixel(clamped, 1280, (last.x + 1).to_u32(), (last.y + 1).to_u32()) == (ACTIVE_R, ACTIVE_G, ACTIVE_B)
+}
+
+test "launcher matches case-insensitively and keeps order" {
+    assert contains_ci("Firefox", "fox")
+    assert contains_ci("Firefox", "FIRE")
+    assert contains_ci("Firefox", "")
+    assert !contains_ci("Firefox", "zzz")
+    assert !contains_ci("ab", "abc")
+    let items: Vec<str> = []
+    items.push("Terminal")
+    items.push("Files")
+    items.push("Firefox")
+    items.push("Editor")
+    let all = filter(items, "")
+    assert all.len() == 4
+    let f = filter(items, "fi")
+    assert f.len() == 2 && f[0] == "Files" && f[1] == "Firefox"
+    let none = filter(items, "browser")
+    assert none.len() == 0
+}
+
+test "launcher panel is centred and highlights the selected row" {
+    let items: Vec<str> = []
+    items.push("Terminal")
+    items.push("Files")
+    items.push("Firefox")
+    let panel = launcher_rect(1280, 720, 3)
+    assert panel.w == LAUNCHER_W
+    assert panel.x == (1280 - LAUNCHER_W) / 2
+    assert panel.h == LAUNCHER_HEADER + 3 * LAUNCHER_ROW + LAUNCHER_PAD
+    assert panel.y == (720 - panel.h) / 2
+    let canvas = render.canvas(1280, 720)
+    let rows = desktop.draw_launcher(mut canvas, 1280, 720, items, 1, "")
+    assert rows == 3
+    // Accent edge on the left of the panel.
+    assert pixel(canvas, 1280, panel.x.to_u32(), (panel.y + 4).to_u32()) == (ACCENT_R, ACCENT_G, ACCENT_B)
+    // The selected row has the highlight fill; the first row does not.
+    let r1 = launcher_row(panel, 1)
+    let r0 = launcher_row(panel, 0)
+    assert pixel(canvas, 1280, (r1.x + 1).to_u32(), (r1.y + 1).to_u32()) == (SELECT_R, SELECT_G, SELECT_B)
+    assert pixel(canvas, 1280, (r0.x + 1).to_u32(), (r0.y + 1).to_u32()) == (PANEL_R, PANEL_G, PANEL_B)
+    // A query with no matches shows a header-only panel and no rows.
+    let empty = render.canvas(1280, 720)
+    let shown = desktop.draw_launcher(mut empty, 1280, 720, items, 0, "zzz")
+    assert shown == 0
+    let header_only = launcher_rect(1280, 720, 0)
+    assert header_only.h == LAUNCHER_HEADER + LAUNCHER_PAD
+    // Visible rows are capped at LAUNCHER_MAX_ITEMS.
+    let many: Vec<str> = []
+    for ch in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+        many.push(ch.clone())
+    }
+    let full = render.canvas(1280, 720)
+    assert desktop.draw_launcher(mut full, 1280, 720, many, 0, "") == LAUNCHER_MAX_ITEMS
+}
+
+test "notifications stack down the top right corner" {
+    let first = notice_rect(0, 1280)
+    assert first.x == 1280 - NOTICE_RIGHT - NOTICE_W
+    assert first.y == BAR_HEIGHT.to_i64() + 10
+    assert first.w == NOTICE_W && first.h == NOTICE_H
+    let second = notice_rect(1, 1280)
+    assert second.y == first.y + NOTICE_H + NOTICE_GAP
+    assert second.x == first.x
+    let canvas = render.canvas(1280, 720)
+    desktop.draw_notice(mut canvas, 1280, 720, 0, "WINDOW OPENED", "editor")
+    // Accent stripe at the left edge, panel body next to it, backdrop outside.
+    assert pixel(canvas, 1280, first.x.to_u32(), (first.y + 2).to_u32()) == (ACCENT_R, ACCENT_G, ACCENT_B)
+    assert pixel(canvas, 1280, (first.x + 6).to_u32(), (first.y + 2).to_u32()) == (PANEL_R, PANEL_G, PANEL_B)
+    assert pixel(canvas, 1280, (first.x - 1).to_u32(), first.y.to_u32()) == (render.BG_R, render.BG_G, render.BG_B)
+    // The title line leaves text pixels.
+    let lit: u64 = 0
+    for x in (first.x + 14).to_u64()..(first.x + 14 + 60).to_u64() {
+        for y in (first.y + 12).to_u64()..(first.y + 19).to_u64() {
+            if pixel(canvas, 1280, x.to_u32(), y.to_u32()) == (TEXT_R, TEXT_G, TEXT_B) { lit = lit + 1 }
+        }
+    }
+    assert lit > 0
+}
+
+test "screenshot crop copies a region and pads outside it" {
+    let canvas = render.canvas(8, 8)
+    // Paint one pixel at (6, 6).
+    canvas.set((6 * 8 + 6) * 3, 200) ?? ()
+    canvas.set((6 * 8 + 6) * 3 + 1, 100) ?? ()
+    canvas.set((6 * 8 + 6) * 3 + 2, 50) ?? ()
+    let shot = desktop.crop(canvas, 8, 8, 5, 5, 4, 4)
+    assert shot.len() == 4 * 4 * 3
+    let inside = (1 * 4 + 1) * 3
+    assert shot[inside] == 200 && shot[inside + 1] == 100 && shot[inside + 2] == 50
+    // The pixel past the canvas edge is backdrop.
+    let outside = (1 * 4 + 3) * 3
+    assert shot[outside] == render.BG_R && shot[outside + 1] == render.BG_G && shot[outside + 2] == render.BG_B
+    // A full-output crop has the same size as the canvas.
+    let full = desktop.crop(render.canvas(16, 9), 16, 9, 0, 0, 16, 9)
+    assert full.len() == 16 * 9 * 3
+    // Negative origin pads too.
+    let neg = desktop.crop(render.canvas(4, 4), 4, 4, -1, -1, 2, 2)
+    assert neg.len() == 12
+    assert neg[0] == render.BG_R
+}
