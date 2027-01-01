@@ -38,7 +38,7 @@ the runtime libraries does not have; `blood build` then stops in `bridge.c`. The
 native core below has no such dependency.
 
 ```sh
-sh native/test/run.sh   # check, 16 unit tests, lint, build, socket client
+sh native/test/run.sh   # check, 24 unit tests, lint, build, socket client
 ```
 
 `native/test/protocol_smoke.py` is the interesting one: it is a Wayland client
@@ -99,6 +99,19 @@ paint, SIGTERM/SIGINT exit 0 with a clean runtime dir. Not verified here: a real
 DRM/libinput session, VT switching, seatd/logind handover, monitor hotplug (no
 backend in this container removes an output at runtime, so the destroy path is
 argued from wlroots 0.15 source rather than exercised).
+
+## Native core state (2027-01)
+
+`native/` is the Blood-only replacement core, built beside the wlroots compositor:
+
+- `wire.blood` codec + `object.blood` table + `transport.blood` (`SCM_RIGHTS` over a
+  per-server mmap region; hand-written cmsghdr) + `display.blood` (poll loop, up
+  to 16 clients, wl_shm pool/buffer objects).
+- `sh native/test/run.sh` runs check, 24 unit tests, lint (0 findings), build, and
+  `test/protocol_smoke.py` (raw-wire client: registry, surface, sync, fd passing,
+  shm, two concurrent clients, protocol-error drops).
+- Not started: DRM/KMS+GBM/EGL backend, renderer, evdev input, xdg/layer shell,
+  desktop components. Details and blockers: `docs/native-migration.md`.
 
 ## Next candidates
 

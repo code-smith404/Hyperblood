@@ -1,0 +1,385 @@
+// Unix socket transport with out-of-band file descriptors.
+//
+// Wayland carries file descriptors beside the byte stream, never inside it:
+// they arrive as SCM_RIGHTS ancillary data on a recvmsg and the message only
+// names them by order. The wire bytes live in `wire`; this module owns the
+// recvmsg/sendmsg side, the cmsg layout for SCM_RIGHTS, and the fixed
+// receive/send region reused across every client.
+//
+// The only foreign interface here is libc's recvmsg/sendmsg and the anonymous
+// mmap that holds the buffers. The region is mapped once with a known address
+// so the iovec and control block can point into it; the control layout
+// (cmsghdr: size_t length, two ints, then the descriptors) is written by hand,
+// with no C helper.
+
+namespace transport
+
+/// Most descriptors accepted in one message. Linux allows 253; a Wayland
+/// client never needs more than one per request, so a small cap keeps the
+/// control block at 128 bytes and turns a flood into a dropped client.
+pub const MAX_FDS: u64 = 16
+
+/// Bytes read from the socket per recvmsg. Wayland messages are at most
+/// `wire.MAX_MESSAGE_SIZE`; a full buffer may carry several requests.
+pub const BUFFER_SIZE: u64 = 8192
+
+const CMSG_HEADER_SIZE: u64 = 16
+const CONTROL_BYTES: u64 = 128
+const SOL_SOCKET: i32 = 1
+const SCM_RIGHTS: i32 = 1
+const MSG_CTRUNC: i32 = 8
+const MSG_DONTWAIT: i32 = 64
+const MSG_NOSIGNAL: i32 = 16384
+
+const PROT_READ_WRITE: i32 = 3
+const MAP_PRIVATE_ANON: i32 = 0x22
+
+// Fixed layout inside one mapping: control block, iovec, then the data area.
+const CONTROL_OFF: u64 = 0
+const IOV_OFF: u64 = 128
+const DATA_OFF: u64 = 256
+const REGION_BYTES: u64 = 16384
+
+/// The libc calls this module needs. `recvmsg`/`sendmsg` take a `msghdr`
+/// pointer, so the structs below mirror the Linux 64-bit layout.
+extern service Socket {
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+}
+
+/// Anonymous mappings for the transport buffers and, later, shm pools.
+extern service Memory {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap"
+}
+
+@repr(C)
+@derive(Copy)
+pub struct IoVec {
+    base: u64,
+    len: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MsgHdr {
+    name: u64,
+    name_len: u32,
+    pad0: u32,
+    iov: u64,
+    iov_len: u64,
+    control: u64,
+    control_len: u64,
+    flags: i32,
+    pad1: i32,
+}
+
+/// 128 bytes, eight-byte aligned, enough for `CMSG_SPACE(16 * 4)`.
+@repr(C)
+pub struct Control {
+    words: [u64; 16],
+}
+
+/// A mapped 16 KiB region holding the control block, the iovec and an 8 KiB
+/// data area. One is allocated per server; clients take turns using it.
+@derive(Copy)
+pub struct Buffer {
+    priv base: u64,
+}
+
+pub fn buffer() -> Buffer needs { Memory } fails { std.os.Errno } {
+    let base = Memory.mmap(0, REGION_BYTES, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0)
+    if base == 0 || base > 0x7FFF_FFFF_FFFF_FFFF {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    }
+    Buffer { base: base }
+}
+
+pub fn close_buffer(move b: Buffer) needs { Memory, std.os.Libc } {
+    let _ = Memory.munmap(b.base, REGION_BYTES) ?? 0
+}
+
+/// Control buffer length for `n` descriptors: cmsghdr plus `n` four-byte
+/// descriptors. Zero when `n` is 0 or above `MAX_FDS`.
+priv fn control_len(n: u64) -> u64 {
+    if n == 0 || n > MAX_FDS { return 0 }
+    CMSG_HEADER_SIZE + n * 4
+}
+
+/// Fill `c` with one SCM_RIGHTS cmsghdr carrying `fds`. Returns the number of
+/// control bytes to pass to sendmsg, or 0 when `fds` cannot be encoded.
+priv fn fill_control(mut c: Control, fds: [i32]) -> u64 {
+    let n = fds.len()
+    let len = control_len(n)
+    if len == 0 { return 0 }
+    c.words = [0; 16]
+    c.words[0] = len
+    c.words[1] = SOL_SOCKET.to_u64() | (SCM_RIGHTS.to_u64() << 32)
+    for i in 0..n {
+        let bits = fds[i].to_u32().to_u64() & 0xFFFF_FFFF
+        let word = 2 + i / 2
+        if i % 2 == 0 {
+            c.words[word] = c.words[word] | bits
+        } else {
+            c.words[word] = c.words[word] | (bits << 32)
+        }
+    }
+    len
+}
+
+/// Length of the single SCM_RIGHTS cmsghdr inside `c` when it is well formed
+/// and fits in `len` bytes, else 0.
+pub fn cmsg_len(c: Control, len: u64) -> u64 {
+    if len < CMSG_HEADER_SIZE { return 0 }
+    let word0 = c.words[0]
+    if word0 < CMSG_HEADER_SIZE || word0 > len { return 0 }
+    if (word0 - CMSG_HEADER_SIZE) % 4 != 0 { return 0 }
+    let word1 = c.words[1]
+    let level = (word1 & 0xFFFF_FFFF).to_i32()
+    let kind = ((word1 >> 32) & 0xFFFF_FFFF).to_i32()
+    if level != SOL_SOCKET || kind != SCM_RIGHTS { return 0 }
+    if (word0 - CMSG_HEADER_SIZE) / 4 > MAX_FDS { return 0 }
+    word0
+}
+
+/// Append the descriptors carried in `c` to `out`, returning how many were
+/// appended. A malformed or foreign control header appends nothing.
+pub fn take_fds(c: Control, len: u64, mut out: Vec<i32>) -> u64 {
+    let clen = cmsg_len(c, len)
+    if clen == 0 { return 0 }
+    let n = (clen - CMSG_HEADER_SIZE) / 4
+    for i in 0..n {
+        let word = c.words[2 + i / 2]
+        let bits = if i % 2 == 0 { word & 0xFFFF_FFFF } else { word >> 32 }
+        out.push(bits.to_i32())
+    }
+    n
+}
+
+@derive(Copy)
+pub struct Received {
+    /// Bytes read, 0 when the peer closed or had nothing yet.
+    n: u64,
+    /// True when the control block was truncated and descriptors were lost.
+    truncated: bool,
+}
+
+/// Read once from `raw` into `pending` (bytes) and `fds` (descriptors),
+/// without blocking. Returns how many bytes arrived and whether ancillary data
+/// was truncated. `EAGAIN` and `EINTR` read as zero bytes without truncation;
+/// only a genuine failure fails.
+pub fn receive(
+    mut b: Buffer,
+    raw: i32,
+    mut pending: Vec<u8>,
+    mut fds: Vec<i32>,
+) -> Received needs { Socket, std.os.Libc, std.Unsafe } fails { std.os.Errno } {
+    let ctl = std.ffi.MutPtr<u64>.from_raw(b.base + CONTROL_OFF)
+    for i in 0..16 {
+        ctl.write_at(i, 0)
+    }
+    let iv = std.ffi.MutPtr<IoVec>.from_raw(b.base + IOV_OFF)
+    iv.write(IoVec { base: b.base + DATA_OFF, len: BUFFER_SIZE })
+    let msg = MsgHdr {
+        name: 0,
+        name_len: 0,
+        pad0: 0,
+        iov: b.base + IOV_OFF,
+        iov_len: 1,
+        control: b.base + CONTROL_OFF,
+        control_len: CONTROL_BYTES,
+        flags: 0,
+        pad1: 0,
+    }
+    let n: i64 = try {
+        Socket.recvmsg(raw, mut msg, MSG_DONTWAIT)?
+    } catch {
+        std.os.Errno { code: code } => if code == std.os.EINTR || code == std.os.EAGAIN {
+            return Received { n: 0, truncated: false }
+        } else {
+            fail std.os.Errno { code: code }
+        },
+    }
+    if n <= 0 { return Received { n: 0, truncated: false } }
+    let count = n.to_u64()
+    let bytes = std.ffi.Ptr<u8>.from_raw(b.base + DATA_OFF)
+    for i in 0..count {
+        pending.push(bytes.read_at(i))
+    }
+    let truncated = (msg.flags & MSG_CTRUNC) != 0
+    if msg.control_len > 0 {
+        let c = Control { words: [0; 16] }
+        for i in 0..16 {
+            c.words[i] = ctl.read_at(i)
+        }
+        let _ = take_fds(c, msg.control_len, mut fds)
+    }
+    Received { n: count, truncated: truncated }
+}
+
+/// Send `bytes` and any `fds` on `raw` in one message. Returns the byte count
+/// written, or -1 when `bytes` is larger than the data area or `fds` than the
+/// control block can hold.
+priv fn send(
+    mut b: Buffer,
+    raw: i32,
+    bytes: [u8],
+    fds: [i32],
+) -> i64 needs { Socket, std.os.Libc, std.Unsafe } fails { std.os.Errno } {
+    if bytes.len() > BUFFER_SIZE { return -1 }
+    let clen = control_len(fds.len())
+    if fds.len() > 0 && clen == 0 { return -1 }
+    let data = std.ffi.MutPtr<u8>.from_raw(b.base + DATA_OFF)
+    for i in 0..bytes.len() {
+        data.write_at(i, bytes[i])
+    }
+    let iv = std.ffi.MutPtr<IoVec>.from_raw(b.base + IOV_OFF)
+    iv.write(IoVec { base: b.base + DATA_OFF, len: bytes.len() })
+    let ctl = std.ffi.MutPtr<u64>.from_raw(b.base + CONTROL_OFF)
+    let c = Control { words: [0; 16] }
+    let _ = fill_control(mut c, fds)
+    for i in 0..16 {
+        ctl.write_at(i, c.words[i])
+    }
+    let msg = MsgHdr {
+        name: 0,
+        name_len: 0,
+        pad0: 0,
+        iov: b.base + IOV_OFF,
+        iov_len: 1,
+        control: b.base + CONTROL_OFF,
+        control_len: clen,
+        flags: 0,
+        pad1: 0,
+    }
+    Socket.sendmsg(raw, msg, MSG_NOSIGNAL)?
+}
+
+/// Close a raw descriptor that never became a `std.os.Fd`.
+pub fn close_raw(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+/// The size and layout of the libc structs, checked against the Linux ABI.
+test "the msghdr layout matches the C ABI" {
+    assert std.mem.size_of<MsgHdr>() == 56
+    assert std.mem.offset_of<MsgHdr>("name") == 0
+    assert std.mem.offset_of<MsgHdr>("name_len") == 8
+    assert std.mem.offset_of<MsgHdr>("iov") == 16
+    assert std.mem.offset_of<MsgHdr>("iov_len") == 24
+    assert std.mem.offset_of<MsgHdr>("control") == 32
+    assert std.mem.offset_of<MsgHdr>("control_len") == 40
+    assert std.mem.offset_of<MsgHdr>("flags") == 48
+    assert std.mem.size_of<IoVec>() == 16
+    assert std.mem.size_of<Control>() == 128
+}
+
+test "one descriptor is packed into a 20-byte cmsg" {
+    let c = Control { words: [0; 16] }
+    let len = fill_control(mut c, [7])
+    assert len == 20
+    assert c.words[0] == 20
+    assert c.words[1] == 1 | (1 << 32)
+    assert c.words[2] & 0xFFFF_FFFF == 7
+    assert c.words[2] >> 32 == 0
+}
+
+test "three descriptors pack two per word and take 28 bytes" {
+    let c = Control { words: [0; 16] }
+    let len = fill_control(mut c, [3, 4, 5])
+    assert len == 28
+    assert c.words[0] == 28
+    assert c.words[2] & 0xFFFF_FFFF == 3
+    assert c.words[2] >> 32 == 4
+    assert c.words[3] & 0xFFFF_FFFF == 5
+}
+
+test "descriptors unpack in the order they were packed" {
+    let c = Control { words: [0; 16] }
+    let len = fill_control(mut c, [3, 4, 5])
+    let out: Vec<i32> = []
+    assert take_fds(c, len, mut out) == 3
+    assert out.len() == 3
+    assert out[0] == 3
+    assert out[1] == 4
+    assert out[2] == 5
+}
+
+test "a foreign or malformed control header yields no descriptors" {
+    let c = Control { words: [0; 16] }
+    let _ = fill_control(mut c, [3])
+    c.words[1] = 1 | (2 << 32)
+    let out: Vec<i32> = []
+    assert take_fds(c, 20, mut out) == 0
+    assert out.len() == 0
+    // A control block too short for a header is refused, not read.
+    c.words = [0; 16]
+    assert take_fds(c, 8, mut out) == 0
+    // A cmsg_len past the end of the control block is refused.
+    c.words[0] = 120
+    assert take_fds(c, 20, mut out) == 0
+}
+
+test "more descriptors than the control block holds are refused" {
+    let c = Control { words: [0; 16] }
+    let fds: Vec<i32> = []
+    loop (i: i32 = 0) {
+        if i >= MAX_FDS.to_i32() + 1 { break }
+        fds.push(i)
+        continue(i + 1)
+    }
+    assert fill_control(mut c, fds.view_of()) == 0
+    assert control_len(0) == 0
+    assert control_len(MAX_FDS) == 80
+    assert control_len(MAX_FDS + 1) == 0
+}
+
+test "a descriptor travels across a unix socket pair" {
+    provide { Socket, Memory, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        let raw_a = a.borrow().raw_fd()
+        let raw_b = b.borrow().raw_fd()
+        let buf = buffer()?
+        defer close_buffer(move buf)
+        let msg: Vec<u8> = [1, 2, 3, 4, 0, 0, 0, 0]
+        let sent = send(mut buf, raw_a, msg.view_of(), [raw_b, raw_b])?
+        assert sent == 8
+        let pending: Vec<u8> = []
+        let fds: Vec<i32> = []
+        let got = receive(mut buf, raw_b, mut pending, mut fds)?
+        assert got.n == 8
+        assert !got.truncated
+        assert pending.len() == 8
+        assert pending[0] == 1
+        assert fds.len() == 2
+        // SCM_RIGHTS installs a fresh descriptor in the receiver's table, so
+        // the numbers differ from the sender's but are valid and distinct.
+        assert fds[0] >= 0
+        assert fds[1] >= 0
+        assert fds[0] != fds[1]
+        for fd in fds {
+            close_raw(fd)
+        }
+    }
+}
+
+test "the peer closing reads as zero bytes" {
+    provide { Socket, Memory, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move b)
+        let raw_b = b.borrow().raw_fd()
+        std.os.close_quiet(move a)
+        let buf = buffer()?
+        defer close_buffer(move buf)
+        let pending: Vec<u8> = []
+        let fds: Vec<i32> = []
+        let got = receive(mut buf, raw_b, mut pending, mut fds)?
+        assert got.n == 0
+        assert !got.truncated
+        assert pending.len() == 0
+    }
+}

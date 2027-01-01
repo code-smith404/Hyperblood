@@ -1,1 +1,6 @@
-Package { name: "hyperblood_native", version: "0.1.0", entry: "display.main", ffi: Ffi {} }
+Package {
+    name: "hyperblood_native"
+    version: "0.1.0"
+    entry: "display.main"
+    ffi: Ffi { symbols: ["recvmsg", "sendmsg", "mmap", "munmap"] }
+}

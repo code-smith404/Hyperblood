@@ -2,17 +2,22 @@
 //
 // A listening unix socket, one object table per client, and the request
 // dispatch for the globals HyperBlood advertises. Everything here is Blood:
-// the socket, the framing, the object model and the events.
+// the readiness loop, the sockets, the framing, the object model and the
+// events.
 //
 // Implemented today: wl_display.sync, wl_display.get_registry,
 // wl_registry.bind, wl_compositor.create_surface, wl_surface.commit and
-// wl_surface.destroy. The globals are advertised so a real client can walk the
-// registry; their surfaces do not reach a renderer yet.
+// wl_surface.destroy, and wl_shm (create_pool with an SCM_RIGHTS descriptor,
+// pool create_buffer/resize/destroy, buffer destroy). The globals are
+// advertised so a real client can walk the registry; their surfaces do not
+// reach a renderer yet.
 
 namespace display
 
 pub const DISPLAY_OBJECT: u32 = 1
 pub const MAX_CLIENTS: u64 = 16
+const LISTENER_TOKEN: u64 = 0x8000_0000_0000_0000
+const MAX_PENDING_FDS: u64 = 64
 
 // wl_display requests
 const OP_DISPLAY_SYNC: u16 = 0
@@ -24,6 +29,15 @@ const OP_COMPOSITOR_CREATE_SURFACE: u16 = 0
 // wl_surface requests
 const OP_SURFACE_DESTROY: u16 = 0
 const OP_SURFACE_COMMIT: u16 = 6
+// wl_shm requests
+const OP_SHM_CREATE_POOL: u16 = 0
+// wl_shm_pool requests
+const OP_POOL_CREATE_BUFFER: u16 = 0
+const OP_POOL_DESTROY: u16 = 1
+const OP_POOL_RESIZE: u16 = 2
+
+pub const FORMAT_ARGB8888: u32 = 0
+pub const FORMAT_XRGB8888: u32 = 1
 
 // Global names. Stable for the life of the process: a client binds by name.
 pub const GLOBAL_COMPOSITOR: u32 = 1
@@ -31,54 +45,244 @@ pub const GLOBAL_SHM: u32 = 2
 pub const GLOBAL_SEAT: u32 = 3
 pub const GLOBAL_OUTPUT: u32 = 4
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+@derive(Copy)
+/// A wl_shm_pool: the descriptor the client sent, the size it announced, and
+/// the id it bound it to.
+struct Pool {
+    id: u32,
+    fd: i32,
+    size: u64,
+}
+
+@derive(Copy)
+/// A wl_buffer: where its pixels live in the pool, its geometry and format.
+struct Buffer {
+    id: u32,
+    pool: u32,
+    offset: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+}
+
+struct Client {
+    raw: i32,
+    fd: std.os.Fd,
+    objects: object.Table,
+    pending: Vec<u8>,
+    fds: Vec<i32>,
+    pools: Vec<Pool>,
+    buffers: Vec<Buffer>,
+}
+
+struct Server {
+    clients: Vec<Client>,
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() < 1 {
         std.sys.Stdio.write_out("usage: hyperblood-native <socket path>\n")?
         return 2
     }
-    serve(args[0])?
+    provide { transport.Socket, transport.Memory, std.Unsafe } {
+        serve(args[0])?
+    }
     0
 }
 
-/// Listen on `path` and serve clients one after another. Each client gets its
-/// own object table; the socket is removed by the caller's test harness.
-pub fn serve(path: str) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
-    let listener = std.os.unix_listen(path, 8)?
-    defer std.sys.close_quiet(move listener)
-    std.sys.Stdio.write_out("native wayland server on $path\n")?
-    loop (n: u64 = 0) {
-        let client = std.os.unix_accept(listener)?
-        serve_client(move client)?
-        continue(n + 1)
+fn watch(mut poll: std.sys.Poller, raw: i32, token: u64) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
     }
 }
 
-pub fn serve_client(move fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
-    defer std.sys.close_quiet(move fd)
-    let objects = object.table()
-    let registered = object.insert(mut objects, DISPLAY_OBJECT, object.Kind.Display)
-    if !registered { return }
-    let pending: Vec<u8> = []
-    let buf: [u8; 4096] = [0; 4096]
-    loop (r: u64 = 0) {
-        let n = std.os.recv(fd, mut buf)?
-        if n == 0 { break }
-        for i in 0..n {
-            pending.push(buf[i])
-        }
-        let alive = pump(mut objects, fd, mut pending)?
-        if !alive { break }
-        continue(r + 1)
+/// Listen on `path` and serve every client at once. A readiness queue carries
+/// the listener and each client socket; accepted sockets are non-blocking and
+/// read with MSG_DONTWAIT, so one slow client never stalls the others.
+pub fn serve(path: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, transport.Socket, transport.Memory, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+    let listener = std.os.unix_listen(path, 16)?
+    defer std.os.close_quiet(move listener)
+    let poll = std.sys.Poll.open()?
+    let buffer = transport.buffer()?
+    defer transport.close_buffer(move buffer)
+    let stopped = run(listener, mut poll, mut buffer)
+    let _ = std.sys.Poll.close(mut poll) ?? ()
+    match stopped {
+        .None => (),
+        .Some(err) => fail err,
     }
-    std.sys.Stdio.write_out("client gone, ${object.live_count(objects)} objects released\n")?
+}
+
+fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer) -> Option<std.sys.IoError> needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, transport.Socket, transport.Memory, std.Unsafe } {
+    let s = Server { clients: Vec.new_linear<Client>() }
+    defer close_server(move s)
+    let listener_raw = listener.borrow().raw_fd()
+    if !watch(mut poll, listener_raw, LISTENER_TOKEN) {
+        return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
+    }
+    std.sys.Stdio.write_out("native wayland server ready\n") ?? ()
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER_TOKEN {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    let raw = ev.token.raw.to_i32() - 1
+                    if ev.hangup || ev.error {
+                        hang_up(mut s, mut poll, raw)
+                    } else {
+                        on_client(mut s, mut poll, raw, mut buffer)
+                    }
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break .Some(value),
+            .None => continue,
+        }
+    }
+}
+
+/// Accept one connection per readiness event. The listener is blocking, so we
+/// take a single connection with `accept_nonblocking` (which sets the new
+/// socket non-blocking) and let the level-triggered queue report any others.
+fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Poll, std.os.Libc } {
+    let next: Option<std.os.Fd> = try {
+        .Some(std.os.accept_nonblocking(listener)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    match move next {
+        .None => (),
+        .Some(client) => {
+            let raw = client.borrow().raw_fd()
+            if s.clients.len() >= MAX_CLIENTS || !watch(mut poll, raw, raw.to_u64() + 1) {
+                std.os.close_quiet(move client)
+            } else {
+                let objects = object.table()
+                let _ = object.insert(mut objects, DISPLAY_OBJECT, object.Kind.Display)
+                s.clients.push_linear(Client {
+                    raw: raw,
+                    fd: move client,
+                    objects: objects,
+                    pending: Vec.new(),
+                    fds: Vec.new(),
+                    pools: Vec.new(),
+                    buffers: Vec.new(),
+                })
+            }
+        },
+    }
+}
+
+pub fn find_client(clients: Vec<Client>, raw: i32) -> Option<u64> {
+    let items = clients.view_linear()
+    for i in 0..items.len() {
+        if items[i].raw == raw { return .Some(i) }
+    }
+    .None
+}
+
+fn take_client(mut s: Server, raw: i32) -> Option<Client> {
+    let .Some(idx) = find_client(s.clients, raw) else { return .None }
+    try { .Some(s.clients.swap_remove(idx)?) } catch { std.NotFound {} => .None }
+}
+
+/// Close everything a client owned: its descriptors, its pools' descriptors
+/// and any received descriptor still queued for a message.
+fn release_client(move c: Client) needs { std.os.Libc } {
+    let Client { raw: _, fd, objects: _o, pending: _p, fds, pools, buffers: _b } = move c
+    for p in pools {
+        transport.close_raw(p.fd)
+    }
+    for f in fds {
+        transport.close_raw(f)
+    }
+    std.os.close_quiet(move fd)
+}
+
+fn close_server(move s: Server) needs { std.os.Libc } {
+    let Server { clients, .. } = move s
+    Vec.drain_with<Client>(move clients, |move cl: Client| {
+        release_client(move cl)
+    })
+}
+
+fn hang_up(mut s: Server, mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.os.Libc } {
+    let _ = std.sys.Poll.deregister(mut poll, raw) ?? ()
+    let held = take_client(mut s, raw)
+    if move held is .Some(cl) {
+        release_client(move cl)
+    }
+}
+
+fn on_client(mut s: Server, mut poll: std.sys.Poller, raw: i32, mut buffer: transport.Buffer) needs { std.sys.Poll, std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, fd, objects, pending, fds, pools, buffers } = move cl
+    let got = try {
+        transport.receive(mut buffer, client_raw, mut pending, mut fds)?
+    } catch {
+        std.os.Errno { code: _ } => transport.Received { n: 0, truncated: false },
+    }
+    let alive = if got.truncated || fds.len() > MAX_PENDING_FDS || (got.n == 0 && pending.len() == 0) {
+        false
+    } else if got.n == 0 {
+        // Nothing arrived on a readable event; keep the client and wait.
+        true
+    } else {
+        try { pump(mut objects, fd, mut pending, mut fds, mut pools, mut buffers)? } catch {
+            std.os.Errno { code: _ } => false,
+        }
+    }
+    if alive {
+        s.clients.push_linear(Client {
+            raw: client_raw,
+            fd: move fd,
+            objects: objects,
+            pending: move pending,
+            fds: move fds,
+            pools: move pools,
+            buffers: move buffers,
+        })
+    } else {
+        let _ = std.sys.Poll.deregister(mut poll, client_raw) ?? ()
+        release_client(Client {
+            raw: client_raw,
+            fd: move fd,
+            objects: move objects,
+            pending: move pending,
+            fds: move fds,
+            pools: move pools,
+            buffers: move buffers,
+        })
+    }
 }
 
 /// Consume every complete message in `pending` and keep the remainder.
-pub fn pump(mut objects: object.Table, fd: std.os.Fd, mut pending: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+/// Returns false on a protocol error; the caller drops the client.
+pub fn pump(
+    mut objects: object.Table,
+    fd: std.os.Fd,
+    mut pending: Vec<u8>,
+    mut fds: Vec<i32>,
+    mut pools: Vec<Pool>,
+    mut buffers: Vec<Buffer>,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let off: u64 = 0
     let alive: bool = true
     loop (k: u64 = 0) {
+        if !alive { break }
         let h = wire.decode_header_at(pending, off) catch { std.Malformed { .. } => break }
         let object_id = h.object
         let opcode = h.opcode
@@ -87,7 +291,7 @@ pub fn pump(mut objects: object.Table, fd: std.os.Fd, mut pending: Vec<u8>) -> b
         for i in 0..(total - wire.HEADER_SIZE) {
             body.push(pending[off + wire.HEADER_SIZE + i])
         }
-        alive = dispatch(mut objects, fd, object_id, opcode, body)?
+        alive = dispatch(mut objects, fd, object_id, opcode, body, mut fds, mut pools, mut buffers)?
         if !alive { break }
         off = off + total
         continue(k + 1)
@@ -103,7 +307,16 @@ pub fn pump(mut objects: object.Table, fd: std.os.Fd, mut pending: Vec<u8>) -> b
     alive
 }
 
-pub fn dispatch(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+pub fn dispatch(
+    mut objects: object.Table,
+    fd: std.os.Fd,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut fds: Vec<i32>,
+    mut pools: Vec<Pool>,
+    mut buffers: Vec<Buffer>,
+) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let found = object.find(objects, object_id)
     let .Some(kind) = found else { return false }
     match kind {
@@ -111,6 +324,9 @@ pub fn dispatch(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode
         .Registry => registry_request(mut objects, object_id, opcode, body),
         .Compositor => compositor_request(mut objects, object_id, opcode, body),
         .Surface => surface_request(mut objects, object_id, opcode, body),
+        .Shm => shm_request(mut objects, object_id, opcode, body, mut fds, mut pools),
+        .ShmPool => pool_request(mut objects, object_id, opcode, body, mut pools, mut buffers),
+        .Buffer => buffer_request(mut objects, object_id, opcode),
         _ => true,
     }
 }
@@ -172,6 +388,113 @@ fn surface_request(mut objects: object.Table, object_id: u32, opcode: u16, body:
         return true
     }
     true
+}
+
+fn pop_fd(mut fds: Vec<i32>) -> Option<i32> {
+    if fds.len() == 0 { return .None }
+    let first = fds[0]
+    let rest: Vec<i32> = []
+    for i in 1..fds.len() {
+        rest.push(fds[i])
+    }
+    fds.clear()
+    for x in rest {
+        fds.push(x)
+    }
+    .Some(first)
+}
+
+fn shm_request(
+    mut objects: object.Table,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut fds: Vec<i32>,
+    mut pools: Vec<Pool>,
+) -> bool needs { std.os.Libc } {
+    if opcode != OP_SHM_CREATE_POOL { return true }
+    let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+    let .Some(fd_bits) = wire.read_u32(body, 4) else { return false }
+    let .Some(size_bits) = wire.read_u32(body, 8) else { return false }
+    let size = size_bits.to_i64()
+    let .Some(descriptor) = pop_fd(mut fds) else { return false }
+    if size <= 0 {
+        transport.close_raw(descriptor)
+        return false
+    }
+    let len = size.to_u64()
+    if !object.insert(mut objects, new_id, object.Kind.ShmPool) {
+        transport.close_raw(descriptor)
+        return false
+    }
+    pools.push(Pool { id: new_id, fd: descriptor, size: len })
+    true
+}
+
+fn find_pool(pools: Vec<Pool>, id: u32) -> Option<u64> {
+    for i in 0..pools.len() {
+        if pools[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn pool_request(
+    mut objects: object.Table,
+    object_id: u32,
+    opcode: u16,
+    body: Vec<u8>,
+    mut pools: Vec<Pool>,
+    mut buffers: Vec<Buffer>,
+) -> bool needs { std.os.Libc } {
+    if opcode == OP_POOL_DESTROY {
+        let .Some(idx) = find_pool(pools, object_id) else { return false }
+        let pool = pools.swap_remove(idx) catch { std.NotFound {} => return false }
+        transport.close_raw(pool.fd)
+        let _ = object.release(mut objects, object_id)
+        return true
+    }
+    if opcode == OP_POOL_RESIZE {
+        let .Some(size_bits) = wire.read_u32(body, 0) else { return false }
+        let size = size_bits.to_i64()
+        if size <= 0 { return false }
+        let .Some(idx) = find_pool(pools, object_id) else { return false }
+        let old = pools.swap_remove(idx) catch { std.NotFound {} => return false }
+        pools.push(Pool { id: old.id, fd: old.fd, size: size.to_u64() })
+        return true
+    }
+    if opcode != OP_POOL_CREATE_BUFFER { return true }
+    let .Some(new_id) = wire.read_u32(body, 0) else { return false }
+    let .Some(offset_bits) = wire.read_u32(body, 4) else { return false }
+    let .Some(width_bits) = wire.read_u32(body, 8) else { return false }
+    let .Some(height_bits) = wire.read_u32(body, 12) else { return false }
+    let .Some(stride_bits) = wire.read_u32(body, 16) else { return false }
+    let .Some(format) = wire.read_u32(body, 20) else { return false }
+    let offset = offset_bits.to_i64()
+    let width = width_bits.to_i64()
+    let height = height_bits.to_i64()
+    let stride = stride_bits.to_i64()
+    if offset < 0 || width <= 0 || height <= 0 || stride <= 0 { return false }
+    if format != FORMAT_ARGB8888 && format != FORMAT_XRGB8888 { return false }
+    let .Some(idx) = find_pool(pools, object_id) else { return false }
+    let pool = pools[idx]
+    let need = offset.to_u64() + stride.to_u64() * height.to_u64()
+    if need > pool.size { return false }
+    if !object.insert(mut objects, new_id, object.Kind.Buffer) { return false }
+    buffers.push(Buffer {
+        id: new_id,
+        pool: object_id,
+        offset: offset.to_u64(),
+        width: width_bits,
+        height: height_bits,
+        stride: stride_bits,
+        format: format,
+    })
+    true
+}
+
+fn buffer_request(mut objects: object.Table, object_id: u32, opcode: u16) -> bool {
+    if opcode != 0 { return true }
+    object.release(mut objects, object_id)
 }
 
 fn send_event(fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) needs { std.os.Libc } fails { std.os.Errno } {

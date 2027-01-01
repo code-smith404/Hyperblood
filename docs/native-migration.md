@@ -13,9 +13,9 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 16 tests in `native/` |
-| 4. Transport + event loop | done for one client at a time: unix socket, framing, object model, request dispatch. `SCM_RIGHTS` and a multi-client poll loop are next. |
-| 5. Core protocols | `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` done; `wl_shm`, `xdg_shell`, `layer_shell` pending |
+| 3. Wire codec + object table | done, 24 tests in `native/` |
+| 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
+| 5. Core protocols | `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface`, `wl_shm` (pool/buffer, fd passing) done; `xdg_shell`, `layer_shell` pending; shm `format` events and buffer release pending |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | pending |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | pending |
 | 8. Desktop components: bar, launcher, notifications, screenshots | pending |
@@ -140,21 +140,35 @@ Implemented so far:
   reading past the buffer.
 - `native/object.blood`: the per-client object table, bounded at 256 entries, with
   duplicate-id refusal, release and live counting.
+- `native/transport.blood`: the socket transport. One anonymous 16 KiB mapping per
+  server holds the cmsg control block, the iovec and an 8 KiB data area, giving
+  `recvmsg`/`sendmsg` a stable address with no C helper. The `cmsghdr` layout for
+  `SCM_RIGHTS` is written by hand; descriptors are queued per client and consumed
+  by the request that names them. Received descriptors are closed when the client
+  is dropped, so an fd flood or truncation loses the client, not the server.
 - `native/display.blood`: the server itself. A unix socket, one object table per
-  client, incremental framing across reads, and dispatch for
-  `wl_display.get_registry`, `wl_registry.bind`, `wl_compositor.create_surface`,
-  `wl_surface.commit`/`destroy` and `wl_display.sync`. It advertises
-  `wl_compositor` 4, `wl_shm` 1, `wl_seat` 7 and `wl_output` 3, and drops a client
-  that names a destroyed object.
+  client, a `std.sys.Poll` readiness loop serving up to 16 clients at once,
+  incremental framing across reads, and dispatch for `wl_display.get_registry`,
+  `wl_registry.bind`, `wl_compositor.create_surface`,
+  `wl_surface.commit`/`destroy`, `wl_display.sync`, `wl_shm.create_pool` (pops
+  the passed descriptor), `wl_shm_pool.create_buffer`/`resize`/`destroy` and
+  `wl_buffer.destroy`. It advertises `wl_compositor` 4, `wl_shm` 1, `wl_seat` 7
+  and `wl_output` 3, validates buffer bounds, format and pool lifetime, and drops
+  a client that names a destroyed object or sends a malformed request.
 
-`wl_shm` is advertised but its buffers do not exist yet: the pool request needs
-file descriptors, which means `SCM_RIGHTS` in the transport first. Until then a
-real toolkit can walk the registry and create a surface, but nothing paints.
+`wl_shm` pools and buffers are tracked, but their memory is not mapped yet: there
+is no renderer to paint them and no `wl_buffer.release` to send. A real toolkit
+can walk the registry, create a surface and hand over a shm buffer; nothing
+paints until the backend (phase 6) exists.
 
-Tests: 16 Blood unit tests, plus `native/test/protocol_smoke.py`, a client written
+Tests: 24 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
+over a socket pair), plus `native/test/protocol_smoke.py`, a client written
 against the wire protocol itself. It connects, walks the registry, binds
 `wl_compositor`, creates and commits a surface, round-trips a sync, destroys the
-surface, and checks that a request on the destroyed id drops the connection.
+surface, passes a shared-memory descriptor, creates/resizes/destroys a pool and
+a buffer, runs two clients concurrently, and checks that protocol errors
+(destroyed object, fd-less pool, oversized buffer) drop only the offending
+client.
 
 ## Blockers and exceptions
 
@@ -174,7 +188,7 @@ surface, and checks that a request on the destroyed id drops the connection.
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-sh test/run.sh   # check, 16 unit tests, lint, build, then the socket client
+sh test/run.sh   # check, 24 unit tests, lint, build, then the socket client
 ```
 
 The legacy compositor keeps its own recipe in `AGENTS.md`.

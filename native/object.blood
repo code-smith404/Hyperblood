@@ -25,6 +25,8 @@ pub enum Kind {
     Seat,
     Output,
     Shm,
+    ShmPool,
+    Buffer,
 }
 
 @derive(Copy)
@@ -82,7 +84,7 @@ pub fn release(mut t: Table, id: u32) -> bool {
     }
 }
 
-pub fn live_count(t: Table) -> u64 {
+priv fn live_count(t: Table) -> u64 {
     t.live
 }
 
