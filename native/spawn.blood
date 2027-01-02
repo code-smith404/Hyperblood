@@ -160,3 +160,19 @@ pub fn shell(cmd: str) -> i32
         pid
     }
 }
+
+/// Reap any of `pids` that have exited, keeping the ones still running.
+pub fn reap(mut pids: Vec<i32>) needs { std.Unsafe, Proc, transport.Memory } {
+    if pids.len() == 0 { return }
+    let status_mem = transport.Memory.mmap(0, 8, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0)
+    let status = std.ffi.MutPtr<u8>.from_raw(status_mem)
+    let kept = Vec.with_capacity(pids.len())
+    for i in 0..pids.len() {
+        let pid = pids[i]
+        let done = Proc.waitpid(pid, status, WNOHANG)
+        if done == 0 { kept.push(pid) }
+    }
+    let _ = transport.Memory.munmap(status_mem, 8) ?? 0
+    pids.clear()
+    for i in 0..kept.len() { pids.push(kept[i]) }
+}

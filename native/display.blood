@@ -471,6 +471,7 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         match failed {
             .Some(value) => break .Some(value),
             .None => {
+                spawn.reap(mut out.children)
                 if out.quit { break .None }
                 continue
             },
