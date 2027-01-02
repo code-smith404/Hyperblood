@@ -599,7 +599,7 @@ fn kb_name_ok(s: str, from: u64, to: u64) -> bool {
 fn kb_options_ok(s: str, from: u64, to: u64) -> bool {
     for k in from..to {
         let ch = s.byte(k)
-        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45 || ch == 58 || ch == 44
+        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45 || ch == 58 || ch == 44 || ch == 32
         if !ok { return false }
     }
     true
@@ -611,6 +611,12 @@ fn fixed_text(buf: [u8; 32], len: u32) -> str {
     for k in 0..n.to_u64() { out.push_byte(buf[k]) }
     out.into_str_lossy()
 }
+
+/// Key repeat rate in keys/s from `kb_repeat`.
+pub fn repeat_rate(c: Config) -> i32 { c.repeat_rate }
+
+/// Delay in ms before a held key starts repeating from `kb_repeat`.
+pub fn repeat_delay(c: Config) -> i32 { c.repeat_delay }
 
 /// The configured xkb layout (empty means the default `us`).
 pub fn kb_layout_text(c: Config) -> str { fixed_text(c.kb_layout, c.kb_layout_len) }

@@ -437,6 +437,7 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
     }
     let dev = open_device(device)
+    apply_repeat(dev, config.repeat_delay(out.cfg), config.repeat_rate(out.cfg))
     if dev.raw >= 0 && !watch(mut poll, dev.raw, DEVICE_TOKEN) {
         stop_device(mut dev, mut poll)
     }
@@ -590,7 +591,7 @@ fn on_device(mut s: Server, mut out: Output, mut dev: Device) needs { std.os.Lib
 /// wl_pointer.axis for wheel steps, each pointer event followed by
 /// wl_pointer.frame.
 fn route_input(mut s: Server, mut out: Output, e: input.Event)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, transport.Memory, spawn.Proc, std.Unsafe } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, transport.Socket, transport.Memory, spawn.Proc, std.Unsafe } {
     let kind = input.kind(e)
     let code = input.code(e)
     if kind == input.EV_KEY && input.pointer_button(code) is .None {
@@ -704,7 +705,7 @@ fn drop_swallowed(mut codes: Vec<u16>, at: u64) {
 /// Carry out a config binding: spawn, close, quit, focus/swap, window state,
 /// workspace switch, or reload the config file. The caller settles afterwards.
 fn run_binding(mut s: Server, mut out: Output, bi: u64)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, transport.Memory, spawn.Proc, std.Unsafe } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, transport.Socket, transport.Memory, spawn.Proc, std.Unsafe } {
     let act = config.act_of(out.cfg, bi)
     let arg = config.arg_of(out.cfg, bi)
     if act == config.ACT_SPAWN {
@@ -730,6 +731,8 @@ fn run_binding(mut s: Server, mut out: Output, bi: u64)
     } else if act == config.ACT_RELOAD {
         let next = load_config(out.cfg_path)
         out.cfg = move next
+        let km = keymap.build(config.kb_layout_text(out.cfg), config.kb_variant_text(out.cfg), config.kb_options_text(out.cfg))
+        refresh_keymaps(s, km)
         out.layout = true
     } else if act == config.ACT_WS {
         if arg >= 1 && arg <= 9 { switch_workspace(mut out, arg.to_u64() - 1) }
@@ -1299,7 +1302,7 @@ pub fn dispatch(
             mut out,
         )?,
         .Callback => callback_request(mut objects, object_id, opcode),
-        .Seat => seat_request(mut objects, fd, object_id, opcode, body),
+        .Seat => seat_request(mut objects, fd, object_id, opcode, body, keymap.build(config.kb_layout_text(out.cfg), config.kb_variant_text(out.cfg), config.kb_options_text(out.cfg))),
         .Shm => shm_request(mut objects, object_id, opcode, body, mut fds, mut pools),
         .ShmPool => pool_request(mut objects, object_id, opcode, body, mut pools, mut buffers),
         .Buffer => buffer_request(mut objects, object_id, opcode, mut pools, mut buffers),
@@ -1428,6 +1431,7 @@ fn seat_request(
     object_id: u32,
     opcode: u16,
     body: Vec<u8>,
+    keymap_text: str,
 ) -> bool needs { std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
     if object_id == 0 { return false }
     if opcode == 0 || opcode == 1 {
@@ -1435,19 +1439,18 @@ fn seat_request(
         let kind = if opcode == 0 { object.Kind.Pointer } else { object.Kind.Keyboard }
         if !object.insert(mut objects, new_id, kind) { return false }
         if opcode == 1 {
-            return send_keymap(fd, new_id)
+            return send_keymap(fd.borrow().raw_fd(), new_id, keymap_text)
         }
         return true
     }
     opcode == 2
 }
 
-/// Send wl_keyboard.keymap(format, fd, size): the us keymap text in a fresh
-/// memfd, the descriptor travelling as SCM_RIGHTS ancillary data. The
+/// Send wl_keyboard.keymap(format, fd, size): the configured keymap text in
+/// a fresh memfd, the descriptor travelling as SCM_RIGHTS ancillary data. The
 /// server's copy is closed right after the send; the client owns its dup.
-fn send_keymap(fd: std.os.Fd, keyboard_id: u32) -> bool needs { std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
-    let text = keymap.us()
-    let bytes = text.into_bytes()
+fn send_keymap(fd_raw: i32, keyboard_id: u32, text: str) -> bool needs { std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
+    let bytes = text.clone().into_bytes()
     let size = bytes.len().to_u32()
     let raw = transport.memfd_bytes(c"hyperblood-keymap", bytes)
     if raw < 0 { return false }
@@ -1456,9 +1459,42 @@ fn send_keymap(fd: std.os.Fd, keyboard_id: u32) -> bool needs { std.os.Libc, tra
     wire.put_u32(mut body, 0)
     wire.put_u32(mut body, size)
     let msg = encode_event(keyboard_id, 0, body)
-    let ok = transport.send_with_fd(fd.borrow().raw_fd(), msg, raw)
+    let ok = transport.send_with_fd(fd_raw, msg, raw)
     std.os.close_quiet(std.os.from_raw(raw))
     ok
+}
+
+/// Resend wl_keyboard.keymap to every keyboard object on every client after
+/// a config reload, so a new layout or variant takes effect without clients
+/// reconnecting.
+fn refresh_keymaps(s: Server, text: str) needs { std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
+    let items = s.clients.view_linear()
+    for i in 0..items.len() {
+        for id in object.ids_of_kind(items[i].objects, object.Kind.Keyboard) {
+            let _ = send_keymap(items[i].fd.borrow().raw_fd(), id, text)
+        }
+    }
+}
+
+/// Apply kb_repeat from the config to an evdev device with EVIOCSREP
+/// (two little-endian u32: delay in ms, then period in ms). A FIFO or other
+/// non-evdev descriptor rejects the ioctl, which is harmless and ignored.
+fn apply_repeat(dev: Device, delay: i32, rate: i32) needs { drm.Control, transport.Memory, std.Unsafe } {
+    if dev.raw < 0 || delay <= 0 || rate <= 0 { return }
+    let base = transport.Memory.mmap(0, 8, 3, 0x22, -1, 0)
+    if base == 0 || base > 0x7FFF_FFFF_FFFF_FFFF { return }
+    let p = std.ffi.MutPtr<u8>.from_raw(base)
+    let period: u32 = (1000 / rate).to_u32()
+    let d: u32 = delay.to_u32()
+    let k: u64 = 0
+    loop {
+        if k >= 4 { break }
+        p.write_at(k, ((d >> (k * 8).to_u32()) & 0xff).to_u8())
+        p.write_at(4 + k, ((period >> (k * 8).to_u32()) & 0xff).to_u8())
+        k = k + 1
+    }
+    let _ = drm.Control.ioctl(dev.raw, 0x40084503, p)
+    let _ = transport.Memory.munmap(base, 8) ?? 0
 }
 
 fn compositor_request(
@@ -1638,13 +1674,30 @@ priv fn apply_input(mut out: Output, path: str) needs { std.sys.Fs } {
 }
 
 /// Read the config file, or fall back to the built-in keymap when the path is
-/// empty or the file cannot be read.
-fn load_config(path: str) -> config.Config needs { std.sys.Fs } {
+/// empty or the file cannot be read. A `.lua` path always uses the pure-Blood
+/// Lua subset; other files are sniffed so a Lua-style config is auto-detected
+/// while plain configs keep their parser.
+fn load_config(path: str) -> config.Config needs { std.sys.Fs, std.sys.Env } {
     if path.len() == 0 { return config.defaults() }
-    let text = std.sys.Fs.read_regular_bounded(path, 1 << 20) catch {
+    let raw = std.sys.Fs.read_regular_bounded(path, 1 << 20) catch {
         std.sys.IoError { kind: _, path: _ } => return config.defaults(),
     }
-    config.parse(text.into_str_lossy())
+    let text = raw.into_str_lossy()
+    let env = std.sys.Env.vars()
+    if ends_with(path, ".lua") {
+        config.parse_lua(text, env)
+    } else {
+        config.parse_with_env(text, env)
+    }
+}
+
+fn ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+    }
+    true
 }
 
 /// Start every `exec-once` command from the config once at startup.

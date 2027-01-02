@@ -409,7 +409,7 @@ fn exec_statement(mut st: Lua) -> bool {
             let n: i64 = start_n
             loop {
                 if n > end_n { break }
-                set_var(mut st, name.clone(), pad(n.to_u64()))
+                set_var(mut st, name, pad(n.to_u64()))
                 st.pos = body
                 st.depth = st.depth + 1
                 run_block(mut st, true)
@@ -458,7 +458,7 @@ fn exec_statement(mut st: Lua) -> bool {
         advance(mut st)
         advance(mut st)
         let value = parse_expr(mut st)
-        set_var(mut st, word.clone(), value.clone())
+        set_var(mut st, word, value.clone())
         let line = concat(concat(word, " = "), value)
         push_line(mut st, line)
         return true

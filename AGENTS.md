@@ -39,7 +39,7 @@ them `blood build` stops in `bridge.c`. The native core below has no such
 dependency.
 
 ```sh
-sh native/test/run.sh   # check, 80 unit tests, lint, build, socket client
+sh native/test/run.sh   # check, 87 unit tests, lint, build, socket client
 ```
 
 `native/test/protocol_smoke.py` is the interesting one: it is a Wayland client
@@ -125,7 +125,7 @@ argued from wlroots 0.15 source rather than exercised).
   state as pure logic, module-private until the device loop wires it)
   + `font.blood` (5x7 bitmap font) + `desktop.blood` (bar, launcher,
   notifications, screenshot crop), all unit-tested headlessly.
-- `sh native/test/run.sh` runs check, 80 unit tests, lint (0 findings), build, and
+- `sh native/test/run.sh` runs check, 87 unit tests, lint (0 findings), build, and
   `test/protocol_smoke.py` (raw-wire client: registry, surface, sync, fd passing,
   shm, two concurrent clients, protocol-error drops, a 2x2 coloured shm commit
   checked pixel-for-pixel in the PPM snapshot including a clipped attach, two
@@ -154,12 +154,19 @@ argued from wlroots 0.15 source rather than exercised).
   8th arg / `HYPRBLOOD_CONFIG`, `exec-once`, gaps via `shell.tile_rect_gapped`,
   binding actions (spawn, close, quit, focus/swap, fullscreen, float,
   workspace, movetoworkspace, reload), Toplevel ws/rank/floating/fullscreen.
-  `protocol_smoke.py` passes a zero-gap config to older scenarios and has a
-  `run_config` scenario. 80 native tests, 0 lint.
+  `protocol_smoke.py` passes a zero-gap config to older scenarios and has
+  `run_config` and `run_lua_config` scenarios. 87 native tests, 0 lint.
+- Lua config subset: `native/luaconf.blood` (pure Blood, no liblua; comments,
+  strings, concat, local, numeric for, tostring, os.getenv, tables, bind,
+  exec_once, globals) compiling to plain config lines; `config.parse_lua` /
+  `parse_with_env` sniff Lua content, `.lua` paths force it; xkb
+  layout/variant/options validated and turned into keymap text by
+  `keymap.build`, reload resends keymaps to existing keyboards, `kb_repeat`
+  applied with EVIOCSREP at device open. Smoke `run_lua_config` covers exec,
+  keymap text, reload to a new layout, gaps, spawn and quit.
 - Still blocked: DRM/KMS+GBM/EGL hardware path (no DRM node here), real
-  `/dev/input` + libinput/libseat device acquisition, XWayland, applying xkb
-  layout/options and repeat settings from the config, multi-output, window
-  rules, wider protocol surface, and deleting wlroots/`bridge.c`.
+  `/dev/input` + libinput/libseat device acquisition, XWayland, multi-output,
+  window rules, wider protocol surface, and deleting wlroots/`bridge.c`.
   Details: `docs/native-migration.md`.
 
 ## Next candidates
@@ -188,10 +195,11 @@ argued from wlroots 0.15 source rather than exercised).
   (row line buffer + bulk copy). Benchmark: 295 frames/s (was 127), client
   peak RSS 7.7 MiB (was 11.4).
 - Phase 9 config support landed in commit 1d38bef + 2df8425 (native parser,
-  exec-once/spawn, all bind actions, child reaping). Still blocked on native
-  parity: XWayland, applied xkb layout/options/repeat, multi-output, window
-  rules, wider protocol surface. Gap list lives in
-  `docs/native-migration.md` Blockers.
+  exec-once/spawn, all bind actions, child reaping), then Lua subset +
+  applied keymap/repeat (luaconf.blood, config.parse_lua/parse_with_env,
+  keymap.build, reload resends keymaps, EVIOCSREP). Still blocked on native
+  parity: XWayland, multi-output, window rules, wider protocol surface. Gap
+  list lives in `docs/native-migration.md` Blockers.
 - Sandbox resets wipe the toolchain: reinstall Blood via the install.sh URL and
   `sudo -n apt-get update && sudo -n apt-get install -y clang-16`, then
   `ln -sf /usr/bin/clang-16 ~/bin/clang`.

@@ -1501,6 +1501,173 @@ def run_config(binary, failures):
                 server.communicate()
 
 
+def run_lua_config(binary, failures):
+    """Lua config: loop-built binds, os.getenv, executed keymap and reload."""
+    runtime = tempfile.mkdtemp(prefix="hyperblood-lua-")
+    path = os.path.join(runtime, "wayland-6")
+    snapshot = os.path.join(runtime, "lua.ppm")
+    fifo = os.path.join(runtime, "input.fifo")
+    os.mkfifo(fifo)
+    cfg = os.path.join(runtime, "hyperblood.lua")
+    exec1 = os.path.join(runtime, "lua-exec")
+    spawn1 = os.path.join(runtime, "lua-spawn")
+
+    def script(layout):
+        return (
+            "-- pure-Blood Lua config\n"
+            "local dir = os.getenv(\"HYPRBLOOD_LUA_DIR\")\n"
+            "gaps = 20\n"
+            f"kb_layout = \"{layout}\"\n"
+            "kb_variant = \"nodeadkeys\"\n"
+            "kb_options = \"ctrl:nocaps, compose:ralt\"\n"
+            "kb_repeat = { 25, 600 }\n"
+            "exec_once(\"touch \" .. dir .. \"/lua-exec\")\n"
+            "for n = 1, 9 do\n"
+            "  bind(\"SUPER\", tostring(n), \"workspace \" .. n)\n"
+            "end\n"
+            "bind(\"SUPER\", \"A\", \"spawn\", \"touch \" .. dir .. \"/lua-spawn\")\n"
+            "bind(\"SUPER\", \"Q\", \"close\")\n"
+            "bind(\"SUPER SHIFT\", \"R\", \"reload\")\n"
+            "bind(\"SUPER SHIFT\", \"Q\", \"quit\")\n"
+        )
+
+    with open(cfg, "w") as fh:
+        fh.write(script("de"))
+    env = dict(os.environ)
+    env["HYPRBLOOD_LUA_DIR"] = runtime
+    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    server = subprocess.Popen([binary, path, snapshot, "", "0,0,0,0", "", fifo, "", cfg],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    try:
+        if not wait_for_socket(path):
+            failures.append("lua: server never created its socket")
+            return
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not os.path.exists(exec1):
+            time.sleep(0.02)
+        if not os.path.exists(exec1):
+            failures.append("lua: exec_once with os.getenv did not run")
+
+        sock = connect(path)
+        try:
+            bind_registry(sock, failures, "client L")
+            bind(sock, 1, "wl_compositor", 4, 3)
+            bind(sock, 5, "xdg_wm_base", 6, 22)
+            bind_shm(sock, 2, 26, failures, "client L")
+            bind(sock, 3, "wl_seat", 7, 30)
+            read_msg(sock)  # seat capabilities
+            read_msg(sock)  # seat name
+            sock.sendall(pack_msg(30, 1, struct.pack("<I", 31)))
+            obj, opcode, body, fds = read_msg_fd(sock)
+            if (obj, opcode) != (31, 0) or len(fds) != 1:
+                failures.append(f"lua: expected wl_keyboard.keymap on 31, got {obj}.{opcode}")
+                for keymap_fd in fds:
+                    os.close(keymap_fd)
+            else:
+                size = struct.unpack_from("<I", body, 8)[0]
+                text = os.pread(fds[0], size, 0)
+                os.close(fds[0])
+                for needle in (b"pc+de(nodeadkeys)+inet(evdev)+ctrl(nocaps)+compose(ralt)",):
+                    if needle not in text:
+                        failures.append(f"lua: keymap lacks {needle!r}: {text!r}")
+
+            # Edit the Lua file and press SUPER+SHIFT+R: the server reloads and
+            # resends the keymap with the new layout to the existing keyboard.
+            with open(cfg, "w") as fh:
+                fh.write(script("fr"))
+            os.write(writer, b"".join([
+                input_event(1, 125, 1), input_event(1, 42, 1), input_event(1, 19, 1),
+                input_event(1, 19, 0), input_event(1, 42, 0), input_event(1, 125, 0)]))
+            reloaded = False
+            seen = []
+            sock.settimeout(2.0)
+            try:
+                for _ in range(24):
+                    obj, opcode, body, fds = read_msg_fd(sock)
+                    seen.append((obj, opcode, len(fds)))
+                    if (obj, opcode) == (31, 0) and len(fds) == 1:
+                        size = struct.unpack_from("<I", body, 8)[0]
+                        text = os.pread(fds[0], size, 0)
+                        os.close(fds[0])
+                        if b"pc+fr(nodeadkeys)+inet(evdev)+ctrl(nocaps)+compose(ralt)" in text:
+                            reloaded = True
+                        break
+                    for keymap_fd in fds:
+                        os.close(keymap_fd)
+            except (TimeoutError, socket.timeout):
+                pass
+            sock.settimeout(5.0)
+            if not reloaded:
+                failures.append(f"lua: reload did not resend the new keymap, saw {seen}")
+
+            fd = make_pool(1024)
+            try:
+                os.pwrite(fd, bytes([0, 200, 0, 0xFF]) * 256, 0)
+                pool = struct.pack("<I", 27) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+                send_with_fd(sock, pack_msg(26, 0, pool), fd)
+            finally:
+                os.close(fd)
+            sock.sendall(pack_msg(27, 0, struct.pack("<IiiiiI", 28, 0, 16, 16, 64, 0)))
+
+            def barrier(sync_id):
+                sock.sendall(pack_msg(1, 0, struct.pack("<I", sync_id)))
+                events = []
+                sock.settimeout(5.0)
+                while True:
+                    obj, opcode, body = read_msg(sock)
+                    if (obj, opcode) == (sync_id, 0):
+                        break
+                    events.append((obj, opcode, body))
+                    if opcode == 0 and obj == 41:
+                        serial = struct.unpack_from("<I", body, 0)[0]
+                        sock.sendall(pack_msg(41, 4, struct.pack("<I", serial)))
+                return events
+
+            sock.sendall(pack_msg(3, 0, struct.pack("<I", 40)))
+            sock.sendall(pack_msg(22, 2, struct.pack("<II", 41, 40)))
+            sock.sendall(pack_msg(41, 1, struct.pack("<I", 42)))
+            time.sleep(0.1)
+            evs = barrier(100)
+            sizes = [(struct.unpack_from("<II", b, 0)) for (o, op, b) in evs if o == 42 and op == 0]
+            if sizes != [(1240, 680)]:
+                failures.append(f"lua: gaps configure {sizes} != [(1240, 680)]")
+            sock.sendall(pack_msg(40, 1, struct.pack("<Iii", 28, 0, 0)))
+            sock.sendall(pack_msg(40, 2, struct.pack("<iiii", 0, 0, 16, 16)))
+            sock.sendall(pack_msg(40, 6))
+            barrier(101)
+
+            # Super+A runs the spawn binding built from the Lua string.
+            os.write(writer, b"".join([
+                input_event(1, 125, 1), input_event(1, 30, 1),
+                input_event(1, 30, 0), input_event(1, 125, 0)]))
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not os.path.exists(spawn1):
+                time.sleep(0.02)
+            if not os.path.exists(spawn1):
+                failures.append("lua: SUPER+A spawn binding did not run")
+            barrier(102)
+
+            # Super+Shift+Q stops the server.
+            os.write(writer, b"".join([
+                input_event(1, 125, 1), input_event(1, 42, 1), input_event(1, 16, 1),
+                input_event(1, 16, 0), input_event(1, 42, 0), input_event(1, 125, 0)]))
+            try:
+                server.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                failures.append("lua: SUPER+SHIFT+Q did not stop the server")
+        finally:
+            sock.close()
+    finally:
+        os.close(writer)
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.communicate()
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "display")
@@ -1525,6 +1692,7 @@ def main():
         run_input(binary, failures)
         run_device(binary, failures)
         run_config(binary, failures)
+        run_lua_config(binary, failures)
         time.sleep(0.05)
         run_screenshot(binary, failures)
     finally:
@@ -1548,7 +1716,8 @@ def main():
           " exclusive zones + toplevel re-tiling, keymap fd, focus enter/leave,"
           " cross-client tiling,"
           " desktop bar/launcher/notifications, screenshot region,"
-          " scripted input replay, live evdev device routing, config bindings/exec-once")
+          " scripted input replay, live evdev device routing, config bindings/exec-once,"
+          " Lua config keymap/exec/spawn/quit")
     return 0
 
 

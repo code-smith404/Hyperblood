@@ -18,13 +18,70 @@ pub const FORMAT_XKB_V1: u32 = 1
 
 pub const US: str = "xkb_keymap {\n xkb_keycodes  { include \"evdev+aliases(qwerty)\" };\n xkb_types     { include \"complete\" };\n xkb_compat    { include \"complete\" };\n xkb_symbols   { include \"pc+us+inet(evdev)\" };\n xkb_geometry  { include \"pc(pc105)\" };\n};\n"
 
-/// The keymap the seat offers today: us layout on a pc105 keyboard.
-pub fn us() -> str {
-    US
+fn push_str(mut v: Vec<u8>, s: str) {
+    for i in 0..s.len() { v.push_byte(s.byte(i)) }
 }
 
+/// Build the include-form keymap for a configured layout, variant and
+/// comma-separated options. An empty layout means `us`; empty options add
+/// nothing. Values are already restricted to safe characters by the config
+/// parser, so they can go straight into the xkb_symbols include:
+/// `pc+de(nodeadkeys)+inet(evdev)+ctrl(nocaps)`.
+pub fn build(layout: str, variant: str, options: str) -> str {
+    let sym: Vec<u8> = []
+    push_str(mut sym, "pc+")
+    if layout.len() > 0 { push_str(mut sym, layout) } else { push_str(mut sym, "us") }
+    if variant.len() > 0 {
+        push_str(mut sym, "(")
+        push_str(mut sym, variant)
+        push_str(mut sym, ")")
+    }
+    push_str(mut sym, "+inet(evdev)")
+    let start: u64 = 0
+    loop {
+        let end = start
+        loop {
+            if end >= options.len() || options.byte(end) == 44 { break }
+            end = end + 1
+        }
+        let a = start
+        loop {
+            if a >= end || options.byte(a) != 32 { break }
+            a = a + 1
+        }
+        let b = end
+        loop {
+            if b <= a || options.byte(b - 1) != 32 { break }
+            b = b - 1
+        }
+        if b > a {
+            push_str(mut sym, "+")
+            for k in a..b {
+                let ch = options.byte(k)
+                if ch == 58 { sym.push_byte(40) } else { sym.push_byte(ch) } // ':' -> '('
+            }
+            sym.push_byte(41) // ')'
+        }
+        if end >= options.len() { break }
+        start = end + 1
+    }
+    let out: Vec<u8> = []
+    push_str(mut out, "xkb_keymap {\n xkb_keycodes  { include \"evdev+aliases(qwerty)\" };\n xkb_types     { include \"complete\" };\n xkb_compat    { include \"complete\" };\n xkb_symbols   { include \"")
+    for i in 0..sym.len() { out.push_byte(sym[i]) }
+    push_str(mut out, "\" };\n xkb_geometry  { include \"pc(pc105)\" };\n};\n")
+    out.into_str_lossy()
+}
+
+test "keymap builds layout, variant and options into the include line" {
+    assert build("", "", "") == US
+    let de = build("de", "nodeadkeys", "ctrl:nocaps, compose:ralt")
+    assert has_word(de, "pc+de(nodeadkeys)+inet(evdev)+ctrl(nocaps)+compose(ralt)")
+    let plain = build("us", "", "")
+    assert has_word(plain, "pc+us+inet(evdev)")
+  }
+
 test "the us keymap is a complete xkb_keymap document" {
-    let text = us()
+    let text = build("", "", "")
     assert text.len() > 100
     assert text.byte(0) == 120 // 'x'
     assert text.byte(text.len() - 1) == 10 // ends with a newline
