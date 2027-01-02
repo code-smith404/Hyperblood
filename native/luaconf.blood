@@ -1,0 +1,527 @@
+// A small, pure-Blood Lua-subset interpreter for `config.lua` files.
+//
+// HyperBlood's Lua configuration used to run under Lua 5.4 before the native
+// rewrite removed that dependency. This module keeps the part users actually
+// write in their config: `--` comments, string and number literals with `..`
+// concatenation, `local` variables, numeric `for` loops, `tostring`,
+// `os.getenv`, `bind(...)` (either three/four arguments or one Hyprland-style
+// line), `exec_once(...)`, and assignments to the config globals. It does not
+// aim to be a general Lua: there are no tables as user values, functions,
+// conditionals or metatables. Each statement becomes one plain config line,
+// which config.blood then validates with the ordinary parser, so Lua and plain
+// config share the same error accounting and binding semantics.
+//
+// Everything here is pure: the process environment is passed in as a list of
+// key/value strings so unit tests can supply their own.
+
+namespace luaconf
+
+const TK_EOF: u32 = 0
+const TK_IDENT: u32 = 1
+const TK_NUM: u32 = 2
+const TK_STR: u32 = 3
+const TK_PUNCT: u32 = 4
+
+struct Token {
+    kind: u32,
+    text: str,
+}
+
+struct Var {
+    name: str,
+    value: str,
+}
+
+struct Lua {
+    toks: Vec<Token>,
+    pos: u64,
+    lines: Vec<str>,
+    errors: u64,
+    vars: Vec<Var>,
+    env: Vec<(str, str)>,
+    depth: u64,
+}
+
+fn concat(a: str, b: str) -> str {
+    let v: Vec<u8> = []
+    for i in 0..a.len() { v.push_byte(a.byte(i)) }
+    for i in 0..b.len() { v.push_byte(b.byte(i)) }
+    v.into_str_lossy()
+}
+
+fn pad(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let k = n
+    loop {
+        if k == 0 { break }
+        digits.push_byte(48 + (k % 10).to_u8())
+        k = k / 10
+    }
+    let out: Vec<u8> = []
+    let i = digits.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        out.push_byte(digits[i])
+    }
+    out.into_str_lossy()
+}
+
+fn is_digit(ch: u8) -> bool { ch >= 48 && ch <= 57 }
+fn is_alpha(ch: u8) -> bool { (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 }
+fn is_alnum(ch: u8) -> bool { is_alpha(ch) || is_digit(ch) }
+
+fn slice_str(text: str, from: u64, to: u64) -> str {
+    let v: Vec<u8> = []
+    for i in from..to { v.push_byte(text.byte(i)) }
+    v.into_str_lossy()
+}
+
+fn tokenize(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let n = text.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let ch = text.byte(i)
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 || ch == 59 {
+            i = i + 1
+            continue
+        }
+        if ch == 45 && i + 1 < n && text.byte(i + 1) == 45 {
+            // `--` comment runs to the end of the line.
+            loop {
+                if i >= n || text.byte(i) == 10 { break }
+                i = i + 1
+            }
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            let quote = ch
+            i = i + 1
+            let buf: Vec<u8> = []
+            loop {
+                if i >= n { break }
+                let b = text.byte(i)
+                if b == quote {
+                    i = i + 1
+                    break
+                }
+                if b == 92 && i + 1 < n {
+                    i = i + 1
+                    let e = text.byte(i)
+                    let c = if e == 110 { 10 } else if e == 116 { 9 } else if e == 114 { 13 } else { e }
+                    buf.push_byte(c)
+                    i = i + 1
+                } else {
+                    buf.push_byte(b)
+                    i = i + 1
+                }
+            }
+            out.push(Token { kind: TK_STR, text: buf.into_str_lossy() })
+            continue
+        }
+        if is_digit(ch) {
+            let start = i
+            loop {
+                if i >= n || !is_digit(text.byte(i)) { break }
+                i = i + 1
+            }
+            out.push(Token { kind: TK_NUM, text: slice_str(text, start, i) })
+            continue
+        }
+        if is_alpha(ch) {
+            let start = i
+            loop {
+                if i >= n || !is_alnum(text.byte(i)) { break }
+                i = i + 1
+            }
+            out.push(Token { kind: TK_IDENT, text: slice_str(text, start, i) })
+            continue
+        }
+        // Every other character is a single punctuation token. `..` arrives
+        // as two `.` tokens and is joined by the expression parser.
+        let one: Vec<u8> = []
+        one.push_byte(ch)
+        out.push(Token { kind: TK_PUNCT, text: one.into_str_lossy() })
+        i = i + 1
+    }
+    out
+}
+
+fn at_end(st: Lua) -> bool { st.pos >= st.toks.len() }
+
+fn tok_is(st: Lua, word: str) -> bool {
+    if at_end(st) { return false }
+    st.toks[st.pos].text == word
+}
+
+fn tok_kind(st: Lua) -> u32 {
+    if at_end(st) { return TK_EOF }
+    st.toks[st.pos].kind
+}
+
+fn advance(mut st: Lua) {
+    if st.pos < st.toks.len() { st.pos = st.pos + 1 }
+}
+
+fn syntax_error(mut st: Lua) {
+    st.errors = st.errors + 1
+}
+
+fn expect(mut st: Lua, word: str) -> bool {
+    if tok_is(st, word) {
+        advance(mut st)
+        true
+    } else {
+        syntax_error(mut st)
+        false
+    }
+}
+
+fn find_var(st: Lua, name: str) -> Option<u64> {
+    let i = st.vars.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if st.vars[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn set_var(mut st: Lua, name: str, value: str) {
+    match find_var(st, name) {
+        .Some(i) => {
+            let v = Var { name: name.clone(), value: value.clone() }
+            st.vars.set(i, v) ?? ()
+        },
+        .None => st.vars.push(Var { name: name.clone(), value: value.clone() }),
+    }
+}
+
+fn env_lookup(st: Lua, name: str) -> str {
+    for i in 0..st.env.len() {
+        let (k, v) = st.env[i]
+        if k == name { return v.clone() }
+    }
+    ""
+}
+
+fn parse_number(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_digit(b) { return 0 }
+        n = n * 10 + (b - 48).to_i64()
+    }
+    n
+}
+
+/// Parse one call's argument list. The opening `(` has already been consumed.
+fn parse_args(mut st: Lua) -> Vec<str> {
+    let args: Vec<str> = []
+    loop {
+        if at_end(st) { break }
+        if tok_is(st, ")") {
+            advance(mut st)
+            break
+        }
+        let v = parse_expr(mut st)
+        args.push(v)
+        if tok_is(st, ",") {
+            advance(mut st)
+            continue
+        }
+        if tok_is(st, ")") {
+            advance(mut st)
+            break
+        }
+        // Missing `)`: count it and stop so the line still yields what parsed.
+        syntax_error(mut st)
+        break
+    }
+    args
+}
+
+/// Parse one expression (terms joined by `..`). Returns its string value.
+fn parse_expr(mut st: Lua) -> str {
+    let left = parse_term(mut st)
+    loop {
+        if at_end(st) { break }
+        if !tok_is(st, ".") { break }
+        if st.pos + 1 >= st.toks.len() || st.toks[st.pos + 1].text != "." { break }
+        advance(mut st)
+        advance(mut st)
+        let right = parse_term(mut st)
+        left = concat(left, right)
+    }
+    left
+}
+
+fn parse_term(mut st: Lua) -> str {
+    if at_end(st) {
+        syntax_error(mut st)
+        return ""
+    }
+    let kind = tok_kind(st)
+    if kind == TK_STR || kind == TK_NUM {
+        let value = st.toks[st.pos].text.clone()
+        advance(mut st)
+        return value
+    }
+    if kind == TK_PUNCT {
+        if tok_is(st, "(") {
+            advance(mut st)
+            let inner = parse_expr(mut st)
+            let _ = expect(mut st, ")")
+            return inner
+        }
+        if tok_is(st, "{") {
+            // A Lua table literal becomes its elements separated by spaces;
+            // `kb_repeat = { 25, 600 }` becomes the plain `25 600` value.
+            advance(mut st)
+            let out: Vec<u8> = []
+            let first = true
+            loop {
+                if at_end(st) { syntax_error(mut st); break }
+                if tok_is(st, "}") {
+                    advance(mut st)
+                    break
+                }
+                let item = parse_expr(mut st)
+                if !first { out.push_byte(32) }
+                first = false
+                for i in 0..item.len() { out.push_byte(item.byte(i)) }
+                if tok_is(st, ",") { advance(mut st) }
+            }
+            return out.into_str_lossy()
+        }
+        syntax_error(mut st)
+        advance(mut st)
+        return ""
+    }
+    // Identifier: variable, tostring(expr) or os.getenv(expr).
+    let name = st.toks[st.pos].text.clone()
+    advance(mut st)
+    if name == "tostring" && tok_is(st, "(") {
+        advance(mut st)
+        let v = parse_expr(mut st)
+        let _ = expect(mut st, ")")
+        return v
+    }
+    if name == "os" && tok_is(st, ".") {
+        advance(mut st)
+        if at_end(st) { syntax_error(mut st); return "" }
+        let member = st.toks[st.pos].text.clone()
+        advance(mut st)
+        if member != "getenv" || !tok_is(st, "(") {
+            syntax_error(mut st)
+            return ""
+        }
+        advance(mut st)
+        let key = parse_expr(mut st)
+        let _ = expect(mut st, ")")
+        return env_lookup(st, key)
+    }
+    match find_var(st, name) {
+        .Some(i) => st.vars[i].value.clone(),
+        .None => {
+            syntax_error(mut st)
+            ""
+        },
+    }
+}
+
+fn push_line(mut st: Lua, line: str) {
+    st.lines.push(line.clone())
+}
+
+fn emit_bind_call(mut st: Lua) -> bool {
+    let args = parse_args(mut st)
+    if args.len() == 1 {
+        push_line(mut st, concat("bind = ", args[0].clone()))
+        true
+    } else if args.len() == 3 || args.len() == 4 {
+        let line = concat("bind = ", args[0].clone())
+        let line = concat(line, ", ")
+        let line = concat(line, args[1].clone())
+        let line = concat(line, ", ")
+        let line = concat(line, args[2].clone())
+        let line = if args.len() == 4 {
+            let with_arg = concat(line, " ")
+            concat(with_arg, args[3].clone())
+        } else {
+            line
+        }
+        push_line(mut st, line)
+        true
+    } else {
+        false
+    }
+}
+
+fn exec_statement(mut st: Lua) -> bool {
+    if at_end(st) { return false }
+    let kind = tok_kind(st)
+    if kind != TK_IDENT {
+        syntax_error(mut st)
+        advance(mut st)
+        return true
+    }
+    let word = st.toks[st.pos].text.clone()
+    if word == "local" {
+        advance(mut st)
+        if at_end(st) || tok_kind(st) != TK_IDENT {
+            syntax_error(mut st)
+            if tok_is(st, "=") {
+                advance(mut st)
+                let _ = parse_expr(mut st)
+            }
+            return true
+        }
+        let name = st.toks[st.pos].text.clone()
+        advance(mut st)
+        if !expect(mut st, "=") { return true }
+        let value = parse_expr(mut st)
+        set_var(mut st, name, value)
+        return true
+    }
+    if word == "for" {
+        advance(mut st)
+        if at_end(st) || tok_kind(st) != TK_IDENT {
+            syntax_error(mut st)
+            return true
+        }
+        let name = st.toks[st.pos].text.clone()
+        advance(mut st)
+        if !expect(mut st, "=") { return true }
+        let from = parse_expr(mut st)
+        if !expect(mut st, ",") { return true }
+        let to = parse_expr(mut st)
+        if !expect(mut st, "do") { return true }
+        let start_n = parse_number(from)
+        let end_n = parse_number(to)
+        let body = st.pos
+        // Find the matching `end` once so each iteration can run the body.
+        let mut_end: i64 = -1
+        if st.depth < 12 {
+            let n: i64 = start_n
+            loop {
+                if n > end_n { break }
+                set_var(mut st, name.clone(), pad(n.to_u64()))
+                st.pos = body
+                st.depth = st.depth + 1
+                run_block(mut st, true)
+                st.depth = st.depth - 1
+                if !tok_is(st, "end") {
+                    syntax_error(mut st)
+                    mut_end = st.pos.to_i64()
+                    break
+                }
+                mut_end = st.pos.to_i64()
+                n = n + 1
+                if n - start_n > 512 {
+                    syntax_error(mut st)
+                    break
+                }
+            }
+        } else {
+            syntax_error(mut st)
+        }
+        if mut_end >= 0 {
+            st.pos = mut_end.to_u64()
+            advance(mut st)
+        }
+        return true
+    }
+    if word == "bind" && st.pos + 1 < st.toks.len() && st.toks[st.pos + 1].text == "(" {
+        advance(mut st)
+        advance(mut st)
+        if !emit_bind_call(mut st) { syntax_error(mut st) }
+        return true
+    }
+    if word == "exec_once" && st.pos + 1 < st.toks.len() && st.toks[st.pos + 1].text == "(" {
+        advance(mut st)
+        advance(mut st)
+        let args = parse_args(mut st)
+        if args.len() == 1 {
+            push_line(mut st, concat("exec-once = ", args[0].clone()))
+        } else {
+            syntax_error(mut st)
+        }
+        return true
+    }
+    // Global assignment: name = expr. The loop variable is set first so an
+    // expression inside the body sees it.
+    if st.pos + 1 < st.toks.len() && st.toks[st.pos + 1].text == "=" {
+        advance(mut st)
+        advance(mut st)
+        let value = parse_expr(mut st)
+        set_var(mut st, word.clone(), value.clone())
+        let line = concat(concat(word, " = "), value)
+        push_line(mut st, line)
+        return true
+    }
+    syntax_error(mut st)
+    advance(mut st)
+    true
+}
+
+fn run_block(mut st: Lua, stop_at_end: bool) {
+    loop {
+        if at_end(st) { break }
+        if stop_at_end && tok_is(st, "end") { break }
+        let before = st.pos
+        let _ = exec_statement(mut st)
+        if st.pos == before {
+            // Never spin on an unparsed token.
+            syntax_error(mut st)
+            advance(mut st)
+        }
+    }
+}
+
+/// Turn Lua config text into plain config lines and a count of syntax errors.
+/// The returned lines still need `config.parse` validation.
+pub fn to_lines(text: str, env_vars: Vec<(str, str)>) -> (Vec<str>, u64) {
+    let toks = tokenize(text)
+    let st = Lua {
+        toks: toks,
+        pos: 0,
+        lines: Vec.new(),
+        errors: 0,
+        vars: Vec.new(),
+        env: env_vars.clone(),
+        depth: 0,
+    }
+    run_block(mut st, false)
+    (st.lines, st.errors)
+}
+
+test "lua subset concatenates strings, loops and expands env" {
+    let env: Vec<(str, str)> = []
+    env.push(("HOME", "/home/hb"))
+    let text = "-- comment\nlocal base = os.getenv(\"HOME\") .. \"/.config\"\ngaps = 12\nkb_repeat = { 25, 600 }\nexec_once(\"touch \" .. base .. \"/started\")\nfor n = 1, 3 do\n  bind(\"SUPER\", tostring(n), \"workspace \" .. n)\nend\nbind(\"SUPER\", \"Return\", \"spawn\", \"foot\")\nbind(\"SUPER, Q, close\")\n"
+    let (lines, errors) = to_lines(text, env)
+    assert errors == 0
+    assert lines.len() == 8
+    assert lines[0] == "gaps = 12"
+    assert lines[1] == "kb_repeat = 25 600"
+    assert lines[2] == "exec-once = touch /home/hb/.config/started"
+    assert lines[3] == "bind = SUPER, 1, workspace 1"
+    assert lines[5] == "bind = SUPER, 3, workspace 3"
+    assert lines[6] == "bind = SUPER, Return, spawn foot"
+    assert lines[7] == "bind = SUPER, Q, close"
+}
+
+test "lua comments, escapes and missing values are handled" {
+    let env: Vec<(str, str)> = []
+    let text = "-- only a comment\nlocal s = \"a\\tb\"\nexec_once(s)\nlocal missing = nope\ngaps = local_missing\n"
+    let (lines, errors) = to_lines(text, env)
+    assert lines.len() == 2
+    assert lines[0] == "exec-once = a\tb"
+    // Two unknown identifiers, and `gaps = local_missing` resolved to "".
+    assert errors == 2
+    assert lines[1] == "gaps = "
+}

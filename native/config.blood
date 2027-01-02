@@ -4,8 +4,10 @@
 // `#` whole-line comments, unknown or malformed lines counted in `errors` and
 // skipped so one typo never drops the rest of the file. Key names map to evdev
 // key codes (the codes the device loop decodes), not XKB keysyms, so a binding
-// can be matched straight against a wl_keyboard key press. Everything here is
-// pure: no FFI, no file access.
+// can be matched straight against a wl_keyboard key press. A Lua script in the
+// legacy `config.lua` style is accepted too: `luaconf.blood` runs the small
+// pure-Blood subset and hands back plain lines for the same parser. Everything
+// here is pure: no FFI, no file access.
 
 namespace config
 
@@ -521,19 +523,19 @@ fn parse_line(mut c: Config, s: str, from: u64, to: u64) {
             false
         }
     } else if same(s, ka, kb, "kb_layout") {
-        if vb - va > KB_MAX { false } else {
+        if vb - va > KB_MAX || !kb_name_ok(s, va, vb) { false } else {
             c.kb_layout = copy_str32(s, va, vb)
             c.kb_layout_len = (vb - va).to_u32()
             true
         }
     } else if same(s, ka, kb, "kb_variant") {
-        if vb - va > KB_MAX { false } else {
+        if vb - va > KB_MAX || !kb_name_ok(s, va, vb) { false } else {
             c.kb_variant = copy_str32(s, va, vb)
             c.kb_variant_len = (vb - va).to_u32()
             true
         }
     } else if same(s, ka, kb, "kb_options") {
-        if vb - va > KBOPT_MAX { false } else {
+        if vb - va > KBOPT_MAX || !kb_options_ok(s, va, vb) { false } else {
             let out: [u8; 96] = [0; 96]
             for k in 0..(vb - va) { out[k] = s.byte(va + k) }
             c.kb_options = out
@@ -580,6 +582,108 @@ pub fn parse(text: str) -> Config {
         if i < len { i = i + 1 }
     }
     c
+}
+
+/// Layout and variant names end up inside an xkb include string, so keep
+/// them to letters, digits, `_` and `-`.
+fn kb_name_ok(s: str, from: u64, to: u64) -> bool {
+    for k in from..to {
+        let ch = s.byte(k)
+        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// Options are comma-separated `option:value` entries (`ctrl:nocaps,...`).
+fn kb_options_ok(s: str, from: u64, to: u64) -> bool {
+    for k in from..to {
+        let ch = s.byte(k)
+        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45 || ch == 58 || ch == 44
+        if !ok { return false }
+    }
+    true
+}
+
+fn fixed_text(buf: [u8; 32], len: u32) -> str {
+    let n = if len > 32 { 32 } else { len }
+    let out: Vec<u8> = []
+    for k in 0..n.to_u64() { out.push_byte(buf[k]) }
+    out.into_str_lossy()
+}
+
+/// The configured xkb layout (empty means the default `us`).
+pub fn kb_layout_text(c: Config) -> str { fixed_text(c.kb_layout, c.kb_layout_len) }
+
+/// The configured xkb variant (empty means none).
+pub fn kb_variant_text(c: Config) -> str { fixed_text(c.kb_variant, c.kb_variant_len) }
+
+/// The configured comma-separated xkb options.
+pub fn kb_options_text(c: Config) -> str {
+    let n: u64 = c.kb_options_len.to_u64()
+    let out: Vec<u8> = []
+    for k in 0..n { out.push_byte(c.kb_options[k]) }
+    out.into_str_lossy()
+}
+
+/// Does this text look like a Hyprland-style Lua config rather than plain
+/// `key = value` lines? Plain config comments start with `#`, so a line that
+/// starts with `--`, or any of the Lua-only call forms, decides it.
+pub fn looks_lua(text: str) -> bool {
+    if contains(text, "bind(") || contains(text, "exec_once(") { return true }
+    if contains(text, "os.getenv") || contains(text, "local ") { return true }
+    if contains(text, "for ") && contains(text, " do") { return true }
+    let len = text.len()
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let start = i
+        loop {
+            if i >= len || text.byte(i) == 10 { break }
+            i = i + 1
+        }
+        let (a, b) = trim(text, start, i)
+        if b - a >= 2 && text.byte(a) == 45 && text.byte(a + 1) == 45 { return true }
+        if i < len { i = i + 1 }
+    }
+    false
+}
+
+fn contains(text: str, needle: str) -> bool {
+    let n = text.len()
+    let m = needle.len()
+    if m == 0 || m > n { return false }
+    let i: u64 = 0
+    loop {
+        if i + m > n { break }
+        let ok: bool = true
+        for j in 0..m {
+            if text.byte(i + j) != needle.byte(j) { ok = false }
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Parse a Lua config (the pure-Blood subset) with an explicit environment for
+/// `os.getenv`. Lines that the Lua layer could not resolve and lines the plain
+/// parser rejects are both counted in `errors`.
+pub fn parse_lua(text: str, env_vars: Vec<(str, str)>) -> Config {
+    let c = empty()
+    let (lines, lua_errors) = luaconf.to_lines(text, env_vars)
+    c.errors = lua_errors
+    for i in 0..lines.len() {
+        let line = lines[i]
+        parse_line(mut c, line, 0, line.len())
+    }
+    c
+}
+
+/// Parse config text of either flavour, with an environment for Lua's
+/// `os.getenv`. `.lua` files call `parse_lua` directly; this sniffs content.
+pub fn parse_with_env(text: str, env_vars: Vec<(str, str)>) -> Config {
+    if looks_lua(text) { parse_lua(text, env_vars) } else { parse(text) }
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -714,4 +818,57 @@ test "built-in defaults bind the legacy table without exec-once" {
     assert act_of(c, ws) == ACT_WS && arg_of(c, ws) == 9
     assert act_of(c, action(c, MOD_LOGO | MOD_SHIFT, KEY_Q) ?? 99) == ACT_QUIT
     assert gaps(c) == 10
+}
+
+test "lua configs auto-detect and parse the legacy default script" {
+    let env: Vec<(str, str)> = []
+    env.push(("HOME", "/home/hb"))
+    let text = "-- default config\ngaps = 10\nkb_layout = \"us\"\nkb_variant = \"\"\nkb_options = \"\"\nkb_repeat = { 25, 600 }\nexec_once(\"swaybg -i \" .. os.getenv(\"HOME\") .. \"/wall.png\")\nbind(\"SUPER\", \"Return\", \"spawn\", \"foot\")\nfor n = 1, 9 do\n  bind(\"SUPER\", tostring(n), \"workspace \" .. n)\n  bind(\"SUPER SHIFT\", tostring(n), \"movetoworkspace \" .. n)\nend\n"
+    assert looks_lua(text)
+    let c = parse_with_env(text, env)
+    assert c.errors == 0
+    assert gaps(c) == 10
+    assert c.repeat_rate == 25 && c.repeat_delay == 600
+    assert kb_layout_text(c) == "us"
+    assert kb_variant_text(c) == ""
+    assert kb_options_text(c) == ""
+    assert exec_count(c) == 1
+    assert exec_text(c, 0) == "swaybg -i /home/hb/wall.png"
+    assert c.binds.len() == 19
+    let r = action(c, MOD_LOGO, KEY_RETURN) ?? 99
+    assert act_of(c, r) == ACT_SPAWN && cmd_text(c, r) == "foot"
+    let ws = action(c, MOD_LOGO, KEY_9) ?? 99
+    assert act_of(c, ws) == ACT_WS && arg_of(c, ws) == 9
+    let mv = action(c, MOD_LOGO | MOD_SHIFT, 3) ?? 99
+    assert act_of(c, mv) == ACT_MOVE_WS && arg_of(c, mv) == 2
+}
+
+test "plain configs stay plain and lua-only lines are rejected there" {
+    assert !looks_lua("# plain\ngaps = 12\nbind = SUPER, Q, close\n")
+    let env: Vec<(str, str)> = []
+    let c = parse_with_env("gaps = 12\nbind = SUPER, Q, close\n", env)
+    assert c.errors == 0 && gaps(c) == 12 && c.binds.len() == 1
+    let bad = parse("bind(\"SUPER\", \"Q\", \"close\")\n")
+    assert bad.errors == 1 && bad.binds.len() == 0
+}
+
+test "layout fields reject include syntax and accept common options" {
+    let c = parse("kb_layout = de\nkb_variant = nodeadkeys\nkb_options = ctrl:nocaps,compose:ralt\n")
+    assert c.errors == 0
+    assert kb_layout_text(c) == "de"
+    assert kb_variant_text(c) == "nodeadkeys"
+    assert kb_options_text(c) == "ctrl:nocaps,compose:ralt"
+    let bad = parse("kb_layout = us+evil\nkb_variant = a(b)\nkb_options = ctrl:nocaps+\"x\"\n")
+    assert bad.errors == 3
+    assert kb_layout_text(bad) == ""
+    assert kb_options_text(bad) == ""
+}
+
+test "lua syntax errors count as config errors without dropping good lines" {
+    let env: Vec<(str, str)> = []
+    let c = parse_lua("gaps = 8\nlocal = 3\nexec_once(\"true\")\nbind(\"SUPER\", \"Q\", \"close\")\n", env)
+    assert gaps(c) == 8
+    assert exec_count(c) == 1
+    assert c.binds.len() == 1
+    assert c.errors == 1
 }
