@@ -39,7 +39,7 @@ them `blood build` stops in `bridge.c`. The native core below has no such
 dependency.
 
 ```sh
-sh native/test/run.sh   # check, 60 unit tests, lint, build, socket client
+sh native/test/run.sh   # check, 80 unit tests, lint, build, socket client
 ```
 
 `native/test/protocol_smoke.py` is the interesting one: it is a Wayland client
@@ -125,7 +125,7 @@ argued from wlroots 0.15 source rather than exercised).
   state as pure logic, module-private until the device loop wires it)
   + `font.blood` (5x7 bitmap font) + `desktop.blood` (bar, launcher,
   notifications, screenshot crop), all unit-tested headlessly.
-- `sh native/test/run.sh` runs check, 60 unit tests, lint (0 findings), build, and
+- `sh native/test/run.sh` runs check, 80 unit tests, lint (0 findings), build, and
   `test/protocol_smoke.py` (raw-wire client: registry, surface, sync, fd passing,
   shm, two concurrent clients, protocol-error drops, a 2x2 coloured shm commit
   checked pixel-for-pixel in the PPM snapshot including a clipped attach, two
@@ -148,9 +148,18 @@ argued from wlroots 0.15 source rather than exercised).
   `defaults/config.lua` is now plain `defaults/config`. `config.lua` is no longer
   read. Verified: legacy `blood build`, 44/44 tests, 0 lint, `ldd` has no liblua.
   Still linked: wlroots, libwayland-server, `bridge.c`.
-- Not started / blocked: DRM/KMS+GBM/EGL backend (no DRM node here), evdev
-  device loop (no /dev/input), input-driven launcher/workspaces/notify bus, the
-  rest of phase 9 (removing wlroots and `bridge.c`, gated on phases 6-7).
+- Native config support: `native/config.blood` (legacy syntax, evdev key
+  codes, 11 tests), `native/spawn.blood` (`fork`/`execve` via `/bin/sh`,
+  `reap` with `waitpid(WNOHANG)` and a scratch status mapping), `display.blood`
+  8th arg / `HYPRBLOOD_CONFIG`, `exec-once`, gaps via `shell.tile_rect_gapped`,
+  binding actions (spawn, close, quit, focus/swap, fullscreen, float,
+  workspace, movetoworkspace, reload), Toplevel ws/rank/floating/fullscreen.
+  `protocol_smoke.py` passes a zero-gap config to older scenarios and has a
+  `run_config` scenario. 80 native tests, 0 lint.
+- Still blocked: DRM/KMS+GBM/EGL hardware path (no DRM node here), real
+  `/dev/input` + libinput/libseat device acquisition, XWayland, applying xkb
+  layout/options and repeat settings from the config, multi-output, window
+  rules, wider protocol surface, and deleting wlroots/`bridge.c`.
   Details: `docs/native-migration.md`.
 
 ## Next candidates
@@ -178,9 +187,11 @@ argued from wlroots 0.15 source rather than exercised).
   compositor blits straight from the mapped shm pool via `render.blit_raw`
   (row line buffer + bulk copy). Benchmark: 295 frames/s (was 127), client
   peak RSS 7.7 MiB (was 11.4).
-- Phase 9 still blocked on native parity: XWayland, exec-once + full bind
-  action table, xkb layout/options, multi-output, window rules, wider protocol
-  surface. Gap list lives in `docs/native-migration.md` Blockers.
+- Phase 9 config support landed in commit 1d38bef + 2df8425 (native parser,
+  exec-once/spawn, all bind actions, child reaping). Still blocked on native
+  parity: XWayland, applied xkb layout/options/repeat, multi-output, window
+  rules, wider protocol surface. Gap list lives in
+  `docs/native-migration.md` Blockers.
 - Sandbox resets wipe the toolchain: reinstall Blood via the install.sh URL and
   `sudo -n apt-get update && sudo -n apt-get install -y clang-16`, then
   `ln -sf /usr/bin/clang-16 ~/bin/clang`.

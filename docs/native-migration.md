@@ -13,13 +13,13 @@ has not been compiled and tested.
 | --- | --- |
 | 1. Dependency inventory | done (this document) |
 | 2. Native architecture | done (this document) |
-| 3. Wire codec + object table | done, 68 tests in `native/` |
+| 3. Wire codec + object table | done, 80 tests in `native/` |
 | 4. Transport + event loop | done: unix socket, `recvmsg`/`sendmsg` with `SCM_RIGHTS`, framing, object model, request dispatch, poll-driven multi-client loop. |
 | 5. Core protocols | done: `wl_display`, `wl_registry`, `wl_compositor`, `wl_surface` (create/destroy/attach/damage/frame/commit), `wl_shm` (format events, pool mmap/resize/destroy, buffer create/destroy/release), `wl_callback.done`, `wl_output` info, `wl_seat` capabilities/name, `xdg_wm_base` + `xdg_surface`/`xdg_toplevel`/`xdg_popup`/`xdg_positioner`, `zwlr_layer_shell_v1` + `zwlr_layer_surface_v1` |
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; software KMS backend implemented (`native/drm.blood`): an optional seventh argument names a card node, the server probes resources/connector/encoder via `ioctl` with byte-built kernel structs, picks the preferred or largest mode, allocates/maps a dumb XRGB8888 buffer, sets CRTC and presents every commit with a page flip. The ioctl numbers and record parsing are unit-tested against libdrm's ABI (8 tests) and a missing/failed card falls back to the headless output (verified here). Not verified on hardware (no `/dev/dri`); GBM/EGL GPU rendering and damage tracking are not implemented |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); the seat advertises pointer and keyboard, `get_pointer`/`get_keyboard` create the child objects, and focusing a committed surface sends `wl_pointer.enter` at the pointer position plus `wl_keyboard.enter` and `modifiers`. `get_keyboard` now sends `wl_keyboard.keymap` (format `xkb_v1`, the us pc105 keymap text in a memfd passed by `SCM_RIGHTS`); focus is managed at the server with `wl_pointer.enter`/`leave` and `wl_keyboard.enter`/`leave`/`modifiers` (opcode 4), surface-local pointer coordinates, fallback to the last mapped toplevel, and one tiling strip shared by all clients in acceptance order. Device loop done: an optional sixth argument names an event device node (or a FIFO carrying `struct input_event` records); the server opens it, watches it in the poll loop, reassembles partial 24-byte records and routes each event to the focused client: `wl_pointer.motion` at surface-local 24.8 fixed coordinates, `wl_pointer.button`, `wl_pointer.axis` for wheel steps, each followed by `wl_pointer.frame`, plus `wl_keyboard.key` (evdev code + 8) for press, repeat and release and `wl_keyboard.modifiers` when the depressed/locked mask changes (Caps Lock included). Verified end to end through a FIFO in `protocol_smoke.py`. Automatic `/dev/input/event*` discovery, libinput/libudev/libseat device acquisition, pointer-follows-focus warping and a real hardware run are still missing (no `/dev/input` here) |
 | 8. Desktop components: bar, launcher, notifications, screenshots | bar, launcher, notifications and screenshot regions drawn into the output and pixel-checked (`native/font.blood`, `native/desktop.blood`); interaction lives in `native/session.blood`: Super toggles the launcher, Super+1..9 switches workspace, typing filters, arrows move the selection, Enter activates, and clicks hit-test the pills and rows. The device loop of phase 7 feeds it from a live device node or FIFO, and a replayed evdev script at startup scripts it deterministically for the pixel tests |
-| 9. Remove wlroots, Lua and `bridge.c` | Lua 5.4 removed: bridge Lua pass, `hb_lua_config`/`hb_str_free`, Blood Lua config path, build/install link and `defaults/config.lua` (now plain `defaults/config`); wlroots and `bridge.c` stay until the native server reaches parity with the legacy session (see the gap list under Blockers): XWayland, config `exec-once` spawning and the full `bind = mods, key, action` table (spawn, close, quit, focus/swap next/prev, fullscreen, float, workspace/movetoworkspace, reload), xkb layout/variant/options and repeat settings, multi-output, window rules, and the wider protocol surface real clients expect (data device, decorations, etc.) |
+| 9. Remove wlroots, Lua and `bridge.c` | Lua 5.4 removed: bridge Lua pass, `hb_lua_config`/`hb_str_free`, Blood Lua config path, build/install link and `defaults/config.lua` (now plain `defaults/config`). Native config support landed: `native/config.blood` parses the same config syntax with evdev key codes; the server reads an optional eighth argument or `HYPRBLOOD_CONFIG` (built-in keymap as fallback), applies `gaps`, runs `exec-once` commands through `native/spawn.blood` (fork/execve via `/bin/sh`, children reaped with `waitpid`), and dispatches `bind = mods, key, action` for spawn, close, quit, focus/swap next/prev, fullscreen, float, workspace/movetoworkspace and reload. Toplevels track workspace, rank, floating and fullscreen state. wlroots and `bridge.c` stay until the native server reaches parity with the legacy session (see the gap list under Blockers): XWayland, applying xkb layout/variant/options and repeat settings, multi-output, window rules, and the wider protocol surface real clients expect (data device, decorations, etc.) |
 | 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); tuning done on the software path: release `--opt 3` build plus blitting straight from the mapped shm pool (no per-frame heap copy; each visible row converted into a reused line buffer and bulk-copied) took full-frame commits from 127/s (7.9 ms) to 295/s (3.4 ms) and one client's peak VmRSS from 11.4 to 7.7 MiB. Hardware paths (KMS page-flip latency, GPU) remain unmeasured |
 
 The current `main` branch still builds the wlroots compositor; the native core
@@ -256,7 +256,31 @@ lint findings, and confirming `ldd hyprblood` has no `liblua` entry. wlroots,
 `libwayland-server` and `bridge.c` are still linked; the rest of phase 9 stays
 gated on phases 6-7.
 
-Tests: 68 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
+Native config support (phase 9, second part): `native/config.blood` mirrors the
+legacy `config.blood` semantics -- `gaps`, `kb_repeat`, `kb_layout`, `exec-once`
+and `bind = MODIFIERS, KEY, ACTION` -- but matches keys by evdev code instead of
+keysym. Parsing starts from empty binds and execs with default gaps (10), repeat
+(25/600), unknown or malformed lines are counted and skipped, duplicate binds
+replace in place and `exec-once` keeps up to eight entries. The server takes the
+config path as an optional eighth argument or from `HYPRBLOOD_CONFIG`, falling
+back to the built-in keymap; an unreadable path also falls back. `exec-once`
+runs once at startup, and bindings drive spawn, close, quit, focus/swap
+next/prev, fullscreen, float, workspace 1..9, movetoworkspace and reload. A
+binding on a non-modifier key press keeps held modifiers current, swallows the
+matching release and runs the action; reload re-reads the same path and
+re-tiles. `native/spawn.blood` builds `/bin/sh -c <cmd>` and the inherited
+environment in one anonymous scratch mapping, forks, execs in the child only,
+and the event loop reaps exited children with `waitpid(WNOHANG)` through a small
+scratch status mapping. Toplevels gained workspace, rank, floating and
+fullscreen flags: tiled windows on the active workspace share one rank-ordered
+strip inset by the configured gaps, floating windows keep a centred 60% box,
+fullscreen windows cover the output, and windows on other workspaces are hidden
+while their buffers are still released. The protocol smoke suite passes a
+zero-gap config to the earlier scenarios to keep exact geometry, and a new
+config scenario checks `exec-once` markers, gap geometry, a spawn binding, a
+close binding receiving `xdg_toplevel.close`, and quit stopping the server.
+
+Tests: 80 Blood unit tests (including a live `SCM_RIGHTS` descriptor round-trip
 over a socket pair, the software renderer's blit/clip/PPM rules, the exclusive
 zone/tiling/column and layer placement geometry, evdev record decoding, key/modifier state, button
 mapping and pointer motion, font glyph rows and text fitting, and the bar,
@@ -286,6 +310,11 @@ release, `KEY_A` press/repeat/release, Shift press/release, Caps Lock and a
 wheel step. It requires the focused client to receive the matching
 `wl_pointer.motion`/`button`/`axis`/`frame` and `wl_keyboard.key`/`modifiers`
 events, with xkb keycodes, depressed/locked masks and fixed-point axis values.
+A config client starts the server with a config file: it checks `exec-once`
+marker files at startup, the gapped configure size (gaps = 20 on 1280x720 gives
+1240x680), a `spawn` binding creating its marker, a `close` binding delivering
+`xdg_toplevel.close` (opcode 1) to the focused window, and a `quit` binding
+ending the process.
 
 ## Native benchmark (phase 10)
 
@@ -332,16 +361,12 @@ frame and cannot be measured here.
   before `bridge.c` and wlroots can be deleted:
   - XWayland: the legacy compositor starts it and manages X11 windows; the
     native server has no XWayland integration at all.
-  - Config actions: `defaults/config` lists `exec-once` commands and a
-    `bind = mods, key, action` table (spawn, close, quit, focus next/prev,
-    swap next/prev, fullscreen, float, workspace/movetoworkspace, reload).
-    The native server parses no config file and only implements its built-in
-    session shortcuts (Super, Super+1..9, launcher typing, arrows, Enter,
-    Escape, pointer clicks).
-  - Input: xkb layout/variant/options and key repeat settings from the config,
-    pointer focus-follows-motion and cursor-image protocol are not implemented.
-  - Outputs and windows: only one output exists; window rules, fullscreen,
-    maximising and floating windows are not in the native shell.
+  - Input: xkb layout/variant/options and key repeat settings are parsed from
+    the config but not yet applied to the keymap or repeat timer; pointer
+    focus-follows-motion and the cursor-image protocol are not implemented.
+  - Outputs and windows: only one output exists; workspaces, floating and
+    fullscreen windows are in the native shell, but window rules, maximising
+    on demand and interactive move/resize are not.
   - Protocols real clients expect beyond the ones listed in phase 5 (for
     example wl_data_device, xdg-decoration, text-input, presentation) are not
     served yet, so common apps would not run correctly on it.
@@ -359,8 +384,9 @@ frame and cannot be measured here.
   from a recorded input script replayed at startup or from the watched device
   node, notifications come from toplevel mapping rather than a notification
   bus, and the screenshot region is a command-line argument rather than an
-  interactive selection. Pointer-follows-focus warping and keybinding-driven
-  compositor actions beyond the desktop shortcuts are not implemented yet.
+  interactive selection. Config bindings now drive the window actions (spawn,
+  close, quit, focus/swap, fullscreen, float, workspace, reload); pointer-
+  follows-focus warping is not implemented yet.
 - **XWayland** stays an external integration. It is an X server, not part of the
   compositor.
 - **`libxkbcommon`** stays, for the reason given above.
@@ -370,7 +396,7 @@ frame and cannot be measured here.
 ```sh
 export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"   # clang 16 wrapper + blood
 cd native
-sh test/run.sh          # check, 68 unit tests, lint, build, then the socket client
+sh test/run.sh          # check, 80 unit tests, lint, build, then the socket client
 python3 test/benchmark.py   # headless memory, idle CPU and commit throughput
 ```
 
