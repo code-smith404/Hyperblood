@@ -190,6 +190,14 @@ def make_pool(size):
     return fd
 
 
+def zero_gap_config(runtime):
+    """Write a config with no gaps and no binds so geometry stays exact."""
+    path = os.path.join(runtime, "zero.conf")
+    with open(path, "w") as fh:
+        fh.write("gaps = 0\n")
+    return path
+
+
 def run_primary(path, failures):
     sock = connect(path)
     try:
@@ -835,7 +843,7 @@ def run_input(binary, failures):
     with open(script, "wb") as fh:
         fh.write(b"".join(records))
 
-    server = subprocess.Popen([binary, path, snapshot, "bar", "0,0,0,0", script],
+    server = subprocess.Popen([binary, path, snapshot, "bar", "0,0,0,0", script, "", "", zero_gap_config(runtime)],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         if not wait_for_socket(path):
@@ -965,7 +973,7 @@ def run_device(binary, failures):
     # Hold the write end open from the start so the FIFO never reports hangup
     # before the test begins writing records.
     writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-    server = subprocess.Popen([binary, path, "", "", "0,0,0,0", "", fifo],
+    server = subprocess.Popen([binary, path, "", "", "0,0,0,0", "", fifo, "", zero_gap_config(runtime)],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         if not wait_for_socket(path):
@@ -1149,7 +1157,7 @@ def run_desktop(binary, failures):
     runtime = tempfile.mkdtemp(prefix="hyperblood-desktop-")
     path = os.path.join(runtime, "wayland-8")
     snapshot = os.path.join(runtime, "desktop.ppm")
-    server = subprocess.Popen([binary, path, snapshot, "all"], stdout=subprocess.PIPE,
+    server = subprocess.Popen([binary, path, snapshot, "all", "0,0,0,0", "", "", "", zero_gap_config(runtime)], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True)
     try:
         if not wait_for_socket(path):
@@ -1281,7 +1289,7 @@ def run_screenshot(binary, failures):
     runtime = tempfile.mkdtemp(prefix="hyperblood-shot-")
     path = os.path.join(runtime, "wayland-7")
     snapshot = os.path.join(runtime, "region.ppm")
-    server = subprocess.Popen([binary, path, snapshot, "bar", "100,40,320,180"],
+    server = subprocess.Popen([binary, path, snapshot, "bar", "100,40,320,180", "", "", "", zero_gap_config(runtime)],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         if not wait_for_socket(path):
@@ -1315,7 +1323,7 @@ def run_screenshot(binary, failures):
         # and keeps the bar pixels it does include.
         snapshot2 = os.path.join(runtime, "edge.ppm")
         path2 = os.path.join(runtime, "wayland-6")
-        server2 = subprocess.Popen([binary, path2, snapshot2, "bar", "1200,-10,160,60"],
+        server2 = subprocess.Popen([binary, path2, snapshot2, "bar", "1200,-10,160,60", "", "", "", zero_gap_config(runtime)],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             if not wait_for_socket(path2):
@@ -1360,6 +1368,139 @@ def run_screenshot(binary, failures):
             server.communicate()
 
 
+def run_config(binary, failures):
+    """Config file: gaps, exec-once, spawn/close binds, and quit."""
+    runtime = tempfile.mkdtemp(prefix="hyperblood-config-")
+    path = os.path.join(runtime, "wayland-5")
+    snapshot = os.path.join(runtime, "config.ppm")
+    fifo = os.path.join(runtime, "input.fifo")
+    os.mkfifo(fifo)
+    cfg = os.path.join(runtime, "hyperblood.conf")
+    exec1 = os.path.join(runtime, "exec1")
+    exec2 = os.path.join(runtime, "exec2")
+    spawn1 = os.path.join(runtime, "spawn1")
+    with open(cfg, "w") as fh:
+        fh.write(
+            "gaps = 20\n"
+            f"exec-once = touch {exec1}\n"
+            f"exec-once = touch {exec2}\n"
+            f"bind = SUPER, A, spawn touch {spawn1}\n"
+            "bind = SUPER, Q, close\n"
+            "bind = SUPER SHIFT, Q, quit\n"
+        )
+    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    server = subprocess.Popen([binary, path, snapshot, "", "0,0,0,0", "", fifo, "", cfg],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        if not wait_for_socket(path):
+            failures.append("config: server never created its socket")
+            return
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not (os.path.exists(exec1) and os.path.exists(exec2)):
+            time.sleep(0.02)
+        if not os.path.exists(exec1) or not os.path.exists(exec2):
+            failures.append("config: exec-once commands did not run")
+
+        sock = connect(path)
+        try:
+            bind_registry(sock, failures, "client C")
+            bind(sock, 1, "wl_compositor", 4, 3)
+            bind(sock, 5, "xdg_wm_base", 6, 22)
+            bind_shm(sock, 2, 26, failures, "client C")
+            fd = make_pool(1024)
+            try:
+                os.pwrite(fd, bytes([0, 0, 255, 0xFF]) * 256, 0)
+                pool = struct.pack("<I", 27) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+                send_with_fd(sock, pack_msg(26, 0, pool), fd)
+            finally:
+                os.close(fd)
+            sock.sendall(pack_msg(27, 0, struct.pack("<IiiiiI", 28, 0, 16, 16, 64, 0)))
+
+            def barrier(sync_id):
+                sock.sendall(pack_msg(1, 0, struct.pack("<I", sync_id)))
+                events = []
+                sock.settimeout(5.0)
+                while True:
+                    obj, opcode, body = read_msg(sock)
+                    if (obj, opcode) == (sync_id, 0):
+                        break
+                    events.append((obj, opcode, body))
+                    if opcode == 0 and obj == 41:
+                        serial = struct.unpack_from("<I", body, 0)[0]
+                        sock.sendall(pack_msg(41, 4, struct.pack("<I", serial)))
+                return events
+
+            def configures(events):
+                out = []
+                for (o, op, body) in events:
+                    if o == 42 and op == 0:
+                        w, h = struct.unpack_from("<II", body, 0)
+                        out.append((w, h))
+                return out
+
+            sock.sendall(pack_msg(3, 0, struct.pack("<I", 40)))
+            sock.sendall(pack_msg(22, 2, struct.pack("<II", 41, 40)))
+            sock.sendall(pack_msg(41, 1, struct.pack("<I", 42)))
+            time.sleep(0.1)
+            evs = barrier(100)
+            if configures(evs) != [(1240, 680)]:
+                failures.append(f"config: gaps configure {configures(evs)} != [(1240, 680)]")
+            sock.sendall(pack_msg(40, 1, struct.pack("<Iii", 28, 0, 0)))
+            sock.sendall(pack_msg(40, 2, struct.pack("<iiii", 0, 0, 16, 16)))
+            sock.sendall(pack_msg(40, 6))
+            barrier(101)
+
+            # Super+A runs the spawn binding.
+            os.write(writer, b"".join([
+                input_event(1, 125, 1), input_event(1, 30, 1),
+                input_event(1, 30, 0), input_event(1, 125, 0)]))
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not os.path.exists(spawn1):
+                time.sleep(0.02)
+            if not os.path.exists(spawn1):
+                failures.append("config: SUPER+A spawn binding did not run")
+            barrier(102)
+
+            # Super+Q sends xdg_toplevel.close (opcode 1) to the focused window.
+            os.write(writer, b"".join([
+                input_event(1, 125, 1), input_event(1, 16, 1),
+                input_event(1, 16, 0), input_event(1, 125, 0)]))
+            time.sleep(0.15)
+            closed = False
+            sock.settimeout(1.5)
+            try:
+                for _ in range(8):
+                    obj, opcode, _ = read_msg(sock)
+                    if (obj, opcode) == (42, 1):
+                        closed = True
+                        break
+            except (TimeoutError, socket.timeout):
+                pass
+            sock.settimeout(5.0)
+            if not closed:
+                failures.append("config: SUPER+Q did not send close to the focused toplevel")
+
+            # Super+Shift+Q stops the server.
+            os.write(writer, b"".join([
+                input_event(1, 125, 1), input_event(1, 42, 1), input_event(1, 16, 1),
+                input_event(1, 16, 0), input_event(1, 42, 0), input_event(1, 125, 0)]))
+            try:
+                server.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                failures.append("config: SUPER+SHIFT+Q did not stop the server")
+        finally:
+            sock.close()
+    finally:
+        os.close(writer)
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.communicate()
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "display")
@@ -1367,7 +1508,7 @@ def main():
     path = os.path.join(runtime, "wayland-9")
     snapshot = os.path.join(runtime, "frame.ppm")
 
-    server = subprocess.Popen([binary, path, snapshot], stdout=subprocess.PIPE,
+    server = subprocess.Popen([binary, path, snapshot, "", "0,0,0,0", "", "", "", zero_gap_config(runtime)], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True)
     failures = []
     try:
@@ -1383,6 +1524,7 @@ def main():
         run_desktop(binary, failures)
         run_input(binary, failures)
         run_device(binary, failures)
+        run_config(binary, failures)
         time.sleep(0.05)
         run_screenshot(binary, failures)
     finally:
@@ -1406,7 +1548,7 @@ def main():
           " exclusive zones + toplevel re-tiling, keymap fd, focus enter/leave,"
           " cross-client tiling,"
           " desktop bar/launcher/notifications, screenshot region,"
-          " scripted input replay, live evdev device routing")
+          " scripted input replay, live evdev device routing, config bindings/exec-once")
     return 0
 
 

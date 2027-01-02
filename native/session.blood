@@ -197,6 +197,30 @@ fn press(mut s: State, code: u16, mods: u32) -> Action {
     .None
 }
 
+/// Update held keys, the modifier mask and Caps Lock without running the
+/// built-in desktop shortcuts. A config binding claims the key press, but the
+/// seat still has to know which modifiers are down.
+pub fn track(mut s: State, e: input.Event) {
+    let kind = input.kind(e)
+    if kind != input.EV_KEY { return }
+    let code = input.code(e)
+    if input.pointer_button(code) is .Some(_) { return }
+    let what = input.key_action(e)
+    if what is .Press { input.key_down(mut s.keys, code) }
+    if what is .Release {
+        let _ = input.key_up(mut s.keys, code)
+    }
+    s.mods = input.depressed(s.keys)
+    if code == KEY_CAPSLOCK && what is .Press { s.caps = !s.caps }
+}
+
+/// Switch to workspace `ws` (0-based). False when it is already active.
+pub fn set_workspace(mut s: State, ws: u64) -> bool {
+    if ws == s.active { return false }
+    s.active = ws
+    true
+}
+
 /// A left click at the pointer position: workspace pills in the bar, then
 /// launcher rows while the launcher is open.
 pub fn click(mut s: State) -> Action {

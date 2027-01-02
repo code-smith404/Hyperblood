@@ -1,0 +1,717 @@
+// Native configuration: parsing and lookup for `~/.config/hyprblood/config`.
+//
+// The same line-based format the legacy compositor reads: `key = value`,
+// `#` whole-line comments, unknown or malformed lines counted in `errors` and
+// skipped so one typo never drops the rest of the file. Key names map to evdev
+// key codes (the codes the device loop decodes), not XKB keysyms, so a binding
+// can be matched straight against a wl_keyboard key press. Everything here is
+// pure: no FFI, no file access.
+
+namespace config
+
+pub const MAX_EXEC: u64 = 8
+pub const CMD_MAX: u64 = 96
+pub const KB_MAX: u64 = 32
+pub const KBOPT_MAX: u64 = 96
+pub const GAP_MIN: i32 = 0
+pub const GAP_MAX: i32 = 64
+
+// Action codes. `ACT_WS` and `ACT_MOVE_WS` carry the workspace number (1..9)
+// in the binding's `arg` field.
+pub const ACT_NONE: u32 = 0
+pub const ACT_SPAWN: u32 = 1
+pub const ACT_CLOSE: u32 = 2
+pub const ACT_QUIT: u32 = 3
+pub const ACT_FOCUS_NEXT: u32 = 4
+pub const ACT_FOCUS_PREV: u32 = 5
+pub const ACT_SWAP_NEXT: u32 = 6
+pub const ACT_SWAP_PREV: u32 = 7
+pub const ACT_FULLSCREEN: u32 = 8
+pub const ACT_FLOAT: u32 = 9
+pub const ACT_RELOAD: u32 = 10
+pub const ACT_WS: u32 = 16
+pub const ACT_MOVE_WS: u32 = 32
+
+/// One key binding: exact modifier mask + evdev key code -> action (+ argument
+/// or shell command for `ACT_SPAWN`).
+pub struct Binding {
+    mods: u32,
+    code: u16,
+    act: u32,
+    arg: u32,
+    cmd: [u8; 96],
+    cmd_len: u32,
+}
+
+/// One `exec-once` command, run when the session starts.
+pub struct Exec {
+    cmd: [u8; 96],
+    cmd_len: u32,
+}
+
+/// The parsed configuration. `binds` and `execs` are owned; the keyboard
+/// fields are kept verbatim for the xkb keymap.
+pub struct Config {
+    gaps: i32,
+    repeat_rate: i32,
+    repeat_delay: i32,
+    binds: Vec<Binding>,
+    execs: Vec<Exec>,
+    kb_layout: [u8; 32],
+    kb_layout_len: u32,
+    kb_variant: [u8; 32],
+    kb_variant_len: u32,
+    kb_options: [u8; 96],
+    kb_options_len: u32,
+    errors: u64,
+}
+
+/// An empty configuration with the stock layout settings: 10 px gaps, no
+/// bindings, no `exec-once`.
+pub fn empty() -> Config {
+    Config {
+        gaps: 10,
+        repeat_rate: 25,
+        repeat_delay: 600,
+        binds: Vec.new(),
+        execs: Vec.new(),
+        kb_layout: [0; 32],
+        kb_layout_len: 0,
+        kb_variant: [0; 32],
+        kb_variant_len: 0,
+        kb_options: [0; 96],
+        kb_options_len: 0,
+        errors: 0,
+    }
+}
+
+/// The built-in keymap used when no config file is loaded: the same table as
+/// the legacy `default_config`, without any `exec-once` commands.
+pub fn defaults() -> Config {
+    let c = empty()
+    let _ = add_spawn(mut c, MOD_LOGO, KEY_RETURN, "foot")
+    let _ = add_spawn(mut c, MOD_LOGO, KEY_D, "sh \"$$HYPRBLOOD_DEFAULTS/wofi.sh\"")
+    let _ = add_bind(mut c, MOD_LOGO, KEY_Q, ACT_CLOSE, 0)
+    let _ = add_bind(mut c, MOD_LOGO, KEY_C, ACT_CLOSE, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, KEY_Q, ACT_QUIT, 0)
+    let _ = add_bind(mut c, MOD_LOGO, KEY_ESCAPE, ACT_QUIT, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, KEY_ESCAPE, ACT_QUIT, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, KEY_R, ACT_RELOAD, 0)
+    let _ = add_bind(mut c, MOD_LOGO, KEY_J, ACT_FOCUS_NEXT, 0)
+    let _ = add_bind(mut c, MOD_LOGO, KEY_K, ACT_FOCUS_PREV, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, KEY_J, ACT_SWAP_NEXT, 0)
+    let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, KEY_K, ACT_SWAP_PREV, 0)
+    let _ = add_bind(mut c, MOD_LOGO, KEY_F, ACT_FULLSCREEN, 0)
+    let _ = add_bind(mut c, MOD_LOGO, KEY_V, ACT_FLOAT, 0)
+    let n: u32 = 1
+    loop {
+        if n > 9 { break }
+        let code = (KEY_1.to_u32() + (n - 1)).to_u16()
+        let _ = add_bind(mut c, MOD_LOGO, code, ACT_WS, n)
+        let _ = add_bind(mut c, MOD_LOGO | MOD_SHIFT, code, ACT_MOVE_WS, n)
+        n = n + 1
+    }
+    c
+}
+
+// ── key codes ───────────────────────────────────────────────────────────────
+
+pub const MOD_SHIFT: u32 = 1
+pub const MOD_CTRL: u32 = 4
+pub const MOD_ALT: u32 = 8
+pub const MOD_LOGO: u32 = 64
+
+pub const KEY_ESCAPE: u16 = 1
+pub const KEY_1: u16 = 2
+pub const KEY_9: u16 = 10
+pub const KEY_Q: u16 = 16
+pub const KEY_R: u16 = 19
+pub const KEY_RETURN: u16 = 28
+pub const KEY_D: u16 = 32
+pub const KEY_F: u16 = 33
+pub const KEY_J: u16 = 36
+pub const KEY_K: u16 = 37
+pub const KEY_C: u16 = 46
+pub const KEY_V: u16 = 47
+
+// ── byte helpers over a str ─────────────────────────────────────────────────
+
+fn lower(ch: u8) -> u8 {
+    if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn is_space(ch: u8) -> bool {
+    ch == 32 || ch == 9 || ch == 13
+}
+
+fn is_sep(ch: u8) -> bool {
+    is_space(ch) || ch == 43 || ch == 95 // space, tab, CR, '+', '_'
+}
+
+/// Case-insensitive comparison of `s[from..to]` with `word`.
+fn same(s: str, from: u64, to: u64, word: str) -> bool {
+    if to < from || to - from != word.len() { return false }
+    for k in 0..word.len() {
+        if lower(s.byte(from + k)) != lower(word.byte(k)) { return false }
+    }
+    true
+}
+
+/// Exact comparison of `s[from..to]` with `word`.
+fn same_cs(s: str, from: u64, to: u64, word: str) -> bool {
+    if to < from || to - from != word.len() { return false }
+    for k in 0..word.len() {
+        if s.byte(from + k) != word.byte(k) { return false }
+    }
+    true
+}
+
+fn trim(s: str, from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    loop {
+        if !(a < b && is_space(s.byte(a))) { break }
+        a = a + 1
+    }
+    loop {
+        if !(b > a && is_space(s.byte(b - 1))) { break }
+        b = b - 1
+    }
+    (a, b)
+}
+
+fn find(s: str, from: u64, to: u64, ch: u8) -> Option<u64> {
+    let k = from
+    loop {
+        if k >= to { break }
+        if s.byte(k) == ch { return .Some(k) }
+        k = k + 1
+    }
+    .None
+}
+
+/// Unsigned decimal in `s[from..to]`, or -1 when empty or malformed.
+fn parse_uint(s: str, from: u64, to: u64) -> i64 {
+    if from >= to || to > s.len() { return -1 }
+    let v: i64 = 0
+    for k in from..to {
+        let ch = s.byte(k)
+        if ch < 48 || ch > 57 { return -1 }
+        v = v * 10 + (ch - 48).to_i64()
+        if v > 1000000 { return -1 }
+    }
+    v
+}
+
+/// Copy `s[from..to]` into a fixed command buffer, clamping to `CMD_MAX`.
+fn copy_fixed(s: str, from: u64, to: u64) -> [u8; 96] {
+    let out: [u8; 96] = [0; 96]
+    let n = if to > from { to - from } else { 0 }
+    for k in 0..n {
+        if k >= CMD_MAX { break }
+        out[k] = s.byte(from + k)
+    }
+    out
+}
+
+fn copy_str32(s: str, from: u64, to: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let n = if to > from { to - from } else { 0 }
+    for k in 0..n {
+        if k >= KB_MAX { break }
+        out[k] = s.byte(from + k)
+    }
+    out
+}
+
+// ── tokens ──────────────────────────────────────────────────────────────────
+
+fn letter_code(i: u64) -> u16 {
+    let codes: [u16; 26] = [
+        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+        49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,
+    ]
+    codes[i]
+}
+
+fn function_code(n: i64) -> u16 {
+    let codes: [u16; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88]
+    if n < 1 || n > 12 { return 0 }
+    codes[(n - 1).to_u64()]
+}
+
+/// Evdev key code for a key name: a single character (`q`, `1`, `/`), a named
+/// key (`Return`, `Escape`, `Tab`, `Space`, `Backspace`, `Delete`, `Home`,
+/// `End`, `Prior`/`PageUp`, `Next`/`PageDown`, `Left`, `Up`, `Right`, `Down`,
+/// `Insert`, `Print`, `Menu`, `CapsLock`, `F1`..`F12`), or `None`.
+pub fn key_code(name: str) -> Option<u16> {
+    let n = name.len()
+    if n == 0 { return .None }
+    if n == 1 {
+        let ch = lower(name.byte(0))
+        if ch >= 97 && ch <= 122 { return .Some(letter_code((ch - 97).to_u64())) }
+        if ch >= 49 && ch <= 57 { return .Some((ch - 47).to_u16()) } // 1..9 -> 2..10
+        if ch == 48 { return .Some(11) } // 0
+        if ch == 45 { return .Some(12) } // -
+        if ch == 61 { return .Some(13) } // =
+        if ch == 91 { return .Some(26) } // [
+        if ch == 93 { return .Some(27) } // ]
+        if ch == 59 { return .Some(39) } // ;
+        if ch == 39 { return .Some(40) } // '
+        if ch == 96 { return .Some(41) } // `
+        if ch == 92 { return .Some(43) } // backslash
+        if ch == 44 { return .Some(51) } // ,
+        if ch == 46 { return .Some(52) } // .
+        if ch == 47 { return .Some(53) } // /
+        return .None
+    }
+    if same(name, 0, n, "return") || same(name, 0, n, "enter") { return .Some(28) }
+    if same(name, 0, n, "escape") || same(name, 0, n, "esc") { return .Some(1) }
+    if same(name, 0, n, "tab") { return .Some(15) }
+    if same(name, 0, n, "space") { return .Some(57) }
+    if same(name, 0, n, "backspace") { return .Some(14) }
+    if same(name, 0, n, "delete") || same(name, 0, n, "del") { return .Some(111) }
+    if same(name, 0, n, "home") { return .Some(102) }
+    if same(name, 0, n, "end") { return .Some(107) }
+    if same(name, 0, n, "prior") || same(name, 0, n, "pageup") { return .Some(104) }
+    if same(name, 0, n, "next") || same(name, 0, n, "pagedown") { return .Some(109) }
+    if same(name, 0, n, "left") { return .Some(105) }
+    if same(name, 0, n, "up") { return .Some(103) }
+    if same(name, 0, n, "right") { return .Some(106) }
+    if same(name, 0, n, "down") { return .Some(108) }
+    if same(name, 0, n, "insert") || same(name, 0, n, "ins") { return .Some(110) }
+    if same(name, 0, n, "print") { return .Some(99) }
+    if same(name, 0, n, "menu") { return .Some(127) }
+    if same(name, 0, n, "capslock") || same(name, 0, n, "caps") { return .Some(58) }
+    if lower(name.byte(0)) == 102 && n <= 3 {
+        let num = parse_uint(name, 1, n)
+        if num >= 1 && num <= 12 { return .Some(function_code(num)) }
+    }
+    .None
+}
+
+fn parse_mod(s: str, from: u64, to: u64) -> u32 {
+    if same(s, from, to, "super") || same(s, from, to, "logo") || same(s, from, to, "win") {
+        MOD_LOGO
+    } else if same(s, from, to, "shift") {
+        MOD_SHIFT
+    } else if same(s, from, to, "ctrl") || same(s, from, to, "control") {
+        MOD_CTRL
+    } else if same(s, from, to, "alt") {
+        MOD_ALT
+    } else {
+        0
+    }
+}
+
+/// Modifier list such as `SUPER SHIFT`, `SUPER+SHIFT` or `SUPER_SHIFT`.
+fn parse_mods(s: str, from: u64, to: u64, mut mods: u32) -> bool {
+    let k = from
+    let any = false
+    let ok = true
+    loop {
+        if !(k < to && ok) { break }
+        let start = k
+        loop {
+            if !(k < to && !is_sep(s.byte(k))) { break }
+            k = k + 1
+        }
+        if k > start {
+            let m = parse_mod(s, start, k)
+            if m == 0 {
+                ok = false
+            } else {
+                mods = mods | m
+                any = true
+            }
+        }
+        loop {
+            if !(k < to && is_sep(s.byte(k))) { break }
+            k = k + 1
+        }
+    }
+    ok && any
+}
+
+// ── lookup ──────────────────────────────────────────────────────────────────
+
+pub fn mods_mask(mods: u32) -> u32 {
+    mods & (MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_LOGO)
+}
+
+/// Index into `c.binds` whose modifier mask and key code match, or `None`.
+/// Caps Lock and other lock bits are ignored; modifiers must match exactly.
+pub fn find_binding(c: Config, mods: u32, code: u16) -> Option<u64> {
+    let m = mods_mask(mods)
+    for i in 0..c.binds.len() {
+        let b = c.binds[i]
+        if b.mods == m && b.code == code { return .Some(i) }
+    }
+    .None
+}
+
+/// The binding that claims this key press, if any.
+pub fn action(c: Config, mods: u32, code: u16) -> Option<u64> {
+    find_binding(c, mods, code)
+}
+
+pub fn act_of(c: Config, idx: u64) -> u32 { c.binds[idx].act }
+pub fn arg_of(c: Config, idx: u64) -> u32 { c.binds[idx].arg }
+
+/// The shell command of a binding as an owned string ("" when not a spawn).
+pub fn cmd_text(c: Config, idx: u64) -> str {
+    let b = c.binds[idx]
+    let v: Vec<u8> = []
+    for i in 0..b.cmd_len.to_u64() {
+        v.push_byte(b.cmd[i])
+    }
+    v.into_str_lossy()
+}
+
+pub fn exec_count(c: Config) -> u64 { c.execs.len() }
+
+pub fn exec_text(c: Config, i: u64) -> str {
+    let e = c.execs[i]
+    let v: Vec<u8> = []
+    for k in 0..e.cmd_len.to_u64() {
+        v.push_byte(e.cmd[k])
+    }
+    v.into_str_lossy()
+}
+
+pub fn gaps(c: Config) -> i32 { c.gaps }
+
+// ── building ────────────────────────────────────────────────────────────────
+
+/// Store `b`: a binding for the same modifiers + key replaces the existing
+/// one in place, otherwise it is appended. False when the table is full.
+fn put_binding(mut c: Config, move b: Binding) -> bool {
+    let at: i64 = -1
+    for i in 0..c.binds.len() {
+        if at < 0 && c.binds[i].mods == b.mods && c.binds[i].code == b.code {
+            at = i.to_i64()
+        }
+    }
+    if at >= 0 {
+        c.binds.set(at.to_u64(), b) ?? ()
+        true
+    } else if c.binds.len() < 64 {
+        c.binds.push(b)
+        true
+    } else {
+        false
+    }
+}
+
+fn add_bind(mut c: Config, mods: u32, code: u16, act: u32, arg: u32) -> bool {
+    put_binding(mut c, Binding {
+        mods: mods,
+        code: code,
+        act: act,
+        arg: arg,
+        cmd: [0; 96],
+        cmd_len: 0,
+    })
+}
+
+fn add_spawn(mut c: Config, mods: u32, code: u16, cmd: str) -> bool {
+    put_binding(mut c, Binding {
+        mods: mods,
+        code: code,
+        act: ACT_SPAWN,
+        arg: 0,
+        cmd: copy_fixed(cmd, 0, cmd.len()),
+        cmd_len: cmd.len().to_u32(),
+    })
+}
+
+// ── config file parser ──────────────────────────────────────────────────────
+
+fn parse_repeat(mut c: Config, s: str, from: u64, to: u64) -> bool {
+    let cut = match find(s, from, to, 32) {
+        .Some(v) => v,
+        .None => match find(s, from, to, 9) {
+            .Some(v) => v,
+            .None => return false,
+        },
+    }
+    let rate = parse_uint(s, from, cut)
+    let (da, db) = trim(s, cut + 1, to)
+    let delay = parse_uint(s, da, db)
+    if rate < 1 || rate > 200 || delay < 50 || delay > 5000 { return false }
+    c.repeat_rate = rate.to_i32()
+    c.repeat_delay = delay.to_i32()
+    true
+}
+
+fn parse_bind(mut c: Config, s: str, from: u64, to: u64) -> bool {
+    let .Some(c1) = find(s, from, to, 44) else { return false }
+    let .Some(c2) = find(s, c1 + 1, to, 44) else { return false }
+    let (ma, mb) = trim(s, from, c1)
+    let (ka, kb) = trim(s, c1 + 1, c2)
+    let (aa, ab) = trim(s, c2 + 1, to)
+    let mods: u32 = 0
+    if !parse_mods(s, ma, mb, mut mods) { return false }
+    let .Some(code) = key_code(trimmed(s, ka, kb)) else { return false }
+    let name_end = match find(s, aa, ab, 32) {
+        .Some(v) => v,
+        .None => match find(s, aa, ab, 9) {
+            .Some(v) => v,
+            .None => ab,
+        },
+    }
+    let (ra, rb) = trim(s, name_end, ab)
+    let rest = trimmed(s, ra, rb)
+    if same_cs(s, aa, name_end, "spawn") {
+        rest.len() > 0 && add_spawn(mut c, mods, code, rest)
+    } else if same_cs(s, aa, name_end, "close") && rest.len() == 0 {
+        add_bind(mut c, mods, code, ACT_CLOSE, 0)
+    } else if same_cs(s, aa, name_end, "quit") && rest.len() == 0 {
+        add_bind(mut c, mods, code, ACT_QUIT, 0)
+    } else if same_cs(s, aa, name_end, "fullscreen") && rest.len() == 0 {
+        add_bind(mut c, mods, code, ACT_FULLSCREEN, 0)
+    } else if same_cs(s, aa, name_end, "float") && rest.len() == 0 {
+        add_bind(mut c, mods, code, ACT_FLOAT, 0)
+    } else if same_cs(s, aa, name_end, "reload") && rest.len() == 0 {
+        add_bind(mut c, mods, code, ACT_RELOAD, 0)
+    } else if same_cs(s, aa, name_end, "focus") && rest == "next" {
+        add_bind(mut c, mods, code, ACT_FOCUS_NEXT, 0)
+    } else if same_cs(s, aa, name_end, "focus") && rest == "prev" {
+        add_bind(mut c, mods, code, ACT_FOCUS_PREV, 0)
+    } else if same_cs(s, aa, name_end, "swap") && rest == "next" {
+        add_bind(mut c, mods, code, ACT_SWAP_NEXT, 0)
+    } else if same_cs(s, aa, name_end, "swap") && rest == "prev" {
+        add_bind(mut c, mods, code, ACT_SWAP_PREV, 0)
+    } else if same_cs(s, aa, name_end, "workspace") {
+        let n = parse_uint(s, ra, rb)
+        n >= 1 && n <= 9 && add_bind(mut c, mods, code, ACT_WS, n.to_u32())
+    } else if same_cs(s, aa, name_end, "movetoworkspace") {
+        let n = parse_uint(s, ra, rb)
+        n >= 1 && n <= 9 && add_bind(mut c, mods, code, ACT_MOVE_WS, n.to_u32())
+    } else {
+        false
+    }
+}
+
+/// `s[from..to]` as an owned string; the parser works on these small slices.
+fn trimmed(s: str, from: u64, to: u64) -> str {
+    let v: Vec<u8> = []
+    for k in from..to {
+        v.push_byte(s.byte(k))
+    }
+    v.into_str_lossy()
+}
+
+fn parse_line(mut c: Config, s: str, from: u64, to: u64) {
+    let (a, b) = trim(s, from, to)
+    if a >= b { return }
+    if s.byte(a) == 35 { return } // '#'
+    let .Some(eq) = find(s, a, b, 61) else {
+        c.errors = c.errors + 1
+        return
+    }
+    let (ka, kb) = trim(s, a, eq)
+    let (va, vb) = trim(s, eq + 1, b)
+    let ok = if same(s, ka, kb, "gaps") {
+        let v = parse_uint(s, va, vb)
+        if v >= GAP_MIN.to_i64() && v <= GAP_MAX.to_i64() {
+            c.gaps = v.to_i32()
+            true
+        } else {
+            false
+        }
+    } else if same(s, ka, kb, "kb_layout") {
+        if vb - va > KB_MAX { false } else {
+            c.kb_layout = copy_str32(s, va, vb)
+            c.kb_layout_len = (vb - va).to_u32()
+            true
+        }
+    } else if same(s, ka, kb, "kb_variant") {
+        if vb - va > KB_MAX { false } else {
+            c.kb_variant = copy_str32(s, va, vb)
+            c.kb_variant_len = (vb - va).to_u32()
+            true
+        }
+    } else if same(s, ka, kb, "kb_options") {
+        if vb - va > KBOPT_MAX { false } else {
+            let out: [u8; 96] = [0; 96]
+            for k in 0..(vb - va) { out[k] = s.byte(va + k) }
+            c.kb_options = out
+            c.kb_options_len = (vb - va).to_u32()
+            true
+        }
+    } else if same(s, ka, kb, "kb_repeat") {
+        parse_repeat(mut c, s, va, vb)
+    } else if same(s, ka, kb, "exec-once") {
+        if vb - va == 0 || c.execs.len() >= MAX_EXEC {
+            false
+        } else if vb - va > CMD_MAX {
+            false
+        } else {
+            c.execs.push(Exec {
+                cmd: copy_fixed(s, va, vb),
+                cmd_len: (vb - va).to_u32(),
+            })
+            true
+        }
+    } else if same(s, ka, kb, "bind") {
+        parse_bind(mut c, s, va, vb)
+    } else {
+        false
+    }
+    if !ok { c.errors = c.errors + 1 }
+}
+
+/// Parse a config file. Valid lines are kept even when other lines are bad; a
+/// config file replaces the whole key table (start from an empty config, not
+/// from the built-in defaults).
+pub fn parse(text: str) -> Config {
+    let c = empty()
+    let len = text.len()
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let start = i
+        loop {
+            if i >= len || text.byte(i) == 10 { break }
+            i = i + 1
+        }
+        parse_line(mut c, text, start, i)
+        if i < len { i = i + 1 }
+    }
+    c
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+test "key names map to evdev codes" {
+    assert key_code("a") == .Some(30)
+    assert key_code("Q") == .Some(16)
+    assert key_code("1") == .Some(2)
+    assert key_code("9") == .Some(10)
+    assert key_code("0") == .Some(11)
+    assert key_code("Return") == .Some(28)
+    assert key_code("enter") == .Some(28)
+    assert key_code("Escape") == .Some(1)
+    assert key_code("esc") == .Some(1)
+    assert key_code("PageUp") == .Some(104)
+    assert key_code("prior") == .Some(104)
+    assert key_code("PageDown") == .Some(109)
+    assert key_code("next") == .Some(109)
+    assert key_code("F1") == .Some(59)
+    assert key_code("f12") == .Some(88)
+    assert key_code("F13") == .None
+    assert key_code("nonsense") == .None
+    assert key_code("") == .None
+}
+
+test "modifier lists accept spaces, plus and underscore" {
+    let m: u32 = 0
+    assert parse_mods("SUPER", 0, 5, mut m)
+    assert m == MOD_LOGO
+    assert parse_mods("SUPER SHIFT", 0, 11, mut m)
+    assert m == (MOD_LOGO | MOD_SHIFT)
+    let m2: u32 = 0
+    assert parse_mods("super+ctrl+alt", 0, 14, mut m2)
+    assert m2 == (MOD_LOGO | MOD_CTRL | MOD_ALT)
+    let m3: u32 = 0
+    assert parse_mods("SUPER_shift", 0, 11, mut m3)
+    assert m3 == (MOD_LOGO | MOD_SHIFT)
+    let m4: u32 = 0
+    assert !parse_mods("META", 0, 4, mut m4)
+    let m5: u32 = 0
+    assert !parse_mods("", 0, 0, mut m5)
+}
+
+test "a config file sets gaps and runs exec-once commands" {
+    let c = parse("# comment\ngaps = 12\nexec-once = swaybg -i wall.png\nexec-once = waybar -q\n")
+    assert gaps(c) == 12
+    assert c.errors == 0
+    assert exec_count(c) == 2
+    assert exec_text(c, 0) == "swaybg -i wall.png"
+    assert exec_text(c, 1) == "waybar -q"
+}
+
+test "binds parse modifiers, keys and every action" {
+    let text = "bind = SUPER, Return, spawn foot\nbind = SUPER SHIFT, Q, quit\nbind = SUPER, Q, close\nbind = SUPER, J, focus next\nbind = SUPER, K, focus prev\nbind = SUPER SHIFT, J, swap next\nbind = SUPER SHIFT, K, swap prev\nbind = SUPER, F, fullscreen\nbind = SUPER, V, float\nbind = SUPER SHIFT, R, reload\nbind = SUPER, 1, workspace 9\nbind = SUPER SHIFT, 2, movetoworkspace 8\n"
+    let c = parse(text)
+    assert c.errors == 0
+    assert c.binds.len() == 12
+    let b0 = action(c, MOD_LOGO, KEY_RETURN) ?? 99
+    assert act_of(c, b0) == ACT_SPAWN
+    assert cmd_text(c, b0) == "foot"
+    let quit = action(c, MOD_LOGO | MOD_SHIFT, KEY_Q) ?? 99
+    assert act_of(c, quit) == ACT_QUIT
+    let close = action(c, MOD_LOGO, KEY_Q) ?? 99
+    assert act_of(c, close) == ACT_CLOSE
+    assert act_of(c, action(c, MOD_LOGO, KEY_J) ?? 99) == ACT_FOCUS_NEXT
+    assert act_of(c, action(c, MOD_LOGO, KEY_K) ?? 99) == ACT_FOCUS_PREV
+    assert act_of(c, action(c, MOD_LOGO | MOD_SHIFT, KEY_J) ?? 99) == ACT_SWAP_NEXT
+    assert act_of(c, action(c, MOD_LOGO | MOD_SHIFT, KEY_K) ?? 99) == ACT_SWAP_PREV
+    assert act_of(c, action(c, MOD_LOGO, KEY_F) ?? 99) == ACT_FULLSCREEN
+    assert act_of(c, action(c, MOD_LOGO, KEY_V) ?? 99) == ACT_FLOAT
+    assert act_of(c, action(c, MOD_LOGO | MOD_SHIFT, KEY_R) ?? 99) == ACT_RELOAD
+    let ws = action(c, MOD_LOGO, KEY_1) ?? 99
+    assert act_of(c, ws) == ACT_WS && arg_of(c, ws) == 9
+    let mv = action(c, MOD_LOGO | MOD_SHIFT, 3) ?? 99
+    assert act_of(c, mv) == ACT_MOVE_WS && arg_of(c, mv) == 8
+}
+
+test "caps lock and extra modifiers do not stop a match, wrong ones do" {
+    let c = parse("bind = SUPER, Q, close\n")
+    assert action(c, MOD_LOGO | 2, KEY_Q) != .None // caps lock bit ignored
+    assert action(c, MOD_LOGO | MOD_SHIFT, KEY_Q) == .None
+    assert action(c, MOD_LOGO, KEY_C) == .None
+}
+
+test "a duplicate bind replaces the first in place" {
+    let c = parse("bind = SUPER, Q, close\nbind = SUPER, C, quit\nbind = SUPER, Q, spawn thunar\n")
+    assert c.binds.len() == 2
+    assert c.errors == 0
+    let q = action(c, MOD_LOGO, KEY_Q) ?? 99
+    assert act_of(c, q) == ACT_SPAWN
+    assert cmd_text(c, q) == "thunar"
+    assert act_of(c, action(c, MOD_LOGO, KEY_C) ?? 99) == ACT_QUIT
+}
+
+test "bad lines are counted and skipped, the rest still parses" {
+    let c = parse("gaps = 99\ngaps = 7\nkb_repeat = 25 600\nkb_layout = de\nnothing here\nbind = SUPER, Q\nbind = SUPER, Q, teleport\nbind = META, Q, close\nbind = SUPER, Nope, close\nbind = SUPER, Q, close extra\nbind = SUPER, Q, close\n")
+    assert gaps(c) == 7
+    assert c.repeat_rate == 25 && c.repeat_delay == 600
+    assert c.kb_layout_len == 2
+    assert c.errors == 7
+    assert c.binds.len() == 1
+    assert act_of(c, action(c, MOD_LOGO, KEY_Q) ?? 99) == ACT_CLOSE
+}
+
+test "out-of-range repeat and gaps stay at their defaults" {
+    let c = parse("gaps = -1\nkb_repeat = 0 10\n")
+    assert gaps(c) == 10
+    assert c.repeat_rate == 25 && c.repeat_delay == 600
+    assert c.errors == 2
+}
+
+test "a config file replaces the default keymap" {
+    let c = parse("gaps = 4\n")
+    assert c.binds.len() == 0
+    assert action(c, MOD_LOGO, KEY_Q) == .None
+}
+
+test "exec-once keeps duplicates and stops at the limit" {
+    let text = "exec-once = a\nexec-once = a\nexec-once = b\nexec-once = c\nexec-once = d\nexec-once = e\nexec-once = f\nexec-once = g\nexec-once = h\n"
+    let c = parse(text)
+    assert exec_count(c) == MAX_EXEC
+    assert c.errors == 1
+    assert exec_text(c, 0) == "a" && exec_text(c, 1) == "a"
+}
+
+test "built-in defaults bind the legacy table without exec-once" {
+    let c = defaults()
+    assert exec_count(c) == 0
+    let r = action(c, MOD_LOGO, KEY_RETURN) ?? 99
+    assert act_of(c, r) == ACT_SPAWN && cmd_text(c, r) == "foot"
+    let ws = action(c, MOD_LOGO, KEY_9) ?? 99
+    assert act_of(c, ws) == ACT_WS && arg_of(c, ws) == 9
+    assert act_of(c, action(c, MOD_LOGO | MOD_SHIFT, KEY_Q) ?? 99) == ACT_QUIT
+    assert gaps(c) == 10
+}

@@ -1,0 +1,162 @@
+// Detached child processes for `exec-once` and `spawn` bindings.
+//
+// The standard library's process service only runs a command to completion and
+// captures its output; a session needs the opposite: hand the command to
+// `/bin/sh -c` and return immediately. This module does what the legacy
+// `hb_spawn` did -- `fork`, then `execve("/bin/sh", ["/bin/sh", "-c", cmd],
+// environ)` in the child -- except that the command, the environment and the
+// pointer arrays are laid out in one anonymous scratch mapping *before* the
+// fork, so the child runs no Blood code and cannot deadlock on the runtime.
+// The parent unmaps the scratch region and remembers the pid so the event loop
+// can reap the child without waiting. Children that have not been reaped yet
+// are kept in the caller's pid list.
+
+namespace spawn
+
+extern service Proc {
+    fn fork() -> i32 = "fork"
+    fn execve(path: std.ffi.Ptr<u8>, argv: std.ffi.Ptr<u8>, envp: std.ffi.Ptr<u8>) -> i32 = "execve"
+    fn _exit(code: i32) -> i32 = "_exit"
+    fn waitpid(pid: i32, status: std.ffi.MutPtr<u8>, options: i32) -> i32 = "waitpid"
+}
+
+const PROT_READ_WRITE: i32 = 3
+const MAP_PRIVATE_ANON: i32 = 0x22
+const WNOHANG: i32 = 1
+
+fn put_byte(p: std.ffi.MutPtr<u8>, off: u64, b: u8) needs { std.Unsafe } {
+    p.write_at(off, b)
+}
+
+fn put_u64(p: std.ffi.MutPtr<u8>, off: u64, v: u64) needs { std.Unsafe } {
+    let k: u64 = 0
+    loop {
+        if k >= 8 { break }
+        p.write_at(off + k, ((v >> (k * 8)) & 0xff).to_u8())
+        k = k + 1
+    }
+}
+
+/// `s` as NUL-terminated bytes at `off`; returns the offset just past the NUL.
+fn put_str(p: std.ffi.MutPtr<u8>, off: u64, s: str) -> u64 needs { std.Unsafe } {
+    for i in 0..s.len() {
+        p.write_at(off + i, s.byte(i))
+    }
+    p.write_at(off + s.len(), 0)
+    off + s.len() + 1
+}
+
+fn env_size(vars: Vec<(str, str)>) -> u64 {
+    let n: u64 = 0
+    for i in 0..vars.len() {
+        let (k, v) = vars[i]
+        n = n + k.len() + v.len() + 2
+    }
+    n
+}
+
+fn has_defaults(vars: Vec<(str, str)>) -> bool {
+    for i in 0..vars.len() {
+        let (k, _) = vars[i]
+        if k == "HYPRBLOOD_DEFAULTS" { return true }
+    }
+    false
+}
+
+/// The directory holding the running binary, or "" if it cannot be found.
+fn exe_dir() -> str needs { std.sys.Process } {
+    let path = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind: _, path: _ } => return "",
+    }
+    let last: i64 = -1
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { last = i.to_i64() }
+    }
+    if last < 0 { return "" }
+    let out: Vec<u8> = []
+    for i in 0..last.to_u64() {
+        out.push_byte(path.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+fn align8(n: u64) -> u64 {
+    (n + 7) & 0xFFFF_FFFF_FFFF_FFF8
+}
+
+/// Start `cmd` with `/bin/sh -c` detached from the compositor and return its
+/// pid, or -1 when the command is empty or cannot be forked. The child
+/// inherits the environment, plus `HYPRBLOOD_DEFAULTS=<exe dir>/defaults`
+/// when that variable is not already set (the shipped default keymap's
+/// launcher uses it). The caller owns reaping the pid via `reap`.
+pub fn shell(cmd: str) -> i32
+    needs { std.sys.Env, std.sys.Process, transport.Memory, std.Unsafe, Proc } {
+    if cmd.len() == 0 { return -1 }
+    for i in 0..cmd.len() {
+        if cmd.byte(i) == 0 { return -1 }
+    }
+    let vars = std.sys.Env.vars()
+    let extra: str = if has_defaults(vars) {
+        ""
+    } else {
+        let dir = exe_dir()
+        if dir.len() == 0 { "" } else { "${dir}/defaults" }
+    }
+    let extra_key = "HYPRBLOOD_DEFAULTS="
+    let extra_len: u64 = if extra.len() > 0 { extra_key.len() + extra.len() + 1 } else { 0 }
+    let size = align8(64 + 8 + cmd.len() + env_size(vars) + extra_len + 8 * (vars.len() + 2) + 64)
+    let base = transport.Memory.mmap(0, size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0)
+    if base == 0 || base > 0x7FFF_FFFF_FFFF_FFFF { return -1 }
+    let p = std.ffi.MutPtr<u8>.from_raw(base)
+    // /bin/sh, -c, the command
+    let sh_off: u64 = 0
+    let off = put_str(p, sh_off, "/bin/sh")
+    let dashc_off = off
+    off = put_str(p, off, "-c")
+    let cmd_off = off
+    off = put_str(p, off, cmd)
+    // environment strings
+    let env_offs = Vec.with_capacity(vars.len() + 1)
+    let eq = "="
+    for i in 0..vars.len() {
+        let (k, v) = vars[i]
+        env_offs.push(off)
+        off = put_str(p, off, k)
+        off = put_str(p, off, eq)
+        off = put_str(p, off, v)
+    }
+    if extra.len() > 0 {
+        env_offs.push(off)
+        off = put_str(p, off, extra_key)
+        off = put_str(p, off, extra)
+    }
+    // argv: sh, -c, cmd, NULL
+    off = align8(off)
+    let argv_off = off
+    put_u64(p, off, base + sh_off)
+    put_u64(p, off + 8, base + dashc_off)
+    put_u64(p, off + 16, base + cmd_off)
+    put_u64(p, off + 24, 0)
+    off = off + 32
+    // envp: each entry, then NULL
+    off = align8(off)
+    let envp_off = off
+    for i in 0..env_offs.len() {
+        put_u64(p, off + i * 8, base + env_offs[i])
+    }
+    put_u64(p, off + env_offs.len() * 8, 0)
+    let pid = Proc.fork()
+    if pid == 0 {
+        // Child: only the exec call, no allocation or cleanup.
+        let _ = Proc.execve(
+            std.ffi.Ptr<u8>.from_raw(base + sh_off),
+            std.ffi.Ptr<u8>.from_raw(base + argv_off),
+            std.ffi.Ptr<u8>.from_raw(base + envp_off),
+        )
+        let _ = Proc._exit(127)
+        0
+    } else {
+        let _ = transport.Memory.munmap(base, size) ?? 0
+        pid
+    }
+}

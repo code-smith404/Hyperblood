@@ -165,8 +165,9 @@ struct XdgSurface {
 }
 
 @derive(Copy)
-/// An xdg_toplevel: its tile rectangle inside the output, fixed when it is
-/// created from the current column count.
+/// An xdg_toplevel: its rectangle inside the output, the workspace it lives
+/// on, its position in the stacking/tiling order and whether it floats or is
+/// fullscreen.
 struct Toplevel {
     id: u32,
     xdg_surface: u32,
@@ -179,6 +180,26 @@ struct Toplevel {
     configured: bool,
     title: [u8; 40],
     title_len: u32,
+    ws: u64,
+    rank: u64,
+    floating: bool,
+    fullscreen: bool,
+}
+
+@derive(Copy)
+/// One entry of a client's visible toplevel list, for focus and stacking.
+struct FocusEntry {
+    raw: i32,
+    surface: u32,
+    rank: u64,
+}
+
+@derive(Copy)
+/// One tiled slot in the shared strip while re-tiling.
+struct Slot {
+    raw: i32,
+    index: u64,
+    rank: u64,
 }
 
 @derive(Copy)
@@ -268,6 +289,12 @@ pub struct Output {
     mods_sent: u32,
     locked_sent: u32,
     kms: drm.Kms,
+    cfg: config.Config,
+    cfg_path: str,
+    quit: bool,
+    children: Vec<i32>,
+    swallowed: Vec<u16>,
+    next_rank: u64,
 }
 
 struct Client {
@@ -298,11 +325,11 @@ struct Device {
     pending: Vec<u8>,
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm] [bar,launcher,notices] [x,y,w,h] [input-script] [input-device] [drm-card]\n")?
+        std.sys.Stdio.write_out("usage: hyperblood-native <socket path> [snapshot.ppm] [bar,launcher,notices] [x,y,w,h] [input-script] [input-device] [drm-card] [config]\n")?
         return 2
     }
     let snapshot = if args.len() >= 2 { args[1] } else { "" }
@@ -321,8 +348,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Pol
     // When it opens and modesets, commits are presented there; otherwise the
     // output stays headless.
     let card = if args.len() >= 7 { args[6].clone() } else { "" }
-    provide { transport.Socket, transport.Memory, drm.Control, std.Unsafe } {
-        serve(args[0], snapshot, desktop_mask, shot, keys, device, card)?
+    // Optional eighth argument: the config file. HYPRBLOOD_CONFIG is used
+    // when the argument is absent; with neither, the built-in keymap runs.
+    let cfg_arg = if args.len() >= 8 { args[7].clone() } else {
+        match std.sys.Env.var("HYPRBLOOD_CONFIG") {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+    }
+    provide { transport.Socket, transport.Memory, drm.Control, spawn.Proc, std.Unsafe } {
+        serve(args[0], snapshot, desktop_mask, shot, keys, device, card, cfg_arg)?
     }
     0
 }
@@ -339,14 +374,14 @@ fn watch(mut poll: std.sys.Poller, raw: i32, token: u64) -> bool needs { std.sys
 /// Listen on `path` and serve every client at once. A readiness queue carries
 /// the listener and each client socket; accepted sockets are non-blocking and
 /// read with MSG_DONTWAIT, so one slow client never stalls the others.
-pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str, device: str, card: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, drm.Control, std.Unsafe }
+pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str, device: str, card: str, config_path: str) needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, transport.Socket, transport.Memory, drm.Control, spawn.Proc, std.Unsafe }
     fails { std.sys.IoError, std.os.Errno } {
     let listener = std.os.unix_listen(path, 16)?
     defer std.os.close_quiet(move listener)
     let poll = std.sys.Poll.open()?
     let buffer = transport.buffer()?
     defer transport.close_buffer(move buffer)
-    let stopped = run(listener, mut poll, mut buffer, snapshot, desktop_mask, shot, keys, device, card)
+    let stopped = run(listener, mut poll, mut buffer, snapshot, desktop_mask, shot, keys, device, card, config_path)
     let _ = std.sys.Poll.close(mut poll) ?? ()
     match stopped {
         .None => (),
@@ -354,8 +389,8 @@ pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, ke
     }
 }
 
-fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str, device: str, card: str) -> Option<std.sys.IoError>
-    needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, transport.Socket, transport.Memory, drm.Control, std.Unsafe } {
+fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str, device: str, card: str, config_path: str) -> Option<std.sys.IoError>
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, transport.Socket, transport.Memory, drm.Control, spawn.Proc, std.Unsafe } {
     let s = Server { clients: Vec.new_linear<Client>(), next_seq: 1 }
     defer close_server(move s)
     // A card that probes and modesets decides the output size; anything else
@@ -387,9 +422,16 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         mods_sent: 0,
         locked_sent: 0,
         kms: kms,
+        cfg: load_config(config_path),
+        cfg_path: config_path.clone(),
+        quit: false,
+        children: Vec.new(),
+        swallowed: Vec.new(),
+        next_rank: 1,
     }
     session.set_output(mut out.sess, out_w, out_h)
     apply_input(mut out, keys)
+    run_exec_once(mut out)
     let listener_raw = listener.borrow().raw_fd()
     if !watch(mut poll, listener_raw, LISTENER_TOKEN) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
@@ -428,7 +470,10 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         }
         match failed {
             .Some(value) => break .Some(value),
-            .None => continue,
+            .None => {
+                if out.quit { break .None }
+                continue
+            },
         }
     }
     std.os.close_quiet(move dev.fd)
@@ -512,7 +557,7 @@ fn stop_device(mut dev: Device, mut poll: std.sys.Poller) needs { std.sys.Poll }
 
 /// Read whatever the device has ready, keep any partial record, and route
 /// every complete 24-byte input_event into the seat.
-fn on_device(mut s: Server, mut out: Output, mut dev: Device) needs { std.os.Libc, transport.Socket, transport.Memory, std.Unsafe } {
+fn on_device(mut s: Server, mut out: Output, mut dev: Device) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, transport.Socket, transport.Memory, spawn.Proc, std.Unsafe } {
     let chunk: [u8; 384] = [0; 384]
     loop {
         let got = std.os.BorrowedFd.read(dev.fd.borrow(), mut chunk) catch { std.os.Errno { code: _ } => break }
@@ -543,9 +588,36 @@ fn on_device(mut s: Server, mut out: Output, mut dev: Device) needs { std.os.Lib
 /// wl_pointer.button, wl_pointer.motion at surface-local coordinates, and
 /// wl_pointer.axis for wheel steps, each pointer event followed by
 /// wl_pointer.frame.
-fn route_input(mut s: Server, mut out: Output, e: input.Event) needs { std.os.Libc } {
+fn route_input(mut s: Server, mut out: Output, e: input.Event)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, transport.Memory, spawn.Proc, std.Unsafe } {
     let kind = input.kind(e)
     let code = input.code(e)
+    if kind == input.EV_KEY && input.pointer_button(code) is .None {
+        let what = input.key_action(e)
+        if what is .Press && !is_modifier_key(code) {
+            let mods = session.modifiers(out.sess)
+            if config.action(out.cfg, mods, code) is .Some(bi) {
+                // A config binding claims this press: keep the seat's held
+                // modifiers current, remember to swallow the release, then act.
+                session.track(mut out.sess, e)
+                out.swallowed.push(code)
+                run_binding(mut s, mut out, bi)
+                return
+            }
+        } else if what is .Release {
+            let at = swallowed_at(out.swallowed, code)
+            if at >= 0 {
+                drop_swallowed(mut out.swallowed, at.to_u64())
+                session.track(mut out.sess, e)
+                let m2 = session.modifiers(out.sess)
+                let l2: u32 = if session.locked(out.sess) { input.MOD_CAPS } else { 0 }
+                if m2 != out.mods_sent || l2 != out.locked_sent {
+                    send_modifiers(mut s, mut out, m2, l2)
+                }
+                return
+            }
+        }
+    }
     let _ = session.feed(mut out.sess, e)
     let mods = session.modifiers(out.sess)
     let locked: u32 = if session.locked(out.sess) { input.MOD_CAPS } else { 0 }
@@ -608,6 +680,375 @@ fn route_input(mut s: Server, mut out: Output, e: input.Event) needs { std.os.Li
             send_frame(mut s, out)
         }
     }
+}
+
+fn is_modifier_key(code: u16) -> bool {
+    code == input.KEY_LEFTCTRL || code == input.KEY_RIGHTCTRL ||
+    code == input.KEY_LEFTSHIFT || code == input.KEY_RIGHTSHIFT ||
+    code == input.KEY_LEFTALT || code == input.KEY_RIGHTALT ||
+    code == input.KEY_LEFTMETA || code == input.KEY_RIGHTMETA
+}
+
+fn swallowed_at(codes: Vec<u16>, code: u16) -> i64 {
+    for i in 0..codes.len() {
+        if codes[i] == code { return i.to_i64() }
+    }
+    -1
+}
+
+fn drop_swallowed(mut codes: Vec<u16>, at: u64) {
+    let _ = codes.swap_remove(at) catch { std.NotFound {} => 0u16 }
+}
+
+/// Carry out a config binding: spawn, close, quit, focus/swap, window state,
+/// workspace switch, or reload the config file. The caller settles afterwards.
+fn run_binding(mut s: Server, mut out: Output, bi: u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, transport.Memory, spawn.Proc, std.Unsafe } {
+    let act = config.act_of(out.cfg, bi)
+    let arg = config.arg_of(out.cfg, bi)
+    if act == config.ACT_SPAWN {
+        let cmd = config.cmd_text(out.cfg, bi)
+        let pid = spawn.shell(cmd)
+        if pid > 0 { out.children.push(pid) }
+    } else if act == config.ACT_CLOSE {
+        close_focused(mut s, mut out)
+    } else if act == config.ACT_QUIT {
+        out.quit = true
+    } else if act == config.ACT_FOCUS_NEXT {
+        cycle_focus(mut s, mut out, 1)
+    } else if act == config.ACT_FOCUS_PREV {
+        cycle_focus(mut s, mut out, -1)
+    } else if act == config.ACT_SWAP_NEXT {
+        swap_focus(mut s, mut out, 1)
+    } else if act == config.ACT_SWAP_PREV {
+        swap_focus(mut s, mut out, -1)
+    } else if act == config.ACT_FULLSCREEN {
+        toggle_fullscreen(mut s, mut out)
+    } else if act == config.ACT_FLOAT {
+        toggle_float(mut s, mut out)
+    } else if act == config.ACT_RELOAD {
+        let next = load_config(out.cfg_path)
+        out.cfg = move next
+        out.layout = true
+    } else if act == config.ACT_WS {
+        if arg >= 1 && arg <= 9 { switch_workspace(mut out, arg.to_u64() - 1) }
+    } else if act == config.ACT_MOVE_WS {
+        if arg >= 1 && arg <= 9 { move_to_workspace(mut s, mut out, arg.to_u64() - 1) }
+    }
+    settle(mut s, mut out)
+}
+
+/// Send xdg_toplevel.close to the focused window; the client decides when to
+/// unmap or destroy it.
+fn close_focused(mut s: Server, mut out: Output) needs { std.os.Libc } {
+    let raw = out.focus_raw
+    if raw == 0 { return }
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, seq, fd, objects, pending, fds, pools, buffers, surfaces, frames, sh } = move cl
+    if find_toplevel_surface(sh.toplevels, out.focus_surface) is .Some(ti) {
+        let tid = sh.toplevels[ti].id
+        let body: Vec<u8> = []
+        let ok = try {
+            send_event(fd, tid, 1, body)?
+            true
+        } catch { std.os.Errno { code: _ } => false }
+        let _ = ok
+    }
+    s.clients.push_linear(Client {
+        raw: client_raw,
+        seq: seq,
+        fd: move fd,
+        objects: move objects,
+        pending: move pending,
+        fds: move fds,
+        pools: move pools,
+        buffers: move buffers,
+        surfaces: move surfaces,
+        frames: move frames,
+        sh: move sh,
+    })
+}
+
+/// Every mapped toplevel on the active workspace, ordered by rank.
+fn collect_visible(s: Server, active: u64) -> Vec<FocusEntry> {
+    let list = Vec.with_capacity(8)
+    let items = s.clients.view_linear()
+    for i in 0..items.len() {
+        let sh = items[i].sh
+        for j in 0..sh.toplevels.len() {
+            let t = sh.toplevels[j]
+            if t.mapped && t.ws == active {
+                list.push(FocusEntry { raw: items[i].raw, surface: t.surface, rank: t.rank })
+            }
+        }
+    }
+    for i in 1..list.len() {
+        loop (j: u64 = i) {
+            if j == 0 { break }
+            let a = list[j - 1]
+            let b = list[j]
+            if a.rank <= b.rank { break }
+            list.set(j - 1, b) ?? ()
+            list.set(j, a) ?? ()
+            continue(j - 1)
+        }
+    }
+    list
+}
+
+/// Focus the next (`step` 1) or previous (`step` -1) visible toplevel.
+fn cycle_focus(mut s: Server, mut out: Output, step: i64) {
+    let list = collect_visible(s, session.active(out.sess))
+    let n = list.len()
+    if n < 2 { return }
+    let cur: i64 = -1
+    for i in 0..n {
+        let e = list[i]
+        if cur < 0 && e.raw == out.focus_raw && e.surface == out.focus_surface {
+            cur = i.to_i64()
+        }
+    }
+    let from: i64 = if cur < 0 {
+        if step > 0 { n.to_i64() - 1 } else { 0 }
+    } else {
+        cur
+    }
+    let next = ((from + step) % n.to_i64() + n.to_i64()) % n.to_i64()
+    let target = list[next.to_u64()]
+    out.focus_req = true
+    out.focus_req_raw = target.raw
+    out.focus_req_surface = target.surface
+}
+
+fn set_toplevel_rank(mut s: Server, raw: i32, surface: u32, rank: u64) {
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, seq, fd, objects, pending, fds, pools, buffers, surfaces, frames, sh } = move cl
+    if find_toplevel_surface(sh.toplevels, surface) is .Some(ti) {
+        let t = sh.toplevels[ti]
+        sh.toplevels.set(ti, Toplevel {
+            id: t.id,
+            xdg_surface: t.xdg_surface,
+            surface: t.surface,
+            x: t.x,
+            y: t.y,
+            width: t.width,
+            height: t.height,
+            mapped: t.mapped,
+            configured: t.configured,
+            title: t.title,
+            title_len: t.title_len,
+            ws: t.ws,
+            rank: rank,
+            floating: t.floating,
+            fullscreen: t.fullscreen,
+        }) ?? ()
+    }
+    s.clients.push_linear(Client {
+        raw: client_raw,
+        seq: seq,
+        fd: move fd,
+        objects: move objects,
+        pending: move pending,
+        fds: move fds,
+        pools: move pools,
+        buffers: move buffers,
+        surfaces: move surfaces,
+        frames: move frames,
+        sh: move sh,
+    })
+}
+
+/// Exchange the focused window's place in the strip with its neighbour.
+fn swap_focus(mut s: Server, mut out: Output, step: i64) {
+    let list = collect_visible(s, session.active(out.sess))
+    let n = list.len()
+    if n < 2 { return }
+    let cur: i64 = -1
+    for i in 0..n {
+        let e = list[i]
+        if cur < 0 && e.raw == out.focus_raw && e.surface == out.focus_surface {
+            cur = i.to_i64()
+        }
+    }
+    if cur < 0 { return }
+    let next = ((cur + step) % n.to_i64() + n.to_i64()) % n.to_i64()
+    if next == cur { return }
+    let a = list[cur.to_u64()]
+    let b = list[next.to_u64()]
+    set_toplevel_rank(mut s, a.raw, a.surface, b.rank)
+    set_toplevel_rank(mut s, b.raw, b.surface, a.rank)
+    out.layout = true
+}
+
+/// Toggle fullscreen on the focused window. Fullscreen windows ignore the
+/// tiling strip and cover the whole output.
+fn toggle_fullscreen(mut s: Server, mut out: Output) {
+    let raw = out.focus_raw
+    if raw == 0 { return }
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, seq, fd, objects, pending, fds, pools, buffers, surfaces, frames, sh } = move cl
+    if find_toplevel_surface(sh.toplevels, out.focus_surface) is .Some(ti) {
+        let t = sh.toplevels[ti]
+        sh.toplevels.set(ti, Toplevel {
+            id: t.id,
+            xdg_surface: t.xdg_surface,
+            surface: t.surface,
+            x: t.x,
+            y: t.y,
+            width: t.width,
+            height: t.height,
+            mapped: t.mapped,
+            configured: t.configured,
+            title: t.title,
+            title_len: t.title_len,
+            ws: t.ws,
+            rank: t.rank,
+            floating: false,
+            fullscreen: !t.fullscreen,
+        }) ?? ()
+        out.layout = true
+    }
+    s.clients.push_linear(Client {
+        raw: client_raw,
+        seq: seq,
+        fd: move fd,
+        objects: move objects,
+        pending: move pending,
+        fds: move fds,
+        pools: move pools,
+        buffers: move buffers,
+        surfaces: move surfaces,
+        frames: move frames,
+        sh: move sh,
+    })
+}
+
+/// Toggle floating on the focused window. A floating window leaves the strip
+/// and is centred at 60% of the output; leaving float re-tiles it.
+fn toggle_float(mut s: Server, mut out: Output) needs { std.os.Libc } {
+    let raw = out.focus_raw
+    if raw == 0 { return }
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, seq, fd, objects, pending, fds, pools, buffers, surfaces, frames, sh } = move cl
+    if find_toplevel_surface(sh.toplevels, out.focus_surface) is .Some(ti) {
+        let t = sh.toplevels[ti]
+        if t.floating {
+            sh.toplevels.set(ti, Toplevel {
+                id: t.id,
+                xdg_surface: t.xdg_surface,
+                surface: t.surface,
+                x: t.x,
+                y: t.y,
+                width: t.width,
+                height: t.height,
+                mapped: t.mapped,
+                configured: t.configured,
+                title: t.title,
+                title_len: t.title_len,
+                ws: t.ws,
+                rank: t.rank,
+                floating: false,
+                fullscreen: t.fullscreen,
+            }) ?? ()
+        } else {
+            let fw = out.width * 3 / 5
+            let fh = out.height * 3 / 5
+            let fx = ((out.width - fw) / 2).to_i64()
+            let fy = ((out.height - fh) / 2).to_i64()
+            let geo = shell.Geo { x: fx, y: fy, w: fw.to_i64(), h: fh.to_i64() }
+            sh.toplevels.set(ti, Toplevel {
+                id: t.id,
+                xdg_surface: t.xdg_surface,
+                surface: t.surface,
+                x: fx,
+                y: fy,
+                width: fw,
+                height: fh,
+                mapped: t.mapped,
+                configured: t.configured,
+                title: t.title,
+                title_len: t.title_len,
+                ws: t.ws,
+                rank: t.rank,
+                floating: true,
+                fullscreen: false,
+            }) ?? ()
+            let _ = configure_toplevel(fd, mut sh, ti, geo) catch { std.os.Errno { code: _ } => false }
+        }
+        out.layout = true
+    }
+    s.clients.push_linear(Client {
+        raw: client_raw,
+        seq: seq,
+        fd: move fd,
+        objects: move objects,
+        pending: move pending,
+        fds: move fds,
+        pools: move pools,
+        buffers: move buffers,
+        surfaces: move surfaces,
+        frames: move frames,
+        sh: move sh,
+    })
+}
+
+/// Switch to workspace `ws` (0-based). Windows on the new workspace tile and
+/// focus moves to its topmost window.
+fn switch_workspace(mut out: Output, ws: u64) {
+    if session.set_workspace(mut out.sess, ws) {
+        out.layout = true
+        out.focus_req = true
+        out.focus_req_raw = 0
+        out.focus_req_surface = 0
+    }
+}
+
+/// Move the focused window to workspace `ws` (0-based), leaving focus on the
+/// topmost remaining window of the current one.
+fn move_to_workspace(mut s: Server, mut out: Output, ws: u64) {
+    let raw = out.focus_raw
+    if raw == 0 { return }
+    let .Some(cl) = take_client(mut s, raw) else { return }
+    let Client { raw: client_raw, seq, fd, objects, pending, fds, pools, buffers, surfaces, frames, sh } = move cl
+    if find_toplevel_surface(sh.toplevels, out.focus_surface) is .Some(ti) {
+        let t = sh.toplevels[ti]
+        if t.ws != ws {
+            sh.toplevels.set(ti, Toplevel {
+                id: t.id,
+                xdg_surface: t.xdg_surface,
+                surface: t.surface,
+                x: t.x,
+                y: t.y,
+                width: t.width,
+                height: t.height,
+                mapped: t.mapped,
+                configured: t.configured,
+                title: t.title,
+                title_len: t.title_len,
+                ws: ws,
+                rank: t.rank,
+                floating: t.floating,
+                fullscreen: t.fullscreen,
+            }) ?? ()
+            out.layout = true
+            out.focus_req = true
+            out.focus_req_raw = 0
+            out.focus_req_surface = 0
+        }
+    }
+    s.clients.push_linear(Client {
+        raw: client_raw,
+        seq: seq,
+        fd: move fd,
+        objects: move objects,
+        pending: move pending,
+        fds: move fds,
+        pools: move pools,
+        buffers: move buffers,
+        surfaces: move surfaces,
+        frames: move frames,
+        sh: move sh,
+    })
 }
 
 /// wl_pointer.frame: marks the end of one pointer event burst.
@@ -1137,10 +1578,10 @@ fn title_str(bytes: [u8; 40], len: u64) -> str {
 
 /// The active window title for the bar: the first mapped toplevel with a
 /// title, otherwise the first mapped one by its window count.
-fn bar_title(sh: Shell) -> str {
+fn bar_title(sh: Shell, active: u64) -> str {
     for i in 0..sh.toplevels.len() {
         let t = sh.toplevels[i]
-        if t.mapped && t.title_len > 0 {
+        if t.mapped && t.ws == active && t.title_len > 0 {
             return title_str(t.title, t.title_len.to_u64())
         }
     }
@@ -1155,7 +1596,7 @@ priv fn desktop_paint(mut out: Output, sh: Shell) needs { std.sys.Clock } {
     if out.desktop & DESKTOP_BAR != 0 {
         let now = std.time.utc(std.sys.Clock.wall())
         let clock = std.time.format_time(now.time)
-        desktop.draw_bar(mut out.pixels, out.width, out.height, session.active(out.sess), bar_title(sh), clock)
+        desktop.draw_bar(mut out.pixels, out.width, out.height, session.active(out.sess), bar_title(sh, session.active(out.sess)), clock)
     }
     // The launcher shows when the desktop mask asks for it or when Super
     // opened it, and always reflects the session's query and selection.
@@ -1163,7 +1604,9 @@ priv fn desktop_paint(mut out: Output, sh: Shell) needs { std.sys.Clock } {
         let items: Vec<str> = []
         for i in 0..sh.toplevels.len() {
             let t = sh.toplevels[i]
-            if t.title_len > 0 { items.push(title_str(t.title, t.title_len.to_u64())) }
+            if t.title_len > 0 && t.ws == session.active(out.sess) {
+                items.push(title_str(t.title, t.title_len.to_u64()))
+            }
         }
         let rows = desktop.draw_launcher(mut out.pixels, out.width, out.height, items, session.selected(out.sess), session.query(out.sess))
         session.set_rows(mut out.sess, rows)
@@ -1190,6 +1633,25 @@ priv fn apply_input(mut out: Output, path: str) needs { std.sys.Fs } {
         let .Some(e) = input.decode_event(record, 0) else { break }
         let _ = session.feed(mut out.sess, e)
         off = off + input.RECORD_LEN
+    }
+}
+
+/// Read the config file, or fall back to the built-in keymap when the path is
+/// empty or the file cannot be read.
+fn load_config(path: str) -> config.Config needs { std.sys.Fs } {
+    if path.len() == 0 { return config.defaults() }
+    let text = std.sys.Fs.read_regular_bounded(path, 1 << 20) catch {
+        std.sys.IoError { kind: _, path: _ } => return config.defaults(),
+    }
+    config.parse(text.into_str_lossy())
+}
+
+/// Start every `exec-once` command from the config once at startup.
+fn run_exec_once(mut out: Output) needs { spawn.Proc, std.sys.Env, std.sys.Process, transport.Memory, std.Unsafe } {
+    for i in 0..config.exec_count(out.cfg) {
+        let cmd = config.exec_text(out.cfg, i)
+        let pid = spawn.shell(cmd)
+        if pid > 0 { out.children.push(pid) }
     }
 }
 
@@ -1256,19 +1718,19 @@ fn deliver_leave(fd: std.os.Fd, objects: object.Table, surface_id: u32, mut out:
 /// The surface that takes focus when the focused one goes away: the last
 /// mapped toplevel of the client accepted most recently, or (0, 0) when no
 /// mapped toplevel exists.
-priv fn topmost_surface(clients: Vec<Client>) -> (i32, u32) {
+priv fn topmost_surface(clients: Vec<Client>, active: u64) -> (i32, u32) {
     let best_raw: i32 = 0
     let best_surf: u32 = 0
-    let best_seq: u64 = 0
+    let best_rank: u64 = 0
     let items = clients.view_linear()
     for i in 0..items.len() {
         let sh = items[i].sh
         for j in 0..sh.toplevels.len() {
             let t = sh.toplevels[j]
-            if t.mapped && (best_raw == 0 || items[i].seq >= best_seq) {
+            if t.mapped && t.ws == active && (best_raw == 0 || t.rank >= best_rank) {
                 best_raw = items[i].raw
                 best_surf = t.surface
-                best_seq = items[i].seq
+                best_rank = t.rank
             }
         }
     }
@@ -1314,7 +1776,7 @@ priv fn settle_focus(mut s: Server, mut out: Output) needs { std.os.Libc } {
     let want_surf = out.focus_req_surface
     // A cleared request (the focused surface went away) falls back to the
     // last mapped toplevel of the most recently accepted client.
-    let (raw, surf) = if want_raw != 0 { (want_raw, want_surf) } else { topmost_surface(s.clients) }
+    let (raw, surf) = if want_raw != 0 { (want_raw, want_surf) } else { topmost_surface(s.clients, session.active(out.sess)) }
     if raw == out.focus_raw && surf == out.focus_surface { return }
     let old_raw = out.focus_raw
     let old_surf = out.focus_surface
@@ -1451,6 +1913,10 @@ fn configure_toplevel(fd: std.os.Fd, mut sh: Shell, ti: u64, geo: shell.Geo) -> 
         configured: true,
         title: t.title,
         title_len: t.title_len,
+        ws: t.ws,
+        rank: t.rank,
+        floating: t.floating,
+        fullscreen: t.fullscreen,
     }) ?? ()
     let configure: Vec<u8> = []
     wire.put_u32(mut configure, geo.w.to_u32())
@@ -1466,54 +1932,75 @@ fn configure_toplevel(fd: std.os.Fd, mut sh: Shell, ti: u64, geo: shell.Geo) -> 
     true
 }
 
-/// Give every toplevel its column of the current tile area. All toplevels of
-/// all clients share one strip: clients are ordered by the sequence number
-/// they were accepted with, and each client's toplevels keep creation order,
-/// so columns stay put when a title changes or a window toggles its mapping.
-/// A toplevel is configured when it has never been configured or when its
-/// rectangle changed (a new window, a window closing, a layer mapping or
-/// unmapping, a bar appearing, a client leaving).
+/// Give every tiled toplevel its column of the current tile area. All tiled
+/// toplevels of all clients on the active workspace share one strip ordered by
+/// rank (creation order, exchanged by swap bindings); the strip is inset and
+/// separated by the config's gaps. Floating windows keep their own rectangle
+/// and fullscreen windows cover the output. A toplevel is configured when it
+/// has never been configured or when its rectangle changed.
 priv fn relayout_all(mut s: Server, mut out: Output) needs { std.os.Libc } {
     let area = server_area(s.clients, out)
+    let active = session.active(out.sess)
+    let gaps = config.gaps(out.cfg)
+    // Collect the tiled slots on this workspace and sort them by rank so the
+    // column of each is its index in the sorted list.
+    let slots = Vec.with_capacity(16)
     let items = s.clients.view_linear()
-    // Order the clients by acceptance sequence and count their toplevels.
-    let total: u64 = 0
-    let order: Vec<i32> = []
-    let seqs: Vec<u64> = []
     for i in 0..items.len() {
-        order.push(items[i].raw)
-        seqs.push(items[i].seq)
-        total = total + items[i].sh.toplevels.len()
+        let sh = items[i].sh
+        for j in 0..sh.toplevels.len() {
+            let t = sh.toplevels[j]
+            if t.ws == active && !t.floating && !t.fullscreen {
+                slots.push(Slot { raw: items[i].raw, index: j, rank: t.rank })
+            }
+        }
     }
-    for i in 1..order.len() {
+    for i in 1..slots.len() {
         loop (j: u64 = i) {
             if j == 0 { break }
-            let prev = seqs[j - 1]
-            let cur = seqs[j]
-            if prev <= cur { break }
-            let ra = order[j - 1]
-            let rb = order[j]
-            order.set(j - 1, rb) ?? ()
-            order.set(j, ra) ?? ()
-            seqs.set(j - 1, cur) ?? ()
-            seqs.set(j, prev) ?? ()
+            let a = slots[j - 1]
+            let b = slots[j]
+            if a.rank <= b.rank { break }
+            slots.set(j - 1, b) ?? ()
+            slots.set(j, a) ?? ()
             continue(j - 1)
         }
     }
-    let base: u64 = 0
-    for k in 0..order.len() {
-        let raw = order[k]
+    let total = slots.len()
+    let raw_list = Vec.with_capacity(s.clients.len())
+    for i in 0..s.clients.len() {
+        raw_list.push(s.clients[i].raw)
+    }
+    for k in 0..raw_list.len() {
+        let raw = raw_list[k]
         let .Some(cl) = take_client(mut s, raw) else { continue }
         let Client { raw: client_raw, seq, fd, objects, pending, fds, pools, buffers, surfaces, frames, sh } = move cl
         let n = sh.toplevels.len()
         for j in 0..n {
             let t = sh.toplevels[j]
-            let geo = shell.tile_rect(base + j, total, area)
-            let gw = if geo.w < 0 { 0 } else { geo.w.to_u32() }
-            let gh = if geo.h < 0 { 0 } else { geo.h.to_u32() }
-            if !t.configured || t.x != geo.x || t.y != geo.y || t.width != gw || t.height != gh {
-                let ok = try { configure_toplevel(fd, mut sh, j, geo)? } catch { std.os.Errno { code: _ } => false }
-                let _ = ok
+            if t.ws != active { continue }
+            if t.fullscreen {
+                let geo = shell.Geo { x: 0, y: 0, w: out.width.to_i64(), h: out.height.to_i64() }
+                if !t.configured || t.x != geo.x || t.y != geo.y || t.width != geo.w.to_u32() || t.height != geo.h.to_u32() {
+                    let _ = configure_toplevel(fd, mut sh, j, geo) catch { std.os.Errno { code: _ } => false }
+                }
+            } else if t.floating {
+                if !t.configured {
+                    let geo = shell.Geo { x: t.x, y: t.y, w: t.width.to_i64(), h: t.height.to_i64() }
+                    let _ = configure_toplevel(fd, mut sh, j, geo) catch { std.os.Errno { code: _ } => false }
+                }
+            } else {
+                let column: u64 = 0
+                for q in 0..slots.len() {
+                    let sl = slots[q]
+                    if sl.raw == client_raw && sl.index == j { column = q }
+                }
+                let geo = shell.tile_rect_gapped(column, total, area, gaps)
+                let gw = if geo.w < 0 { 0 } else { geo.w.to_u32() }
+                let gh = if geo.h < 0 { 0 } else { geo.h.to_u32() }
+                if !t.configured || t.x != geo.x || t.y != geo.y || t.width != gw || t.height != gh {
+                    let _ = configure_toplevel(fd, mut sh, j, geo) catch { std.os.Errno { code: _ } => false }
+                }
             }
         }
         s.clients.push_linear(Client {
@@ -1529,7 +2016,6 @@ priv fn relayout_all(mut s: Server, mut out: Output) needs { std.os.Libc } {
             frames: move frames,
             sh: move sh,
         })
-        base = base + n
     }
 }
 
@@ -1716,6 +2202,10 @@ fn surface_request(
                 configured: t.configured,
                 title: t.title,
                 title_len: t.title_len,
+                ws: t.ws,
+                rank: t.rank,
+                floating: t.floating,
+                fullscreen: t.fullscreen,
             }) ?? ()
             if now_mapped {
                 // A mapped toplevel asks for focus; the seat hands it over
@@ -1754,29 +2244,37 @@ fn surface_request(
             .None => 0,
         },
     }
+    // A toplevel on another workspace is not drawn; its buffer is still
+    // released so the client can keep committing.
+    let hidden = match find_toplevel_surface(sh.toplevels, object_id) {
+        .Some(ti) => sh.toplevels[ti].ws != session.active(out.sess),
+        .None => false,
+    }
 
     if committed.buffer != 0 {
         if find_buffer(buffers, committed.buffer) is .Some(bi) {
             let b = buffers[bi]
-            if find_pool(pools, b.pool) is .Some(pi) {
-                let pool = pools[pi]
-                let len = b.stride.to_u64() * b.height.to_u64()
-                let need = b.offset + len
-                if pool.map != 0 && need <= pool.map_len {
-                    // Blit straight out of the mapped pool: no per-frame copy
-                    // of the client's pixels into the server heap.
-                    let src = std.ffi.Ptr<u8>.from_raw(pool.map + b.offset)
-                    let _ = render.blit_raw(
-                        mut out.pixels,
-                        out.width,
-                        out.height,
-                        src,
-                        b.stride.to_u64(),
-                        (place_x + committed.x.to_i64()).to_i32(),
-                        (place_y + committed.y.to_i64()).to_i32(),
-                        b.width,
-                        b.height,
-                    )
+            if !hidden {
+                if find_pool(pools, b.pool) is .Some(pi) {
+                    let pool = pools[pi]
+                    let len = b.stride.to_u64() * b.height.to_u64()
+                    let need = b.offset + len
+                    if pool.map != 0 && need <= pool.map_len {
+                        // Blit straight out of the mapped pool: no per-frame
+                        // copy of the client's pixels into the server heap.
+                        let src = std.ffi.Ptr<u8>.from_raw(pool.map + b.offset)
+                        let _ = render.blit_raw(
+                            mut out.pixels,
+                            out.width,
+                            out.height,
+                            src,
+                            b.stride.to_u64(),
+                            (place_x + committed.x.to_i64()).to_i32(),
+                            (place_y + committed.y.to_i64()).to_i32(),
+                            b.width,
+                            b.height,
+                        )
+                    }
                 }
             }
             let release: Vec<u8> = []
@@ -2026,6 +2524,8 @@ fn xdg_surface_request(
         // configure that carries it are sent by `settle` once this batch of
         // requests is done, so a window created and sized in the same batch
         // sees one configure, not two.
+        let rank = out.next_rank
+        out.next_rank = rank + 1
         sh.toplevels.push(Toplevel {
             id: new_id,
             xdg_surface: object_id,
@@ -2038,6 +2538,10 @@ fn xdg_surface_request(
             configured: false,
             title: [0; 40],
             title_len: 0,
+            ws: session.active(out.sess),
+            rank: rank,
+            floating: false,
+            fullscreen: false,
         })
         sh.xdg_surfaces.set(xi, XdgSurface {
             id: x.id,
@@ -2173,6 +2677,10 @@ fn toplevel_request(
             configured: t.configured,
             title: title,
             title_len: count.to_u32(),
+            ws: t.ws,
+            rank: t.rank,
+            floating: t.floating,
+            fullscreen: t.fullscreen,
         }) ?? ()
         return true
     }
@@ -2180,7 +2688,7 @@ fn toplevel_request(
     if opcode == OP_TOPLEVEL_DESTROY {
         if find_toplevel(sh.toplevels, object_id) is .Some(ti) {
             let t = sh.toplevels[ti]
-            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false, configured: false, title: [0; 40], title_len: 0 } }
+            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false, configured: false, title: [0; 40], title_len: 0, ws: 0, rank: 0, floating: false, fullscreen: false } }
             focus_lost(mut out, fd, t.surface)
         }
         object.release(mut objects, object_id)
