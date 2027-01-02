@@ -1062,15 +1062,6 @@ fn callback_request(mut objects: object.Table, object_id: u32, opcode: u16) -> b
     object.release(mut objects, object_id)
 }
 
-/// Copy `len` bytes out of a read-only shared mapping starting at `addr`.
-fn copy_from(addr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
-    let src = std.ffi.Ptr<u8>.from_raw(addr)
-    let out: Vec<u8> = []
-    for i in 0..len {
-        out.push(src.read_at(i))
-    }
-    out
-}
 
 /// Parse the third CLI argument: comma-separated `bar`, `launcher`,
 /// `notices`, or `all`/`none`. Unknown words are ignored.
@@ -1772,8 +1763,10 @@ fn surface_request(
                 let len = b.stride.to_u64() * b.height.to_u64()
                 let need = b.offset + len
                 if pool.map != 0 && need <= pool.map_len {
-                    let src = copy_from(pool.map + b.offset, len)
-                    let _ = render.blit(
+                    // Blit straight out of the mapped pool: no per-frame copy
+                    // of the client's pixels into the server heap.
+                    let src = std.ffi.Ptr<u8>.from_raw(pool.map + b.offset)
+                    let _ = render.blit_raw(
                         mut out.pixels,
                         out.width,
                         out.height,

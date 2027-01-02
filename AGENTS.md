@@ -163,3 +163,24 @@ argued from wlroots 0.15 source rather than exercised).
 - Untested pure logic worth covering: `first_on_ws`, `dismiss_outside_popups`,
   `popup_parent_box`, `apply_exclusive` on the left/bottom edges, config parsing
   for out-of-range `gaps` and duplicate `exec-once`.
+
+## Native progress (2027-01, commit 2f1974d + tuning)
+
+- Phase 7 device loop: server takes an optional 6th arg (event node or FIFO),
+  reads 24-byte input_event records in the poll loop, feeds `session.feed` and
+  routes key/motion/button/axis/frame to the focused client; FIFO smoke test in
+  `native/test/protocol_smoke.py` (`run_device`).
+- Phase 6 software KMS: `native/drm.blood` (7th arg = card node), ioctl structs
+  built byte-by-byte in an mmap scratch region; ioctl numbers verified against
+  libdrm headers, parsing/mode selection unit-tested; dead/missing card falls
+  back to headless. `ioctl` added to native/package.blood ffi symbols.
+- Phase 10 tuning: `test/run.sh` builds `blood build --release --opt 3`;
+  compositor blits straight from the mapped shm pool via `render.blit_raw`
+  (row line buffer + bulk copy). Benchmark: 295 frames/s (was 127), client
+  peak RSS 7.7 MiB (was 11.4).
+- Phase 9 still blocked on native parity: XWayland, exec-once + full bind
+  action table, xkb layout/options, multi-output, window rules, wider protocol
+  surface. Gap list lives in `docs/native-migration.md` Blockers.
+- Sandbox resets wipe the toolchain: reinstall Blood via the install.sh URL and
+  `sudo -n apt-get update && sudo -n apt-get install -y clang-16`, then
+  `ln -sf /usr/bin/clang-16 ~/bin/clang`.

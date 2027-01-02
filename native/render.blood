@@ -15,13 +15,15 @@ pub const BG_B: u8 = 13
 
 /// A `width` x `height` canvas as packed RGB triples, filled with the backdrop.
 pub fn canvas(width: u32, height: u32) -> Vec<u8> {
-    let pixels: Vec<u8> = []
-    let count = width.to_u64() * height.to_u64() * 3
-    loop (i: u64 = 0) {
+    let pixels = Vec.with_capacity(width.to_u64() * height.to_u64() * 3)
+    let count = width.to_u64() * height.to_u64()
+    let i: u64 = 0
+    loop {
         if i >= count { break }
-        let channel = i % 3
-        pixels.push(if channel == 0 { BG_R } else if channel == 1 { BG_G } else { BG_B })
-        continue(i + 1)
+        pixels.push_byte(BG_R)
+        pixels.push_byte(BG_G)
+        pixels.push_byte(BG_B)
+        i = i + 1
     }
     pixels
 }
@@ -50,7 +52,11 @@ priv fn min_i64(a: i64, b: i64) -> i64 {
 /// Blit `src` (ARGB8888, row length `stride` bytes, `sw` x `sh` pixels) into
 /// `out` (RGB triples, `ow` x `oh`) with its top-left at (`sx`, `sy`).
 /// Off-output pixels are clipped. Returns the number of pixels drawn.
-pub fn blit(
+///
+/// Each fully visible row is converted into a reusable RGB line buffer and
+/// copied over the canvas in one bulk copy; a row that runs past the end of
+/// `src` falls back to the per-pixel bounds check.
+priv fn blit(
     mut out: Vec<u8>,
     ow: u32,
     oh: u32,
@@ -68,27 +74,93 @@ pub fn blit(
     let x1 = min_i64(sx.to_i64() + sw.to_i64(), out_w)
     let y1 = min_i64(sy.to_i64() + sh.to_i64(), out_h)
     if x1 <= x0 || y1 <= y0 { return 0 }
+    let line = Vec.with_capacity((x1 - x0).to_u64() * 3)
     let drawn: u64 = 0
     let row = y0
     loop {
         if row >= y1 { break }
         let src_row = (row - sy.to_i64()).to_u64()
-        let col = x0
-        loop {
-            if col >= x1 { break }
-            let src_col = (col - sx.to_i64()).to_u64()
-            let at = src_row * stride + src_col * 4
-            if at + 3 < src.len() {
-                let dst = (row.to_u64() * out_w.to_u64() + col.to_u64()) * 3
-                if dst + 2 < out.len() {
-                    // wl_shm ARGB8888 is little-endian 0xAARRGGBB: bytes B, G, R, A.
-                    out.set(dst, src[at + 2]) ?? ()
-                    out.set(dst + 1, src[at + 1]) ?? ()
-                    out.set(dst + 2, src[at]) ?? ()
-                    drawn = drawn + 1
-                }
+        let row_base = row.to_u64() * ow.to_u64() * 3
+        let src_last = src_row * stride + (x1 - 1 - sx.to_i64()).to_u64() * 4
+        let dst_end = row_base + x1.to_u64() * 3
+        if src_last + 4 <= src.len() && dst_end <= out.len() {
+            line.clear()
+            let col = x0
+            loop {
+                if col >= x1 { break }
+                let at = src_row * stride + (col - sx.to_i64()).to_u64() * 4
+                line.push_byte(src[at + 2])
+                line.push_byte(src[at + 1])
+                line.push_byte(src[at])
+                col = col + 1
             }
-            col = col + 1
+            out.copy_from_slice(row_base + x0.to_u64() * 3, line, 0, line.len())
+            drawn = drawn + (x1 - x0).to_u64()
+        } else {
+            let col = x0
+            loop {
+                if col >= x1 { break }
+                let at = src_row * stride + (col - sx.to_i64()).to_u64() * 4
+                if at + 3 < src.len() {
+                    let dst = row_base + col.to_u64() * 3
+                    if dst + 2 < out.len() {
+                        out.set(dst, src[at + 2]) ?? ()
+                        out.set(dst + 1, src[at + 1]) ?? ()
+                        out.set(dst + 2, src[at]) ?? ()
+                        drawn = drawn + 1
+                    }
+                }
+                col = col + 1
+            }
+        }
+        row = row + 1
+    }
+    drawn
+}
+
+/// The same blit from a raw pointer: a client's wl_shm pool mapped read-only.
+/// The caller has already checked the mapped range covers the buffer, so no
+/// source length test is needed; the canvas edge is still clipped. This is
+/// what the compositor uses so a frame is never copied out of the pool first.
+pub fn blit_raw(
+    mut out: Vec<u8>,
+    ow: u32,
+    oh: u32,
+    src: std.ffi.Ptr<u8>,
+    stride: u64,
+    sx: i32,
+    sy: i32,
+    sw: u32,
+    sh: u32,
+) -> u64 needs { std.Unsafe } {
+    let out_w = ow.to_i64()
+    let out_h = oh.to_i64()
+    let x0 = max_i64(sx.to_i64(), 0)
+    let y0 = max_i64(sy.to_i64(), 0)
+    let x1 = min_i64(sx.to_i64() + sw.to_i64(), out_w)
+    let y1 = min_i64(sy.to_i64() + sh.to_i64(), out_h)
+    if x1 <= x0 || y1 <= y0 { return 0 }
+    let line = Vec.with_capacity((x1 - x0).to_u64() * 3)
+    let drawn: u64 = 0
+    let row = y0
+    loop {
+        if row >= y1 { break }
+        let src_row = (row - sy.to_i64()).to_u64()
+        let row_base = row.to_u64() * ow.to_u64() * 3
+        let dst_end = row_base + x1.to_u64() * 3
+        if dst_end <= out.len() {
+            line.clear()
+            let col = x0
+            loop {
+                if col >= x1 { break }
+                let at = src_row * stride + (col - sx.to_i64()).to_u64() * 4
+                line.push_byte(src.read_at(at + 2))
+                line.push_byte(src.read_at(at + 1))
+                line.push_byte(src.read_at(at))
+                col = col + 1
+            }
+            out.copy_from_slice(row_base + x0.to_u64() * 3, line, 0, line.len())
+            drawn = drawn + (x1 - x0).to_u64()
         }
         row = row + 1
     }

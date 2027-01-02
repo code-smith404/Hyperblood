@@ -7,5 +7,5 @@ export PATH="$HOME/bin:$HOME/.blood/bin:$PATH"
 blood check
 blood test
 blood lint
-blood build
+blood build --release --opt 3
 python3 test/protocol_smoke.py

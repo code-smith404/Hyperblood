@@ -19,8 +19,8 @@ has not been compiled and tested.
 | 6. Backend: DRM/KMS, GBM/EGL renderer, damage, frame callbacks | headless software output + frame callbacks done; software KMS backend implemented (`native/drm.blood`): an optional seventh argument names a card node, the server probes resources/connector/encoder via `ioctl` with byte-built kernel structs, picks the preferred or largest mode, allocates/maps a dumb XRGB8888 buffer, sets CRTC and presents every commit with a page flip. The ioctl numbers and record parsing are unit-tested against libdrm's ABI (8 tests) and a missing/failed card falls back to the headless output (verified here). Not verified on hardware (no `/dev/dri`); GBM/EGL GPU rendering and damage tracking are not implemented |
 | 7. Input: evdev, keymaps, seat, pointer/keyboard routing | event decoding, key/button state, modifiers and pointer motion done as pure logic (7 tests); the seat advertises pointer and keyboard, `get_pointer`/`get_keyboard` create the child objects, and focusing a committed surface sends `wl_pointer.enter` at the pointer position plus `wl_keyboard.enter` and `modifiers`. `get_keyboard` now sends `wl_keyboard.keymap` (format `xkb_v1`, the us pc105 keymap text in a memfd passed by `SCM_RIGHTS`); focus is managed at the server with `wl_pointer.enter`/`leave` and `wl_keyboard.enter`/`leave`/`modifiers` (opcode 4), surface-local pointer coordinates, fallback to the last mapped toplevel, and one tiling strip shared by all clients in acceptance order. Device loop done: an optional sixth argument names an event device node (or a FIFO carrying `struct input_event` records); the server opens it, watches it in the poll loop, reassembles partial 24-byte records and routes each event to the focused client: `wl_pointer.motion` at surface-local 24.8 fixed coordinates, `wl_pointer.button`, `wl_pointer.axis` for wheel steps, each followed by `wl_pointer.frame`, plus `wl_keyboard.key` (evdev code + 8) for press, repeat and release and `wl_keyboard.modifiers` when the depressed/locked mask changes (Caps Lock included). Verified end to end through a FIFO in `protocol_smoke.py`. Automatic `/dev/input/event*` discovery, libinput/libudev/libseat device acquisition, pointer-follows-focus warping and a real hardware run are still missing (no `/dev/input` here) |
 | 8. Desktop components: bar, launcher, notifications, screenshots | bar, launcher, notifications and screenshot regions drawn into the output and pixel-checked (`native/font.blood`, `native/desktop.blood`); interaction lives in `native/session.blood`: Super toggles the launcher, Super+1..9 switches workspace, typing filters, arrows move the selection, Enter activates, and clicks hit-test the pills and rows. The device loop of phase 7 feeds it from a live device node or FIFO, and a replayed evdev script at startup scripts it deterministically for the pixel tests |
-| 9. Remove wlroots, Lua and `bridge.c` | Lua 5.4 removed: bridge Lua pass, `hb_lua_config`/`hb_str_free`, Blood Lua config path, build/install link and `defaults/config.lua` (now plain `defaults/config`); wlroots and `bridge.c` stay until phases 6-7 replace them |
-| 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); hardware paths and tuning pending |
+| 9. Remove wlroots, Lua and `bridge.c` | Lua 5.4 removed: bridge Lua pass, `hb_lua_config`/`hb_str_free`, Blood Lua config path, build/install link and `defaults/config.lua` (now plain `defaults/config`); wlroots and `bridge.c` stay until the native server reaches parity with the legacy session (see the gap list under Blockers): XWayland, config `exec-once` spawning and the full `bind = mods, key, action` table (spawn, close, quit, focus/swap next/prev, fullscreen, float, workspace/movetoworkspace, reload), xkb layout/variant/options and repeat settings, multi-output, window rules, and the wider protocol surface real clients expect (data device, decorations, etc.) |
+| 10. Benchmarks and tuning | headless memory/idle-CPU/commit benchmark done (`native/test/benchmark.py`); tuning done on the software path: release `--opt 3` build plus blitting straight from the mapped shm pool (no per-frame heap copy; each visible row converted into a reused line buffer and bulk-copied) took full-frame commits from 127/s (7.9 ms) to 295/s (3.4 ms) and one client's peak VmRSS from 11.4 to 7.7 MiB. Hardware paths (KMS page-flip latency, GPU) remain unmeasured |
 
 The current `main` branch still builds the wlroots compositor; the native core
 grows beside it in `native/` until it can replace a subsystem, so the project
@@ -292,34 +292,59 @@ events, with xkb keycodes, depressed/locked masks and fixed-point axis values.
 `native/test/benchmark.py` drives the built server over its socket with no
 DRM node, GPU or input device involved: it samples `/proc/<pid>/status`,
 `smaps_rollup` and `/proc/<pid>/stat`, then commits full 1280x720 ARGB8888
-frames from one `wl_shm` client. Measured in this sandbox:
+frames from one `wl_shm` client. The server is built the way `test/run.sh`
+builds it, `blood build --release --opt 3`. Measured in this sandbox:
 
 | Scenario | VmRSS | PSS | anonymous | idle CPU |
 | --- | --- | --- | --- | --- |
-| native server, no clients | 4.3 MiB | 3.1 MiB | 2.8 MiB | 0.00% (0 ticks in 3 s) |
-| one 1280x720 shm client, 200 full-frame commits | 9.9 MiB (peak 11.3) | 6.7 MiB | 6.3 MiB | - |
+| native server, no clients | 4.3 MiB | 3.2 MiB | 2.7 MiB | 0.00% (0 ticks in 3 s) |
+| one 1280x720 shm client, 200 full-frame commits | 6.3 MiB (peak 7.7) | 3.2 MiB | 2.8 MiB | - |
 
-Commit throughput: 141 full-frame commits per second (7.1 ms each), measured
-from the client's last commit to the `wl_display.sync` reply. The anonymous
-figure with a client includes the client's own 3.5 MiB shm buffer, which the
-server maps read-only for compositing.
+Commit throughput: 295 full-frame commits per second (3.4 ms each), measured
+from the client's last commit to the `wl_display.sync` reply. The server no
+longer copies the client's pixels into its own heap: the blit reads straight
+from the pool's read-only mapping, and each visible row is converted into a
+reused RGB line buffer and copied over the canvas in one bulk copy. Before
+those two changes the same benchmark measured 127 commits per second (7.9 ms),
+11.4 MiB VmRSS for the client scenario and 6.3 MiB anonymous, because every
+attach copied the 3.5 MiB frame byte-by-byte into a fresh Vec. The idle
+footprint is unchanged; the throughput more than doubles and the server's
+private anonymous set with an attached client drops to 2.8 MiB.
 
 Against the wlroots baseline (11.8 MiB VmRSS / 10.0 MiB PSS / 1.6 MiB private
 anonymous / 0.2% idle CPU with one output and no clients): the native server
 idles at about a third of the baseline's memory and below its CPU floor, and
 carries no libwlroots, libinput, glib or systemd mappings at all. It replaces
-no part of the shipped compositor yet, so this is a floor, not a win; the
-software blit is unoptimised (per-pixel byte writes) and is the obvious tuning
-target once real outputs and damage tracking exist.
+no part of the shipped compositor yet, so this is a floor, not a win. The
+remaining software cost is the per-pixel channel swizzle in the blit (the
+canvas is packed RGB for the PPM snapshot and desktop widgets); hardware KMS
+output, damage tracking and GBM/EGL would cut the work actually done per
+frame and cannot be measured here.
 
 ## Blockers and exceptions
 
 - **No DRM device or GPU in this container.** The KMS backend, atomic modesetting
   and EGL rendering cannot be verified here. They need hardware or a CI runner
   with a DRM node; the headless backend can be exercised anywhere.
-- **wlroots and `bridge.c` are not removed yet.** They are gated on phases 6-7:
-  the native server still has no DRM/KMS backend or evdev input loop, so
-  deleting the legacy compositor would leave no compositor for real sessions.
+- **wlroots and `bridge.c` are not removed yet.** Phase 6-7 blocks are mostly
+  lifted (software KMS backend and a watched evdev loop exist), but the native
+  server is not yet a drop-in replacement for a real session. Concrete gaps
+  before `bridge.c` and wlroots can be deleted:
+  - XWayland: the legacy compositor starts it and manages X11 windows; the
+    native server has no XWayland integration at all.
+  - Config actions: `defaults/config` lists `exec-once` commands and a
+    `bind = mods, key, action` table (spawn, close, quit, focus next/prev,
+    swap next/prev, fullscreen, float, workspace/movetoworkspace, reload).
+    The native server parses no config file and only implements its built-in
+    session shortcuts (Super, Super+1..9, launcher typing, arrows, Enter,
+    Escape, pointer clicks).
+  - Input: xkb layout/variant/options and key repeat settings from the config,
+    pointer focus-follows-motion and cursor-image protocol are not implemented.
+  - Outputs and windows: only one output exists; window rules, fullscreen,
+    maximising and floating windows are not in the native shell.
+  - Protocols real clients expect beyond the ones listed in phase 5 (for
+    example wl_data_device, xdg-decoration, text-input, presentation) are not
+    served yet, so common apps would not run correctly on it.
   When `libwlroots-dev` is installed (it is available on Debian 12 and was
   installed in this sandbox), the legacy build and its 44 tests run here; only
   the hardware paths remain unverifiable.
