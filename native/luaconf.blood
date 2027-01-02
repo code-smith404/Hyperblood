@@ -5,7 +5,8 @@
 // write in their config: `--` comments, string and number literals with `..`
 // concatenation, `local` variables, numeric `for` loops, `tostring`,
 // `os.getenv`, `bind(...)` (either three/four arguments or one Hyprland-style
-// line), `exec_once(...)`, and assignments to the config globals. It does not
+// line), `exec_once(...)`, `window_rule(...)`, `output(...)`, `true`/`false`
+// and assignments to the config globals. It does not
 // aim to be a general Lua: there are no tables as user values, functions,
 // conditionals or metatables. Each statement becomes one plain config line,
 // which config.blood then validates with the ordinary parser, so Lua and plain
@@ -301,9 +302,12 @@ fn parse_term(mut st: Lua) -> str {
         advance(mut st)
         return ""
     }
-    // Identifier: variable, tostring(expr) or os.getenv(expr).
+    // Identifier: boolean literal, variable, tostring(expr) or os.getenv(expr).
     let name = st.toks[st.pos].text.clone()
     advance(mut st)
+    if (name == "true" || name == "false") && find_var(st, name).is_none() {
+        return if name == "true" { "1" } else { "0" }
+    }
     if name == "tostring" && tok_is(st, "(") {
         advance(mut st)
         let v = parse_expr(mut st)
@@ -359,6 +363,54 @@ fn emit_bind_call(mut st: Lua) -> bool {
     } else {
         false
     }
+}
+
+/// Join call arguments with `", "` so `window_rule("float", "class:foot")`
+/// and `window_rule("float, class:foot")` both produce the rule line.
+fn join_args(args: Vec<str>) -> str {
+    let out: Vec<u8> = []
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push_byte(44)
+            out.push_byte(32)
+        }
+        let a = args[i]
+        for k in 0..a.len() { out.push_byte(a.byte(k)) }
+    }
+    out.into_str_lossy()
+}
+
+fn emit_rule_call(mut st: Lua) {
+    let args = parse_args(mut st)
+    if args.len() == 0 {
+        syntax_error(mut st)
+        return
+    }
+    push_line(mut st, concat("windowrule = ", join_args(args)))
+}
+
+/// `output("DP-2", "800x600+1280+0")` or `output("DP-2", 800, 600, 1280, 0)`.
+fn emit_output_call(mut st: Lua) {
+    let args = parse_args(mut st)
+    if args.len() == 2 {
+        let line = concat("output = ", args[0].clone())
+        let line = concat(line, ", ")
+        push_line(mut st, concat(line, args[1].clone()))
+        return
+    }
+    if args.len() == 5 {
+        let line = concat("output = ", args[0].clone())
+        let line = concat(line, ", ")
+        let line = concat(line, args[1].clone())
+        let line = concat(line, "x")
+        let line = concat(line, args[2].clone())
+        let line = concat(line, "+")
+        let line = concat(line, args[3].clone())
+        let line = concat(line, "+")
+        push_line(mut st, concat(line, args[4].clone()))
+        return
+    }
+    syntax_error(mut st)
 }
 
 fn exec_statement(mut st: Lua) -> bool {
@@ -452,6 +504,18 @@ fn exec_statement(mut st: Lua) -> bool {
         }
         return true
     }
+    if (word == "window_rule" || word == "windowrule") && st.pos + 1 < st.toks.len() && st.toks[st.pos + 1].text == "(" {
+        advance(mut st)
+        advance(mut st)
+        emit_rule_call(mut st)
+        return true
+    }
+    if word == "output" && st.pos + 1 < st.toks.len() && st.toks[st.pos + 1].text == "(" {
+        advance(mut st)
+        advance(mut st)
+        emit_output_call(mut st)
+        return true
+    }
     // Global assignment: name = expr. The loop variable is set first so an
     // expression inside the body sees it.
     if st.pos + 1 < st.toks.len() && st.toks[st.pos + 1].text == "=" {
@@ -524,4 +588,28 @@ test "lua comments, escapes and missing values are handled" {
     // Two unknown identifiers, and `gaps = local_missing` resolved to "".
     assert errors == 2
     assert lines[1] == "gaps = "
+}
+
+test "lua window rules, outputs and booleans compile to config lines" {
+    let env: Vec<(str, str)> = []
+    let text = "window_rule(\"float\", \"class:^foot$\")\nwindow_rule(\"fullscreen, title:Video\")\nwindowrule(\"workspace \" .. 2, \"monitor \" .. 1, \"class:term\")\nxwayland = true\noutput(\"HEADLESS-2\", \"800x600+1280+0\")\nlocal w = 1024\noutput(\"DP-3\", w, 768, 2080, 0)\nlocal on = false\nkb_repeat = { 20, 500 }\n"
+    let (lines, errors) = to_lines(text, env)
+    assert errors == 0
+    assert lines.len() == 7
+    assert lines[0] == "windowrule = float, class:^foot$"
+    assert lines[1] == "windowrule = fullscreen, title:Video"
+    assert lines[2] == "windowrule = workspace 2, monitor 1, class:term"
+    assert lines[3] == "xwayland = 1"
+    assert lines[4] == "output = HEADLESS-2, 800x600+1280+0"
+    assert lines[5] == "output = DP-3, 1024x768+2080+0"
+    assert lines[6] == "kb_repeat = 20 500"
+}
+
+test "lua rule and output calls validate their argument counts" {
+    let env: Vec<(str, str)> = []
+    let text = "window_rule()\noutput(\"ONLY\")\noutput(\"A\", 1, 2)\nwindowrule(\"float\", \"title:x\")\n"
+    let (lines, errors) = to_lines(text, env)
+    assert errors == 3
+    assert lines.len() == 1
+    assert lines[0] == "windowrule = float, title:x"
 }

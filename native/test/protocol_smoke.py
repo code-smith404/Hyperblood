@@ -121,6 +121,9 @@ def connect(path):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(5.0)
     sock.connect(path)
+    # File descriptors are reused: a fresh socket must not inherit buffered
+    # bytes left behind by an earlier socket that had the same fd number.
+    _STREAM.pop(sock.fileno(), None)
     return sock
 
 
@@ -1668,6 +1671,227 @@ def run_lua_config(binary, failures):
                 server.communicate()
 
 
+def run_rules_outputs(binary, failures):
+    """Lua outputs + window rules: multi-monitor canvas, float/fullscreen/monitor/workspace rules."""
+    runtime = tempfile.mkdtemp(prefix="hyperblood-rules-")
+    path = os.path.join(runtime, "wayland-7")
+    snapshot = os.path.join(runtime, "rules.ppm")
+    fifo = os.path.join(runtime, "input.fifo")
+    os.mkfifo(fifo)
+    cfg = os.path.join(runtime, "hyperblood.lua")
+    with open(cfg, "w") as fh:
+        fh.write(
+            "-- outputs and window rules in the pure-Blood Lua subset\n"
+            "gaps = 10\n"
+            "output(\"HEADLESS-1\", 800, 600, 0, 0)\n"
+            "output(\"HEADLESS-2\", \"640x480+800+0\")\n"
+            "window_rule(\"float\", \"class:^floater$\")\n"
+            "window_rule(\"monitor 1\", \"class:^slot$\")\n"
+            "window_rule(\"fullscreen, monitor 1\", \"title:^Big$\")\n"
+            "window_rule(\"workspace 2\", \"class:^away$\")\n"
+            "bind(\"SUPER\", \"2\", \"workspace 2\")\n"
+            "bind(\"SUPER SHIFT\", \"Q\", \"quit\")\n"
+        )
+    writer = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    server = subprocess.Popen([binary, path, snapshot, "", "0,0,0,0", "", fifo, "", cfg],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def put_string(text):
+        raw = text.encode() + b"\0"
+        return struct.pack("<I", len(raw)) + raw + b"\0" * ((-len(raw)) % 4)
+
+    def make_client(label, color, app_id, title, probe_outputs=False):
+        """Connect, bind the globals, map one 16x16 toplevel and return its configure size."""
+        sock = connect(path)
+        sock.sendall(pack_msg(1, 1, struct.pack("<I", 2)))
+        outputs = []
+        seen = {}
+        for _ in range(7):
+            obj, opcode, body = read_msg(sock)
+            if obj != 2 or opcode != 0:
+                failures.append(f"rules: {label}: unexpected registry event {obj}.{opcode}")
+                break
+            name, interface, version = parse_global(body)
+            seen.setdefault(interface, []).append((name, version))
+            if interface == "wl_output":
+                outputs.append(name)
+        if outputs != [4, 40]:
+            failures.append(f"rules: {label}: output globals {outputs} != [4, 40]")
+        expected = {"wl_compositor": [(1, 4)], "wl_shm": [(2, 1)], "wl_seat": [(3, 7)],
+                    "wl_output": [(4, 3), (40, 3)], "xdg_wm_base": [(5, 6)],
+                    "zwlr_layer_shell_v1": [(6, 4)]}
+        if seen != expected:
+            failures.append(f"rules: {label}: globals {seen} != {expected}")
+        bind(sock, 1, "wl_compositor", 4, 3)
+        bind(sock, 5, "xdg_wm_base", 6, 22)
+        bind_shm(sock, 2, 26, failures, label)
+        if probe_outputs:
+            info = {}
+            for global_name, obj_id in ((4, 44), (40, 45)):
+                bind(sock, global_name, "wl_output", 3, obj_id)
+                events = []
+                for _ in range(4):
+                    o, op, body = read_msg(sock)
+                    if o != obj_id:
+                        failures.append(f"rules: {label}: output {global_name} event on {o}.{op}")
+                        break
+                    events.append((op, body))
+                geo = [b for (op, b) in events if op == 0]
+                mode = [b for (op, b) in events if op == 1]
+                if not geo or not mode:
+                    failures.append(f"rules: {label}: output {global_name} events {[op for op, _ in events]}")
+                    continue
+                gx, gy = struct.unpack_from("<ii", geo[0], 0)
+                _, mw, mh = struct.unpack_from("<III", mode[0], 0)
+                info[global_name] = (gx, gy, mw, mh)
+            if info.get(4) != (0, 0, 800, 600):
+                failures.append(f"rules: primary output description {info.get(4)} != (0, 0, 800, 600)")
+            if info.get(40) != (800, 0, 640, 480):
+                failures.append(f"rules: second output description {info.get(40)} != (800, 0, 640, 480)")
+        fd = make_pool(1024)
+        try:
+            r, g, b = color
+            os.pwrite(fd, bytes([b, g, r, 0xFF]) * 256, 0)
+            pool = struct.pack("<I", 27) + struct.pack("<i", fd) + struct.pack("<i", 1024)
+            send_with_fd(sock, pack_msg(26, 0, pool), fd)
+        finally:
+            os.close(fd)
+        # One write so the server sees creation, title and app_id in the same
+        # batch: the window rules are then evaluated before its first configure.
+        sock.sendall(
+            pack_msg(27, 0, struct.pack("<IiiiiI", 28, 0, 16, 16, 64, 0))
+            + pack_msg(3, 0, struct.pack("<I", 40))
+            + pack_msg(22, 2, struct.pack("<II", 41, 40))
+            + pack_msg(41, 1, struct.pack("<I", 42))
+            + pack_msg(42, 2, put_string(title))
+            + pack_msg(42, 3, put_string(app_id))
+        )
+        return sock
+
+    def commit(sock):
+        sock.sendall(pack_msg(40, 1, struct.pack("<Iii", 28, 0, 0)))
+        sock.sendall(pack_msg(40, 2, struct.pack("<iiii", 0, 0, 16, 16)))
+        sock.sendall(pack_msg(40, 6))
+
+    def read_configure(sock, label, timeout=3.0):
+        """Drain events until the toplevel configure arrives, acking the xdg_surface configure."""
+        sizes = []
+        sock.settimeout(timeout)
+        try:
+            while True:
+                obj, opcode, body = read_msg(sock)
+                if (obj, opcode) == (42, 0):
+                    sizes.append(struct.unpack_from("<II", body, 0))
+                    break
+                if (obj, opcode) == (41, 0):
+                    serial = struct.unpack_from("<I", body, 0)[0]
+                    sock.sendall(pack_msg(41, 4, struct.pack("<I", serial)))
+        except (TimeoutError, socket.timeout):
+            pass
+        sock.settimeout(5.0)
+        return sizes
+
+    def snap():
+        time.sleep(0.15)
+        width, height, pixels = parse_ppm(snapshot)
+        return width, height, pixels
+
+    sockets = []
+    try:
+        if not wait_for_socket(path):
+            failures.append("rules: server never created its socket")
+            return
+        red, green, blue, yellow, magenta = (200, 0, 0), (0, 200, 0), (0, 0, 200), (200, 200, 0), (200, 0, 200)
+
+        # A: plain tiled window on monitor 0: 800x600 minus 10px gaps.
+        a = make_client("A", red, "main", "Main", probe_outputs=True)
+        sockets.append(a)
+        sizes = read_configure(a, "A")
+        commit(a)
+        if sizes != [(780, 580)]:
+            failures.append(f"rules: A configure {sizes} != [(780, 580)]")
+
+        # B: monitor 1 rule, tiled in that monitor's area.
+        b = make_client("B", green, "slot", "Slot")
+        sockets.append(b)
+        sizes = read_configure(b, "B")
+        commit(b)
+        if sizes != [(620, 460)]:
+            failures.append(f"rules: B (monitor 1 rule) configure {sizes} != [(620, 460)]")
+
+        # C: float rule: 60% of monitor 0.
+        c = make_client("C", blue, "floater", "Floater")
+        sockets.append(c)
+        sizes = read_configure(c, "C")
+        commit(c)
+        if sizes != [(480, 360)]:
+            failures.append(f"rules: C (float rule) configure {sizes} != [(480, 360)]")
+
+        # D: fullscreen on monitor 1.
+        d = make_client("D", yellow, "bigapp", "Big")
+        sockets.append(d)
+        sizes = read_configure(d, "D")
+        commit(d)
+        if sizes != [(640, 480)]:
+            failures.append(f"rules: D (fullscreen monitor 1 rule) configure {sizes} != [(640, 480)]")
+
+        width, height, pixels = snap()
+        if (width, height) != (1440, 600):
+            failures.append(f"rules: canvas {width}x{height} != 1440x600")
+        else:
+            for label, (x, y), want in (
+                ("A on monitor 0", (15, 15), red),
+                ("B on monitor 1", (820, 20), green),
+                ("C floating", (165, 125), blue),
+                ("D fullscreen on monitor 1", (805, 5), yellow),
+            ):
+                got = pixel_at(pixels, width, x, y)
+                if got != want:
+                    failures.append(f"rules: pixel for {label} at ({x},{y}) {got} != {want}")
+
+        # E: workspace 2 rule holds the window off the active workspace until
+        # the Super+2 binding switches.
+        e = make_client("E", magenta, "away", "Away")
+        sockets.append(e)
+        sizes = read_configure(e, "E", timeout=0.4)
+        if sizes:
+            failures.append(f"rules: E (workspace 2 rule) configured on ws 1 with {sizes}")
+        os.write(writer, b"".join([
+            input_event(1, 125, 1), input_event(1, 3, 1),
+            input_event(1, 3, 0), input_event(1, 125, 0)]))
+        sizes = read_configure(e, "E", timeout=3.0)
+        commit(e)
+        if sizes != [(780, 580)]:
+            failures.append(f"rules: E after workspace 2 switch {sizes} != [(780, 580)]")
+        width, height, pixels = snap()
+        if (width, height) == (1440, 600):
+            got = pixel_at(pixels, width, 15, 15)
+            if got != magenta:
+                failures.append(f"rules: workspace 2 pixel {got} != {magenta}")
+
+        os.write(writer, b"".join([
+            input_event(1, 125, 1), input_event(1, 42, 1), input_event(1, 16, 1),
+            input_event(1, 16, 0), input_event(1, 42, 0), input_event(1, 125, 0)]))
+        try:
+            server.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            failures.append("rules: SUPER+SHIFT+Q did not stop the server")
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        os.close(writer)
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.communicate()
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "display")
@@ -1693,6 +1917,7 @@ def main():
         run_device(binary, failures)
         run_config(binary, failures)
         run_lua_config(binary, failures)
+        run_rules_outputs(binary, failures)
         time.sleep(0.05)
         run_screenshot(binary, failures)
     finally:
@@ -1717,7 +1942,8 @@ def main():
           " cross-client tiling,"
           " desktop bar/launcher/notifications, screenshot region,"
           " scripted input replay, live evdev device routing, config bindings/exec-once,"
-          " Lua config keymap/exec/spawn/quit")
+          " Lua config keymap/exec/spawn/quit, Lua outputs/rules"
+          " (float, fullscreen, monitor, workspace, multi-output canvas)")
     return 0
 
 

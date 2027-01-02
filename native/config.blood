@@ -17,6 +17,16 @@ pub const KB_MAX: u64 = 32
 pub const KBOPT_MAX: u64 = 96
 pub const GAP_MIN: i32 = 0
 pub const GAP_MAX: i32 = 64
+pub const MAX_RULES: u64 = 32
+pub const MAX_OUTPUTS: u64 = 4
+pub const RULE_PAT_MAX: u64 = 64
+pub const OUT_NAME_MAX: u64 = 24
+
+// Window-rule action bits carried in Rule.act.
+pub const RULE_FLOAT: u32 = 1
+pub const RULE_FULLSCREEN: u32 = 2
+pub const RULE_WS: u32 = 4
+pub const RULE_MONITOR: u32 = 8
 
 // Action codes. `ACT_WS` and `ACT_MOVE_WS` carry the workspace number (1..9)
 // in the binding's `arg` field.
@@ -51,6 +61,31 @@ pub struct Exec {
     cmd_len: u32,
 }
 
+/// One window rule: an action bitmask plus optional case-insensitive class
+/// and title patterns. `^` and `$` anchor the start and end of a pattern;
+/// otherwise it matches anywhere in the string.
+pub struct Rule {
+    act: u32,
+    ws: u32,
+    monitor: u32,
+    class: [u8; 64],
+    class_len: u32,
+    title: [u8; 64],
+    title_len: u32,
+}
+
+/// A configured output for the multi-output headless canvas: name, pixel size
+/// and its top-left corner in the global layout.
+@derive(Copy)
+pub struct MonitorCfg {
+    name: [u8; 24],
+    name_len: u32,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+}
+
 /// The parsed configuration. `binds` and `execs` are owned; the keyboard
 /// fields are kept verbatim for the xkb keymap.
 pub struct Config {
@@ -59,6 +94,9 @@ pub struct Config {
     repeat_delay: i32,
     binds: Vec<Binding>,
     execs: Vec<Exec>,
+    rules: Vec<Rule>,
+    outputs: Vec<MonitorCfg>,
+    xwayland: bool,
     kb_layout: [u8; 32],
     kb_layout_len: u32,
     kb_variant: [u8; 32],
@@ -77,6 +115,9 @@ pub fn empty() -> Config {
         repeat_delay: 600,
         binds: Vec.new(),
         execs: Vec.new(),
+        rules: Vec.new(),
+        outputs: Vec.new(),
+        xwayland: false,
         kb_layout: [0; 32],
         kb_layout_len: 0,
         kb_variant: [0; 32],
@@ -504,6 +545,127 @@ fn trimmed(s: str, from: u64, to: u64) -> str {
     v.into_str_lossy()
 }
 
+/// Copy `s[from..to]` into a 64-byte pattern buffer.
+fn copy_pat(s: str, from: u64, to: u64) -> ([u8; 64], u32) {
+    let out: [u8; 64] = [0; 64]
+    let n = if to > from { to - from } else { 0 }
+    if n > RULE_PAT_MAX { n = RULE_PAT_MAX }
+    for k in 0..n {
+        out[k] = s.byte(from + k)
+    }
+    (out, n.to_u32())
+}
+
+/// `windowrule = float, class:foot` / `workspace 2, title:^editor`.
+/// Actions: float, fullscreen, workspace N (1..9), monitor N (0..3).
+/// Selectors: class:PATTERN and/or title:PATTERN.
+fn parse_rule(mut c: Config, s: str, from: u64, to: u64) -> bool {
+    if c.rules.len() >= MAX_RULES { return false }
+    let act: u32 = 0
+    let ws: u32 = 0
+    let monitor: u32 = 0
+    let mut_class: [u8; 64] = [0; 64]
+    let class_len: u32 = 0
+    let mut_title: [u8; 64] = [0; 64]
+    let title_len: u32 = 0
+    let pos = from
+    loop {
+        if pos > to { break }
+        let comma = match find(s, pos, to, 44) {
+            .Some(v) => v,
+            .None => to,
+        }
+        let (a, b) = trim(s, pos, comma)
+        if b > a {
+            if b - a > 6 && same(s, a, a + 6, "class:") {
+                let (buf, n) = copy_pat(s, a + 6, b)
+                for k in 0..64 { mut_class[k] = buf[k] }
+                class_len = n
+            } else if b - a > 6 && same(s, a, a + 6, "title:") {
+                let (buf, n) = copy_pat(s, a + 6, b)
+                for k in 0..64 { mut_title[k] = buf[k] }
+                title_len = n
+            } else if same(s, a, b, "float") {
+                act = act | RULE_FLOAT
+            } else if same(s, a, b, "fullscreen") {
+                act = act | RULE_FULLSCREEN
+            } else {
+                // `workspace N` and `monitor N`: keyword, separator, number.
+                let sep = match find(s, a, b, 32) {
+                    .Some(v) => v,
+                    .None => match find(s, a, b, 9) {
+                        .Some(v) => v,
+                        .None => b,
+                    },
+                }
+                let (ta, tb) = trim(s, sep, b)
+                if same(s, a, sep, "workspace") {
+                    let n = parse_uint(s, ta, tb)
+                    if n < 1 || n > 9 { return false }
+                    act = act | RULE_WS
+                    ws = n.to_u32()
+                } else if same(s, a, sep, "monitor") {
+                    let n = parse_uint(s, ta, tb)
+                    if n < 0 || n >= MAX_OUTPUTS.to_i64() { return false }
+                    act = act | RULE_MONITOR
+                    monitor = n.to_u32()
+                } else {
+                    return false
+                }
+            }
+        }
+        if comma >= to { break }
+        pos = comma + 1
+    }
+    let has_selector = class_len > 0 || title_len > 0
+    if act == 0 || !has_selector { return false }
+    let out = Rule {
+        act: act,
+        ws: ws,
+        monitor: monitor,
+        class: mut_class,
+        class_len: class_len,
+        title: mut_title,
+        title_len: title_len,
+    }
+    c.rules.push(out)
+    true
+}
+
+/// `output = HEADLESS-2, 800x600+1280+0`: extra output for the multi-output
+/// headless layout. The name allows letters, digits, `_` and `-`.
+fn parse_output(mut c: Config, s: str, from: u64, to: u64) -> bool {
+    if c.outputs.len() >= MAX_OUTPUTS { return false }
+    let .Some(comma) = find(s, from, to, 44) else { return false }
+    let (na, nb) = trim(s, from, comma)
+    let (sa, sb) = trim(s, comma + 1, to)
+    if na >= nb || nb - na > OUT_NAME_MAX { return false }
+    for k in na..nb {
+        let ch = s.byte(k)
+        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45
+        if !ok { return false }
+    }
+    let .Some(xw) = find(s, sa, sb, 120) else { return false } // 'x'
+    let .Some(p1) = find(s, xw + 1, sb, 43) else { return false } // '+'
+    let .Some(p2) = find(s, p1 + 1, sb, 43) else { return false }
+    let w = parse_uint(s, sa, xw)
+    let h = parse_uint(s, xw + 1, p1)
+    let x = parse_uint(s, p1 + 1, p2)
+    let y = parse_uint(s, p2 + 1, sb)
+    if w < 1 || w > 8192 || h < 1 || h > 8192 || x < 0 || x > 8192 || y < 0 || y > 8192 { return false }
+    let name: [u8; 24] = [0; 24]
+    for k in 0..(nb - na) { name[k] = s.byte(na + k) }
+    c.outputs.push(MonitorCfg {
+        name: name,
+        name_len: (nb - na).to_u32(),
+        width: w.to_u32(),
+        height: h.to_u32(),
+        x: x.to_i32(),
+        y: y.to_i32(),
+    })
+    true
+}
+
 fn parse_line(mut c: Config, s: str, from: u64, to: u64) {
     let (a, b) = trim(s, from, to)
     if a >= b { return }
@@ -558,6 +720,22 @@ fn parse_line(mut c: Config, s: str, from: u64, to: u64) {
         }
     } else if same(s, ka, kb, "bind") {
         parse_bind(mut c, s, va, vb)
+    } else if same(s, ka, kb, "windowrule") {
+        parse_rule(mut c, s, va, vb)
+    } else if same(s, ka, kb, "output") {
+        parse_output(mut c, s, va, vb)
+    } else if same(s, ka, kb, "xwayland") {
+        let on_val = same(s, va, vb, "1") || same(s, va, vb, "on") || same(s, va, vb, "true")
+        let off_val = same(s, va, vb, "0") || same(s, va, vb, "off") || same(s, va, vb, "false")
+        if on_val {
+            c.xwayland = true
+            true
+        } else if off_val {
+            c.xwayland = false
+            true
+        } else {
+            false
+        }
     } else {
         false
     }
@@ -582,6 +760,95 @@ pub fn parse(text: str) -> Config {
         if i < len { i = i + 1 }
     }
     c
+}
+
+pub fn rule_count(c: Config) -> u64 { c.rules.len() }
+pub fn rule_act(c: Config, i: u64) -> u32 { c.rules[i].act }
+pub fn rule_ws(c: Config, i: u64) -> u32 { c.rules[i].ws }
+pub fn rule_monitor(c: Config, i: u64) -> u32 { c.rules[i].monitor }
+
+fn field_text(buf: [u8; 64], len: u32) -> str {
+    let out: Vec<u8> = []
+    for k in 0..len.to_u64() { out.push_byte(buf[k]) }
+    out.into_str_lossy()
+}
+
+fn ch_lower(ch: u8) -> u8 { if ch >= 65 && ch <= 90 { ch + 32 } else { ch } }
+
+fn eq_ci_range(a: str, af: u64, b: str, bf: u64, n: u64) -> bool {
+    for k in 0..n {
+        if ch_lower(a.byte(af + k)) != ch_lower(b.byte(bf + k)) { return false }
+    }
+    true
+}
+
+/// Match one rule pattern against `text`. Empty pattern matches anything;
+/// leading `^` anchors the start, trailing `$` anchors the end, otherwise the
+/// match is a case-insensitive substring.
+fn pattern_match(pat: str, text: str) -> bool {
+    if pat.len() == 0 { return true }
+    let start_anchor = pat.byte(0) == 94 // '^'
+    let end_anchor = pat.byte(pat.len() - 1) == 36 // '$'
+    let from: u64 = if start_anchor { 1 } else { 0 }
+    let to: u64 = if end_anchor && pat.len() > from { pat.len() - 1 } else { pat.len() }
+    let core = to - from
+    if core == 0 { return true }
+    if core > text.len() { return false }
+    if start_anchor && end_anchor {
+        return core == text.len() && eq_ci_range(pat, from, text, 0, core)
+    }
+    if start_anchor {
+        return eq_ci_range(pat, from, text, 0, core)
+    }
+    if end_anchor {
+        return eq_ci_range(pat, from, text, text.len() - core, core)
+    }
+    let last = text.len() - core
+    let i: u64 = 0
+    loop {
+        if i > last { break }
+        if eq_ci_range(pat, from, text, i, core) { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Does rule `i` match a window with this app_id/class and title? Every
+/// selector present on the rule must match; a rule with only a class ignores
+/// the title and vice versa.
+pub fn rule_matches(c: Config, i: u64, class_text: str, title_text: str) -> bool {
+    let r = c.rules[i]
+    if r.class_len == 0 && r.title_len == 0 { return false }
+    if r.class_len > 0 && !pattern_match(field_text(r.class, r.class_len), class_text) { return false }
+    if r.title_len > 0 && !pattern_match(field_text(r.title, r.title_len), title_text) { return false }
+    true
+}
+
+pub fn output_count(c: Config) -> u64 { c.outputs.len() }
+pub fn output_at(c: Config, i: u64) -> MonitorCfg { c.outputs[i] }
+
+/// Build a monitor description from a name, pixel size and canvas origin.
+pub fn make_output(name: str, w: u32, h: u32, x: i32, y: i32) -> MonitorCfg {
+    let buf: [u8; 24] = [0; 24]
+    let n: u64 = 0
+    for k in 0..name.len() {
+        if k >= OUT_NAME_MAX { break }
+        buf[k] = name.byte(k)
+        n = k + 1
+    }
+    MonitorCfg { name: buf, name_len: n.to_u32(), width: w, height: h, x: x, y: y }
+}
+
+/// Same monitor at a different pixel size (a real KMS mode overrides the
+/// configured or default size of the first output).
+pub fn output_resized(m: MonitorCfg, w: u32, h: u32) -> MonitorCfg {
+    MonitorCfg { name: m.name, name_len: m.name_len, width: w, height: h, x: m.x, y: m.y }
+}
+
+pub fn output_name(m: MonitorCfg) -> str {
+    let out: Vec<u8> = []
+    for k in 0..m.name_len.to_u64() { out.push_byte(m.name[k]) }
+    out.into_str_lossy()
 }
 
 /// Layout and variant names end up inside an xkb include string, so keep
@@ -877,4 +1144,47 @@ test "lua syntax errors count as config errors without dropping good lines" {
     assert exec_count(c) == 1
     assert c.binds.len() == 1
     assert c.errors == 1
+}
+
+test "window rules parse actions and class/title selectors" {
+    let c = parse("windowrule = float, class:^foot$\nwindowrule = fullscreen, title:Video\nwindowrule = workspace 3, monitor 1, class:term, title:shell\n")
+    assert c.errors == 0
+    assert rule_count(c) == 3
+    assert rule_act(c, 0) == RULE_FLOAT
+    assert rule_matches(c, 0, "foot", "anything")
+    assert !rule_matches(c, 0, "foot-extra", "x")
+    assert rule_act(c, 1) == RULE_FULLSCREEN
+    assert rule_matches(c, 1, "mpv", "my Video player")
+    assert !rule_matches(c, 1, "mpv", "audio")
+    assert rule_act(c, 2) == (RULE_WS | RULE_MONITOR)
+    assert rule_ws(c, 2) == 3 && rule_monitor(c, 2) == 1
+    assert rule_matches(c, 2, "term", "a shell window")
+    assert !rule_matches(c, 2, "term", "browser")
+    assert !rule_matches(c, 2, "editor", "a shell window")
+}
+
+test "bad window rules are counted and skipped" {
+    let c = parse("windowrule = float\nwindowrule = float, class:\nwindowrule = dance, class:foot\nwindowrule = workspace 12, class:foot\nwindowrule = monitor 9, class:foot\nwindowrule = float, class:ok\n")
+    assert c.errors == 5
+    assert rule_count(c) == 1
+    assert rule_matches(c, 0, "ok", "")
+}
+
+test "outputs parse names, sizes and offsets" {
+    let c = parse("output = HEADLESS-1, 1280x720+0+0\noutput = DP-2, 800x600+1280+0\nxwayland = on\n")
+    assert c.errors == 0
+    assert output_count(c) == 2
+    let m0 = output_at(c, 0)
+    let m1 = output_at(c, 1)
+    assert output_name(m0) == "HEADLESS-1"
+    assert m0.width == 1280 && m0.height == 720 && m0.x == 0 && m0.y == 0
+    assert output_name(m1) == "DP-2"
+    assert m1.width == 800 && m1.height == 600 && m1.x == 1280 && m1.y == 0
+    assert c.xwayland
+    let bad = parse("output = BAD NAME, 10x10+0+0\noutput = X, 0x10+0+0\noutput = Y, 10x10\nxwayland = maybe\n")
+    assert bad.errors == 4
+    assert output_count(bad) == 0
+    assert !bad.xwayland
+    let off = parse("xwayland = 0\n")
+    assert off.errors == 0 && !off.xwayland
 }

@@ -57,6 +57,8 @@ pub const GLOBAL_SEAT: u32 = 3
 pub const GLOBAL_OUTPUT: u32 = 4
 pub const GLOBAL_XDG_SHELL: u32 = 5
 pub const GLOBAL_LAYER_SHELL: u32 = 6
+/// Extra wl_output globals for configured monitors 1..3 (names 40, 41, 42).
+pub const GLOBAL_OUTPUT_EXTRA: u32 = 40
 
 // wl_seat capability bits.
 pub const CAP_POINTER: u32 = 1
@@ -184,6 +186,10 @@ struct Toplevel {
     rank: u64,
     floating: bool,
     fullscreen: bool,
+    app_id: [u8; 64],
+    app_id_len: u32,
+    monitor: u32,
+    rules_applied: bool,
 }
 
 @derive(Copy)
@@ -200,6 +206,7 @@ struct Slot {
     raw: i32,
     index: u64,
     rank: u64,
+    mon: u64,
 }
 
 @derive(Copy)
@@ -289,6 +296,8 @@ pub struct Output {
     mods_sent: u32,
     locked_sent: u32,
     kms: drm.Kms,
+    /// The configured (or default) monitors; the canvas is their bounding box.
+    monitors: Vec<config.MonitorCfg>,
     cfg: config.Config,
     cfg_path: str,
     quit: bool,
@@ -389,15 +398,58 @@ pub fn serve(path: str, snapshot: str, desktop_mask: u32, shot: desktop.Rect, ke
     }
 }
 
+/// The monitors this session draws: every `output =` line in order, or one
+/// 1280x720 headless output when none is configured. The first monitor takes
+/// the KMS mode when a real card is driving an output.
+fn build_monitors(cfg: config.Config, kms: drm.Kms) -> Vec<config.MonitorCfg> {
+    let list: Vec<config.MonitorCfg> = []
+    for i in 0..config.output_count(cfg) {
+        list.push(config.output_at(cfg, i))
+    }
+    if list.len() == 0 {
+        let w: u32 = if kms.ready { kms.width } else { OUTPUT_WIDTH }
+        let h: u32 = if kms.ready { kms.height } else { OUTPUT_HEIGHT }
+        list.push(config.make_output("HEADLESS-1", w, h, 0, 0))
+    } else if kms.ready {
+        let first = list[0]
+        list.set(0, config.output_resized(first, kms.width, kms.height)) ?? ()
+    }
+    list
+}
+
+/// Width and height of the bounding box of all monitors.
+fn canvas_size(monitors: Vec<config.MonitorCfg>) -> (u32, u32) {
+    let w: u32 = 1
+    let h: u32 = 1
+    for i in 0..monitors.len() {
+        let m = monitors[i]
+        let right = if m.x > 0 { m.x.to_u32() + m.width } else { m.width }
+        let bottom = if m.y > 0 { m.y.to_u32() + m.height } else { m.height }
+        if right > w { w = right }
+        if bottom > h { h = bottom }
+    }
+    (w, h)
+}
+
+/// The monitor at index `i`, clamped to the last one.
+fn monitor_at(monitors: Vec<config.MonitorCfg>, i: u32) -> config.MonitorCfg {
+    if monitors.len() == 0 { return config.make_output("HEADLESS-1", OUTPUT_WIDTH, OUTPUT_HEIGHT, 0, 0) }
+    let last = monitors.len() - 1
+    let idx: u64 = if i.to_u64() > last { last } else { i.to_u64() }
+    monitors[idx]
+}
+
 fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buffer, snapshot: str, desktop_mask: u32, shot: desktop.Rect, keys: str, device: str, card: str, config_path: str) -> Option<std.sys.IoError>
     needs { std.sys.Stdio, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, transport.Socket, transport.Memory, drm.Control, spawn.Proc, std.Unsafe } {
     let s = Server { clients: Vec.new_linear<Client>(), next_seq: 1 }
     defer close_server(move s)
-    // A card that probes and modesets decides the output size; anything else
-    // keeps the 1280x720 headless canvas.
+    // The configured monitors (or one 1280x720 headless output) form the
+    // canvas: every monitor's rectangle is placed at its configured offset and
+    // the canvas is the bounding box. A KMS card that probes and modesets
+    // overrides the size of the first monitor.
     let kms = drm.open(card)
-    let out_w: u32 = if kms.ready { kms.width } else { OUTPUT_WIDTH }
-    let out_h: u32 = if kms.ready { kms.height } else { OUTPUT_HEIGHT }
+    let monitors = build_monitors(load_config(config_path), kms)
+    let (out_w, out_h) = canvas_size(monitors)
     let out = Output {
         width: out_w,
         height: out_h,
@@ -422,6 +474,7 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         mods_sent: 0,
         locked_sent: 0,
         kms: kms,
+        monitors: monitors,
         cfg: load_config(config_path),
         cfg_path: config_path.clone(),
         quit: false,
@@ -442,6 +495,10 @@ fn run(listener: std.os.Fd, mut poll: std.sys.Poller, mut buffer: transport.Buff
         stop_device(mut dev, mut poll)
     }
     std.sys.Stdio.write_out("native wayland server ready\n") ?? ()
+    for i in 0..out.monitors.len() {
+        let mon_name = config.output_name(out.monitors[i])
+        std.sys.Stdio.write_out("output $mon_name\n") ?? ()
+    }
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     let stopped: Option<std.sys.IoError> = loop {
         let failed: Option<std.sys.IoError> = try {
@@ -845,6 +902,10 @@ fn set_toplevel_rank(mut s: Server, raw: i32, surface: u32, rank: u64) {
             rank: rank,
             floating: t.floating,
             fullscreen: t.fullscreen,
+            app_id: t.app_id,
+            app_id_len: t.app_id_len,
+            monitor: t.monitor,
+            rules_applied: t.rules_applied,
         }) ?? ()
     }
     s.clients.push_linear(Client {
@@ -909,6 +970,10 @@ fn toggle_fullscreen(mut s: Server, mut out: Output) {
             rank: t.rank,
             floating: false,
             fullscreen: !t.fullscreen,
+            app_id: t.app_id,
+            app_id_len: t.app_id_len,
+            monitor: t.monitor,
+            rules_applied: t.rules_applied,
         }) ?? ()
         out.layout = true
     }
@@ -953,12 +1018,17 @@ fn toggle_float(mut s: Server, mut out: Output) needs { std.os.Libc } {
                 rank: t.rank,
                 floating: false,
                 fullscreen: t.fullscreen,
+                app_id: t.app_id,
+                app_id_len: t.app_id_len,
+                monitor: t.monitor,
+                rules_applied: t.rules_applied,
             }) ?? ()
         } else {
-            let fw = out.width * 3 / 5
-            let fh = out.height * 3 / 5
-            let fx = ((out.width - fw) / 2).to_i64()
-            let fy = ((out.height - fh) / 2).to_i64()
+            let fm = monitor_at(out.monitors, t.monitor)
+            let fw = fm.width * 3 / 5
+            let fh = fm.height * 3 / 5
+            let fx = fm.x.to_i64() + ((fm.width - fw) / 2).to_i64()
+            let fy = fm.y.to_i64() + ((fm.height - fh) / 2).to_i64()
             let geo = shell.Geo { x: fx, y: fy, w: fw.to_i64(), h: fh.to_i64() }
             sh.toplevels.set(ti, Toplevel {
                 id: t.id,
@@ -976,6 +1046,10 @@ fn toggle_float(mut s: Server, mut out: Output) needs { std.os.Libc } {
                 rank: t.rank,
                 floating: true,
                 fullscreen: false,
+                app_id: t.app_id,
+                app_id_len: t.app_id_len,
+                monitor: t.monitor,
+                rules_applied: t.rules_applied,
             }) ?? ()
             let _ = configure_toplevel(fd, mut sh, ti, geo) catch { std.os.Errno { code: _ } => false }
         }
@@ -1033,6 +1107,10 @@ fn move_to_workspace(mut s: Server, mut out: Output, ws: u64) {
                 rank: t.rank,
                 floating: t.floating,
                 fullscreen: t.fullscreen,
+                app_id: t.app_id,
+                app_id_len: t.app_id_len,
+                monitor: t.monitor,
+                rules_applied: t.rules_applied,
             }) ?? ()
             out.layout = true
             out.focus_req = true
@@ -1285,8 +1363,8 @@ pub fn dispatch(
     let found = object.find(objects, object_id)
     let .Some(kind) = found else { return false }
     match kind {
-        .Display => display_request(mut objects, fd, object_id, opcode, body)?,
-        .Registry => registry_request(mut objects, fd, object_id, opcode, body)?,
+        .Display => display_request(mut objects, fd, object_id, opcode, body, out)?,
+        .Registry => registry_request(mut objects, fd, object_id, opcode, body, out)?,
         .Compositor => compositor_request(mut objects, object_id, opcode, body, mut surfaces),
         .Surface => surface_request(
             mut objects,
@@ -1317,7 +1395,7 @@ pub fn dispatch(
     }
 }
 
-fn display_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+fn display_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>, out: Output) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     if opcode == OP_DISPLAY_SYNC {
         let .Some(new_id) = wire.read_u32(body, 0) else { return false }
         if !object.insert(mut objects, new_id, object.Kind.Callback) { return false }
@@ -1335,25 +1413,34 @@ fn display_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opc
         send_global(fd, new_id, GLOBAL_OUTPUT, "wl_output", 3)?
         send_global(fd, new_id, GLOBAL_XDG_SHELL, "xdg_wm_base", 6)?
         send_global(fd, new_id, GLOBAL_LAYER_SHELL, "zwlr_layer_shell_v1", 4)?
+        // Extra configured monitors are advertised after the fixed globals.
+        for i in 1..out.monitors.len() {
+            send_global(fd, new_id, GLOBAL_OUTPUT_EXTRA + (i - 1).to_u32(), "wl_output", 3)?
+        }
         return true
     }
     true
 }
 
-fn registry_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+fn registry_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, opcode: u16, body: Vec<u8>, out: Output) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     if opcode != OP_REGISTRY_BIND { return true }
     let .Some(name) = wire.read_u32(body, 0) else { return false }
     let .Some(slen) = wire.read_u32(body, 4) else { return false }
     let padded = (slen.to_u64() + 3) / 4 * 4
     let tail = 8 + padded
     let .Some(new_id) = wire.read_u32(body, tail + 4) else { return false }
+    // Monitor index this bind refers to: 0 for the primary global, 1.. for
+    // the extra globals at GLOBAL_OUTPUT_EXTRA + index - 1.
+    let nmon = out.monitors.len().to_u32()
+    let extra = name >= GLOBAL_OUTPUT_EXTRA && name < GLOBAL_OUTPUT_EXTRA + nmon
+    let mon_index: u32 = if extra { name - GLOBAL_OUTPUT_EXTRA + 1 } else { 0 }
     let kind = if name == GLOBAL_COMPOSITOR {
         object.Kind.Compositor
     } else if name == GLOBAL_SHM {
         object.Kind.Shm
     } else if name == GLOBAL_SEAT {
         object.Kind.Seat
-    } else if name == GLOBAL_OUTPUT {
+    } else if name == GLOBAL_OUTPUT || extra {
         object.Kind.Output
     } else if name == GLOBAL_XDG_SHELL {
         object.Kind.XdgWmBase
@@ -1372,7 +1459,7 @@ fn registry_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, op
         }
     }
     if kind is .Output {
-        send_output_info(fd, new_id)?
+        send_output_info(fd, new_id, monitor_at(out.monitors, mon_index))?
     }
     if kind is .Seat {
         send_seat_info(fd, new_id)?
@@ -1380,14 +1467,15 @@ fn registry_request(mut objects: object.Table, fd: std.os.Fd, object_id: u32, op
     true
 }
 
-/// wl_output events for the single 1280x720 headless output: geometry (0),
-/// mode (1, current|preferred), scale (3) and done (2).
-fn send_output_info(fd: std.os.Fd, output_id: u32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+/// wl_output events for one monitor: geometry (0, at its canvas offset),
+/// mode (1, current|preferred), scale (3) and done (2). The physical size is
+/// derived from the pixel size at roughly 96 dpi so 1280x720 reports 340x190.
+fn send_output_info(fd: std.os.Fd, output_id: u32, m: config.MonitorCfg) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let geometry: Vec<u8> = []
-    wire.put_u32(mut geometry, 0)
-    wire.put_u32(mut geometry, 0)
-    wire.put_u32(mut geometry, 340)
-    wire.put_u32(mut geometry, 190)
+    wire.put_u32(mut geometry, m.x.to_u32())
+    wire.put_u32(mut geometry, m.y.to_u32())
+    wire.put_u32(mut geometry, m.width * 340 / 1280)
+    wire.put_u32(mut geometry, m.height * 190 / 720)
     wire.put_u32(mut geometry, 0)
     wire.put_string(mut geometry, "HyperBlood")
     wire.put_string(mut geometry, "native")
@@ -1396,8 +1484,8 @@ fn send_output_info(fd: std.os.Fd, output_id: u32) -> bool needs { std.os.Libc }
 
     let mode: Vec<u8> = []
     wire.put_u32(mut mode, 3)
-    wire.put_u32(mut mode, OUTPUT_WIDTH)
-    wire.put_u32(mut mode, OUTPUT_HEIGHT)
+    wire.put_u32(mut mode, m.width)
+    wire.put_u32(mut mode, m.height)
     wire.put_u32(mut mode, 60000)
     send_event(fd, output_id, 1, mode)?
 
@@ -1914,10 +2002,12 @@ priv fn write_snapshot(mut out: Output) needs { std.sys.Fs } {
     let _ = std.sys.Fs.write(out.snapshot, image) ?? ()
 }
 
-/// The area toplevels tile inside: the output minus the built-in bar (when
-/// enabled) and the exclusive zones of every mapped layer surface on every
-/// client. Overlapping reservations merge to the largest per edge.
-fn server_area(clients: Vec<Client>, out: Output) -> shell.Geo {
+/// The area toplevels tile inside on monitor `m`: that monitor's rectangle
+/// minus the built-in bar (when enabled) and the exclusive zones of every
+/// mapped layer surface on every client. Overlapping reservations merge to the
+/// largest per edge. Layer surfaces anchor against the whole canvas, so their
+/// exclusive zones inset every monitor.
+fn server_area(clients: Vec<Client>, out: Output, m: config.MonitorCfg) -> shell.Geo {
     let ins = if out.desktop & DESKTOP_BAR != 0 {
         shell.Insets { top: desktop.BAR_HEIGHT.to_i64(), right: 0, bottom: 0, left: 0 }
     } else {
@@ -1934,7 +2024,105 @@ fn server_area(clients: Vec<Client>, out: Output) -> shell.Geo {
             }
         }
     }
-    shell.usable(out.width, out.height, merged)
+    let local = shell.usable(m.width, m.height, merged)
+    shell.Geo {
+        x: local.x + m.x.to_i64(),
+        y: local.y + m.y.to_i64(),
+        w: local.w,
+        h: local.h,
+    }
+}
+
+fn buf_text(buf: [u8; 64], len: u32) -> str {
+    let out: Vec<u8> = []
+    for k in 0..len.to_u64() { out.push_byte(buf[k]) }
+    out.into_str_lossy()
+}
+
+fn title_text(buf: [u8; 40], len: u32) -> str {
+    let out: Vec<u8> = []
+    for k in 0..len.to_u64() { out.push_byte(buf[k]) }
+    out.into_str_lossy()
+}
+
+/// Evaluate the configured window rules for toplevel `ti` against its app_id
+/// and title. The first matching rule wins and its actions stick (the window
+/// is marked `rules_applied` so later title changes do not re-apply them):
+/// float, fullscreen, workspace N and monitor N. A float rule also gives the
+/// window the default floating rectangle (60% of its monitor, centred) once.
+/// Returns true when a rule changed the window.
+fn apply_rules(mut sh: Shell, ti: u64, cfg: config.Config, monitors: Vec<config.MonitorCfg>) -> bool {
+    let t = sh.toplevels[ti]
+    if t.rules_applied { return false }
+    let cls = buf_text(t.app_id, t.app_id_len)
+    let ttl = title_text(t.title, t.title_len)
+    for r in 0..config.rule_count(cfg) {
+        if !config.rule_matches(cfg, r, cls, ttl) { continue }
+        let act = config.rule_act(cfg, r)
+        let new_ws: u64 = if act & config.RULE_WS != 0 {
+            let w = config.rule_ws(cfg, r)
+            if w >= 1 { (w - 1).to_u64() } else { t.ws }
+        } else {
+            t.ws
+        }
+        let nmon = monitors.len()
+        let last: u32 = if nmon > 0 { (nmon - 1).to_u32() } else { 0 }
+        let new_mon: u32 = if act & config.RULE_MONITOR != 0 {
+            let m = config.rule_monitor(cfg, r)
+            if m > last { last } else { m }
+        } else {
+            t.monitor
+        }
+        let float = t.floating || (act & config.RULE_FLOAT != 0)
+        let fs = t.fullscreen || (act & config.RULE_FULLSCREEN != 0)
+        let rx: i64 = if !t.floating && (act & config.RULE_FLOAT != 0) {
+            let fm = monitor_at(monitors, new_mon)
+            let fw = fm.width * 3 / 5
+            fm.x.to_i64() + ((fm.width - fw) / 2).to_i64()
+        } else {
+            t.x
+        }
+        let ry: i64 = if !t.floating && (act & config.RULE_FLOAT != 0) {
+            let fm = monitor_at(monitors, new_mon)
+            let fh = fm.height * 3 / 5
+            fm.y.to_i64() + ((fm.height - fh) / 2).to_i64()
+        } else {
+            t.y
+        }
+        let rw: u32 = if !t.floating && (act & config.RULE_FLOAT != 0) {
+            monitor_at(monitors, new_mon).width * 3 / 5
+        } else {
+            t.width
+        }
+        let rh: u32 = if !t.floating && (act & config.RULE_FLOAT != 0) {
+            monitor_at(monitors, new_mon).height * 3 / 5
+        } else {
+            t.height
+        }
+        sh.toplevels.set(ti, Toplevel {
+            id: t.id,
+            xdg_surface: t.xdg_surface,
+            surface: t.surface,
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+            mapped: t.mapped,
+            configured: t.configured,
+            title: t.title,
+            title_len: t.title_len,
+            ws: new_ws,
+            rank: t.rank,
+            floating: float,
+            fullscreen: fs,
+            app_id: t.app_id,
+            app_id_len: t.app_id_len,
+            monitor: new_mon,
+            rules_applied: true,
+        }) ?? ()
+        return true
+    }
+    false
 }
 
 /// Re-configure one toplevel to `geo`: bump its xdg_surface serial, store the
@@ -1971,6 +2159,10 @@ fn configure_toplevel(fd: std.os.Fd, mut sh: Shell, ti: u64, geo: shell.Geo) -> 
         rank: t.rank,
         floating: t.floating,
         fullscreen: t.fullscreen,
+        app_id: t.app_id,
+        app_id_len: t.app_id_len,
+        monitor: t.monitor,
+        rules_applied: t.rules_applied,
     }) ?? ()
     let configure: Vec<u8> = []
     wire.put_u32(mut configure, geo.w.to_u32())
@@ -1986,18 +2178,23 @@ fn configure_toplevel(fd: std.os.Fd, mut sh: Shell, ti: u64, geo: shell.Geo) -> 
     true
 }
 
-/// Give every tiled toplevel its column of the current tile area. All tiled
-/// toplevels of all clients on the active workspace share one strip ordered by
-/// rank (creation order, exchanged by swap bindings); the strip is inset and
-/// separated by the config's gaps. Floating windows keep their own rectangle
-/// and fullscreen windows cover the output. A toplevel is configured when it
-/// has never been configured or when its rectangle changed.
+/// Give every tiled toplevel its column of its monitor's tile area. Tiled
+/// toplevels of all clients on the active workspace sharing a monitor form one
+/// strip ordered by rank (creation order, exchanged by swap bindings); the
+/// strip is inset and separated by the config's gaps. Floating windows keep
+/// their own rectangle and fullscreen windows cover their monitor. A toplevel
+/// is configured when it has never been configured or when its rectangle
+/// changed.
 priv fn relayout_all(mut s: Server, mut out: Output) needs { std.os.Libc } {
-    let area = server_area(s.clients, out)
     let active = session.active(out.sess)
     let gaps = config.gaps(out.cfg)
+    let nmon = out.monitors.len()
+    let areas = Vec.with_capacity(4)
+    for mi in 0..nmon {
+        areas.push(server_area(s.clients, out, out.monitors[mi]))
+    }
     // Collect the tiled slots on this workspace and sort them by rank so the
-    // column of each is its index in the sorted list.
+    // column of each is its index among the sorted slots of its monitor.
     let slots = Vec.with_capacity(16)
     let items = s.clients.view_linear()
     for i in 0..items.len() {
@@ -2005,7 +2202,9 @@ priv fn relayout_all(mut s: Server, mut out: Output) needs { std.os.Libc } {
         for j in 0..sh.toplevels.len() {
             let t = sh.toplevels[j]
             if t.ws == active && !t.floating && !t.fullscreen {
-                slots.push(Slot { raw: items[i].raw, index: j, rank: t.rank })
+                let last: u64 = if nmon > 0 { nmon - 1 } else { 0 }
+                let mon: u64 = if t.monitor.to_u64() > last { last } else { t.monitor.to_u64() }
+                slots.push(Slot { raw: items[i].raw, index: j, rank: t.rank, mon: mon })
             }
         }
     }
@@ -2020,7 +2219,6 @@ priv fn relayout_all(mut s: Server, mut out: Output) needs { std.os.Libc } {
             continue(j - 1)
         }
     }
-    let total = slots.len()
     let raw_list = Vec.with_capacity(s.clients.len())
     for i in 0..s.clients.len() {
         raw_list.push(s.clients[i].raw)
@@ -2033,23 +2231,34 @@ priv fn relayout_all(mut s: Server, mut out: Output) needs { std.os.Libc } {
         for j in 0..n {
             let t = sh.toplevels[j]
             if t.ws != active { continue }
+            let last: u64 = if nmon > 0 { nmon - 1 } else { 0 }
+            let mon: u64 = if t.monitor.to_u64() > last { last } else { t.monitor.to_u64() }
+            let m = out.monitors[mon]
             if t.fullscreen {
-                let geo = shell.Geo { x: 0, y: 0, w: out.width.to_i64(), h: out.height.to_i64() }
+                let geo = shell.Geo { x: m.x.to_i64(), y: m.y.to_i64(), w: m.width.to_i64(), h: m.height.to_i64() }
                 if !t.configured || t.x != geo.x || t.y != geo.y || t.width != geo.w.to_u32() || t.height != geo.h.to_u32() {
                     let _ = configure_toplevel(fd, mut sh, j, geo) catch { std.os.Errno { code: _ } => false }
                 }
             } else if t.floating {
-                if !t.configured {
-                    let geo = shell.Geo { x: t.x, y: t.y, w: t.width.to_i64(), h: t.height.to_i64() }
+                // A floating window keeps its own rectangle; it is reconfigured
+                // when that rectangle changed (a float rule can turn an
+                // already-tiled window floating).
+                let geo = shell.Geo { x: t.x, y: t.y, w: t.width.to_i64(), h: t.height.to_i64() }
+                let gw = if geo.w < 0 { 0 } else { geo.w.to_u32() }
+                let gh = if geo.h < 0 { 0 } else { geo.h.to_u32() }
+                if !t.configured || t.x != geo.x || t.y != geo.y || t.width != gw || t.height != gh {
                     let _ = configure_toplevel(fd, mut sh, j, geo) catch { std.os.Errno { code: _ } => false }
                 }
             } else {
                 let column: u64 = 0
+                let total: u64 = 0
                 for q in 0..slots.len() {
                     let sl = slots[q]
-                    if sl.raw == client_raw && sl.index == j { column = q }
+                    if sl.mon != mon { continue }
+                    if sl.raw == client_raw && sl.index == j { column = total }
+                    total = total + 1
                 }
-                let geo = shell.tile_rect_gapped(column, total, area, gaps)
+                let geo = shell.tile_rect_gapped(column, total, areas[mon], gaps)
                 let gw = if geo.w < 0 { 0 } else { geo.w.to_u32() }
                 let gh = if geo.h < 0 { 0 } else { geo.h.to_u32() }
                 if !t.configured || t.x != geo.x || t.y != geo.y || t.width != gw || t.height != gh {
@@ -2260,8 +2469,18 @@ fn surface_request(
                 rank: t.rank,
                 floating: t.floating,
                 fullscreen: t.fullscreen,
+                app_id: t.app_id,
+                app_id_len: t.app_id_len,
+                monitor: t.monitor,
+                rules_applied: t.rules_applied,
             }) ?? ()
             if now_mapped {
+                // Rules see the final app_id and title before the window is
+                // placed, so a floating/workspace/monitor rule takes effect
+                // on the first configure.
+                if apply_rules(mut sh, ti, out.cfg, out.monitors) {
+                    out.layout = true
+                }
                 // A mapped toplevel asks for focus; the seat hands it over
                 // once this batch of requests is done.
                 out.focus_req = true
@@ -2596,6 +2815,10 @@ fn xdg_surface_request(
             rank: rank,
             floating: false,
             fullscreen: false,
+            app_id: [0; 64],
+            app_id_len: 0,
+            monitor: 0,
+            rules_applied: false,
         })
         sh.xdg_surfaces.set(xi, XdgSurface {
             id: x.id,
@@ -2735,14 +2958,63 @@ fn toplevel_request(
             rank: t.rank,
             floating: t.floating,
             fullscreen: t.fullscreen,
+            app_id: t.app_id,
+            app_id_len: t.app_id_len,
+            monitor: t.monitor,
+            rules_applied: t.rules_applied,
         }) ?? ()
+        if apply_rules(mut sh, ti, out.cfg, out.monitors) {
+            out.layout = true
+        }
+        return true
+    }
+    if opcode == 3 {
+        // xdg_toplevel.set_app_id(app_id): keep the first 64 bytes so class
+        // window rules can match it.
+        let .Some(slen) = wire.read_u32(body, 0) else { return true }
+        let .Some(ti) = find_toplevel(sh.toplevels, object_id) else { return true }
+        let t = sh.toplevels[ti]
+        let raw = if slen == 0 { 0 } else { slen - 1 }
+        let count = if raw > 64 { 64 } else { raw.to_u64() }
+        let app_id: [u8; 64] = [0; 64]
+        let i: u64 = 0
+        loop {
+            if i >= count { break }
+            let at = 4 + i
+            if at < body.len() { app_id[i] = body[at] }
+            i = i + 1
+        }
+        sh.toplevels.set(ti, Toplevel {
+            id: t.id,
+            xdg_surface: t.xdg_surface,
+            surface: t.surface,
+            x: t.x,
+            y: t.y,
+            width: t.width,
+            height: t.height,
+            mapped: t.mapped,
+            configured: t.configured,
+            title: t.title,
+            title_len: t.title_len,
+            ws: t.ws,
+            rank: t.rank,
+            floating: t.floating,
+            fullscreen: t.fullscreen,
+            app_id: app_id,
+            app_id_len: count.to_u32(),
+            monitor: t.monitor,
+            rules_applied: t.rules_applied,
+        }) ?? ()
+        if apply_rules(mut sh, ti, out.cfg, out.monitors) {
+            out.layout = true
+        }
         return true
     }
     let _ = body
     if opcode == OP_TOPLEVEL_DESTROY {
         if find_toplevel(sh.toplevels, object_id) is .Some(ti) {
             let t = sh.toplevels[ti]
-            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false, configured: false, title: [0; 40], title_len: 0, ws: 0, rank: 0, floating: false, fullscreen: false } }
+            let _ = sh.toplevels.swap_remove(ti) catch { std.NotFound {} => Toplevel { id: 0, xdg_surface: 0, surface: 0, x: 0, y: 0, width: 0, height: 0, mapped: false, configured: false, title: [0; 40], title_len: 0, ws: 0, rank: 0, floating: false, fullscreen: false, app_id: [0; 64], app_id_len: 0, monitor: 0, rules_applied: false } }
             focus_lost(mut out, fd, t.surface)
         }
         object.release(mut objects, object_id)
